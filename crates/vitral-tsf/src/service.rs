@@ -43,9 +43,12 @@ fn trace_failure(operation: &str, hr: HRESULT) {
         if n == 0 || n as usize >= buf.len() { return false; }
         PathBuf::from(std::ffi::OsString::from_wide(&buf[..n as usize]))
             .with_file_name("vitral-tsf.diagnostics").is_file()
-    }) || COUNT.fetch_add(1, Ordering::Relaxed) >= 256 { return; }
-    let Some(base) = std::env::var_os("LOCALAPPDATA") else { return; };
-    let path = PathBuf::from(base).join("Vitral/tsf-diagnostics.log");
+    }) || COUNT.fetch_add(1, Ordering::Relaxed) >= 2048 { return; }
+    let mut buf = vec![0u16; 32768];
+    let n = unsafe { vitral_module_path(buf.as_mut_ptr(), buf.len() as _) };
+    if n == 0 || n as usize >= buf.len() { return; }
+    let path = PathBuf::from(std::ffi::OsString::from_wide(&buf[..n as usize]))
+        .with_file_name("vitral-tsf-search-diagnostics.log");
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         use std::io::Write;
         let line = format!("pid={} operation={} hr={:08X}\n", std::process::id(), operation, hr.0 as u32);
@@ -98,6 +101,7 @@ extern "C" {
         callback: unsafe extern "C" fn(*const c_void, i32, i32, *const u16, *const f32, usize),
     ) -> *mut c_void;
     fn vitral_panel_close(panel: *mut c_void);
+    fn vitral_panel_set_host(panel: *mut c_void, host: HWND) -> HRESULT;
     fn vitral_panel_update(
         panel: *mut c_void,
         active: bool,
@@ -135,6 +139,7 @@ pub unsafe extern "system" fn DllGetClassObject(
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    trace_failure("get-class-object", S_OK);
     if out.is_null() {
         return E_POINTER;
     }
@@ -157,6 +162,7 @@ impl IClassFactory_Impl for Factory_Impl {
         iid: *const GUID,
         out: *mut *mut c_void,
     ) -> Result<()> {
+        trace_failure("create-instance", S_OK);
         if out.is_null() || iid.is_null() {
             return Err(E_POINTER.into());
         }
@@ -271,6 +277,12 @@ impl Editor {
                 self.needs_refocus.set(true);
             }
             let message = error.to_string();
+            trace_failure(match message.as_str() {
+                "input client is not focused" => "engine-focus-denied",
+                "editor focus changed" => "engine-editor-changed",
+                "command is not available to a sandboxed input client" => "engine-command-denied",
+                _ => "engine-other-error",
+            }, E_FAIL);
             // PipeClient may reconnect before the host has registered this editor.
             if message == "editor focus changed" {
                 self.needs_refocus.set(true);
@@ -279,6 +291,19 @@ impl Editor {
         })
     }
     fn draw(&self, glow: bool, activity: bool) {
+        if self.view.borrow().active {
+            unsafe {
+                if let Some(host) = self.current_context()
+                    .and_then(|ctx| ctx.GetActiveView().ok())
+                    .and_then(|view| view.GetWnd().ok())
+                    .filter(|hwnd| !hwnd.is_invalid()) {
+                    let hr = vitral_panel_set_host(self.panel.get(), host);
+                    if hr.is_err() { trace_failure("panel-owner", hr); }
+                } else {
+                    trace_failure("panel-view-window-missing", E_FAIL);
+                }
+            }
+        }
         let v = self.view.borrow();
         if let Some(bar) = self.language_bar.borrow().as_ref() { bar.update(v.english); }
         let prediction =
@@ -1091,6 +1116,7 @@ impl Service_Impl {
         let composing = self.editor.composition.borrow().is_some();
         let view = self.editor.view.borrow();
         if !view.active {
+            trace_failure("key-inactive", S_FALSE);
             return None;
         }
         if !composing
@@ -1139,6 +1165,7 @@ impl Service_Impl {
             }
         }
         if view.english || down(0x11) || down(0x12) || down(0x5b) || down(0x5c) {
+            trace_failure("key-language-or-modifier", HRESULT(view.english as i32));
             return None;
         }
         if !composing && code == u32::from(VK_BACK.0) {
@@ -1199,7 +1226,7 @@ impl Service_Impl {
                 let mut state = [0; 256];
                 let mut text = [0; 8];
                 unsafe {
-                    GetKeyboardState(&mut state).ok()?;
+                    GetKeyboardState(&mut state).inspect_err(|e| trace_failure("key-keyboard-state", e.code())).ok()?;
                     let n = ToUnicodeEx(
                         code,
                         ((l.0 >> 16) & 255) as u32,
@@ -1209,6 +1236,7 @@ impl Service_Impl {
                         GetKeyboardLayout(0),
                     );
                     if n != 1 {
+                        trace_failure("key-unicode-count", HRESULT(n));
                         return None;
                     }
                 }
@@ -1288,6 +1316,7 @@ impl ITfKeyEventSink_Impl for Service_Impl {
         Ok((ctx.is_some() && (action.is_some() || shift_shortcut) && !self.editor.ipc_failed.get()).into())
     }
     fn OnKeyDown(&self, ctx: Option<&ITfContext>, w: WPARAM, l: LPARAM) -> Result<BOOL> {
+        trace_failure("key-down", S_OK);
         if self.editor.bypass_keys() || !self.editor.protect_input(ctx) {
             return Ok(false.into());
         }
@@ -1463,6 +1492,7 @@ struct Edit {
 }
 impl ITfEditSession_Impl for Edit_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
+        trace_failure("edit-enter", S_OK);
         let ed = &self.editor;
         let access = if input_disabled(&self.ctx) {
             InputAccess::Blocked
@@ -1532,6 +1562,7 @@ impl ITfEditSession_Impl for Edit_Impl {
             .as_str()
             .or(r["composing_text"].as_str())
             .unwrap_or("");
+        trace_failure("edit-result", HRESULT((!pre.is_empty() as i32) | ((commit.is_some() as i32) << 1)));
         let old = ed.composition.borrow().clone();
         let backspace = a.cmd == "process-key" && a.args["keycode"] == "BackSpace";
         let undo_text = r["undo_commit_text"].as_str().filter(|text| !text.is_empty());
@@ -1606,10 +1637,12 @@ impl ITfEditSession_Impl for Edit_Impl {
                     (range, None)
                 } else {
                     let insert: ITfInsertAtSelection = self.ctx.cast()?;
-                    let range = insert.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &[])?;
+                    let range = insert.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &[])
+                        .inspect_err(|e| trace_failure("edit-insert-range", e.code()))?;
                     let comp = if commit.is_none() {
                         let owner: ITfContextComposition = self.ctx.cast()?;
-                        let comp = owner.StartComposition(ec, &range, &self.sink)?;
+                        let comp = owner.StartComposition(ec, &range, &self.sink)
+                            .inspect_err(|e| trace_failure("edit-start-composition", e.code()))?;
                         ed.composition.replace(Some((self.ctx.clone(), comp.clone())));
                         Some(comp)
                     } else {
@@ -1619,7 +1652,7 @@ impl ITfEditSession_Impl for Edit_Impl {
                 };
                 if !undo_requested {
                     let wide: Vec<u16> = commit.unwrap_or(pre).encode_utf16().collect();
-                    range.SetText(ec, 0, &wide)?;
+                    range.SetText(ec, 0, &wide).inspect_err(|e| trace_failure("edit-set-text", e.code()))?;
                 }
                 if commit.is_some() {
                     self.handled.set(true);
@@ -1911,6 +1944,53 @@ unsafe extern "C" fn panel_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_windows_follow_the_text_view_and_recreate_after_its_destruction() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        unsafe extern "C" fn event(_: *const c_void, _: i32, _: i32, _: *const u16, _: *const f32, _: usize) {}
+        struct Panel(*mut c_void);
+        impl Drop for Panel {
+            fn drop(&mut self) { unsafe { vitral_panel_close(self.0); } }
+        }
+        struct Window(HWND);
+        impl Drop for Window {
+            fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.0); } }
+        }
+        unsafe fn windows_owned_by(host: HWND) -> Vec<HWND> {
+            let mut found = Vec::new();
+            let mut after = HWND::default();
+            while let Ok(window) = FindWindowExW(None, after, w!("Vitral.Tsf.Panel"), None) {
+                after = window;
+                if GetWindow(window, GW_OWNER).ok() == Some(host) { found.push(window); }
+            }
+            found
+        }
+        unsafe {
+            let first = Window(CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""),
+                WS_POPUP, 0, 0, 100, 30, None, None, None, None).unwrap());
+            let second = Window(CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""),
+                WS_POPUP, 0, 0, 100, 30, None, None, None, None).unwrap());
+            let panel = Panel(vitral_panel_open(ptr::null(), event));
+            assert!(!panel.0.is_null());
+            vitral_panel_set_host(panel.0, first.0).ok().unwrap();
+            let original = windows_owned_by(first.0);
+            assert_eq!(original.len(), 2);
+            for hwnd in &original {
+                assert_ne!(GetClassLongPtrW(*hwnd, GCL_STYLE) & CS_IME.0 as usize, 0);
+                assert!(!IsWindowVisible(*hwnd).as_bool());
+            }
+            vitral_panel_set_host(panel.0, second.0).ok().unwrap();
+            assert!(windows_owned_by(first.0).is_empty());
+            assert_eq!(windows_owned_by(second.0).len(), 2);
+            drop(second);
+            assert!(original.iter().all(|hwnd| !IsWindow(*hwnd).as_bool()));
+            vitral_panel_set_host(panel.0, first.0).ok().unwrap();
+            assert_eq!(windows_owned_by(first.0).len(), 2);
+            drop(panel);
+            assert!(windows_owned_by(first.0).is_empty());
+        }
+    }
 
     #[test]
     fn native_scope_fallback_classifies_privacy_without_locking_language() {

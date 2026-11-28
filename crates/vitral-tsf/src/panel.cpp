@@ -726,6 +726,10 @@ LRESULT CALLBACK procedure(HWND win, UINT msg, WPARAM wp, LPARAM lp) {
   auto &p = *s->panel;
   int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
   switch (msg) {
+  case WM_NCDESTROY:
+    s->wnd = nullptr;
+    SetWindowLongPtrW(win, GWLP_USERDATA, 0);
+    break;
   case WM_ERASEBKGND:
     return 1;
   case WM_PAINT: {
@@ -903,28 +907,44 @@ extern "C" void *vitral_panel_open(void *owner, Event event) {
   p->event = event;
   p->init();
   WNDCLASSW wc{};
+  wc.style = CS_IME;
   wc.lpfnWndProc = procedure;
   wc.hInstance = module();
   wc.lpszClassName = L"Vitral.Tsf.Panel";
   wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
   RegisterClassW(&wc);
+  return p;
+}
+// A Windows app only presents IME popups owned by its active text view.
+// Create them after the view is known, and rebind when focus changes.
+extern "C" HRESULT vitral_panel_set_host(Panel *p, HWND host) {
+  if (!p || !IsWindow(host))
+    return E_INVALIDARG;
   ScopedPanelDpi dpiContext;
   for (auto s : {&p->status, &p->choices}) {
+    if (s->wnd) {
+      if (GetWindow(s->wnd, GW_OWNER) != host) {
+        SetLastError(ERROR_SUCCESS);
+        SetWindowLongPtrW(s->wnd, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(host));
+        if (const auto error = GetLastError(); error != ERROR_SUCCESS)
+          return HRESULT_FROM_WIN32(error);
+      }
+      continue;
+    }
     HWND win = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST |
                                    WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
-                               wc.lpszClassName, L"Vitral", WS_POPUP, 0, 0, 100,
-                               40, nullptr, nullptr, module(), s);
+                               L"Vitral.Tsf.Panel", L"Vitral", WS_POPUP, 0, 0, 100,
+                               40, host, nullptr, module(), s);
     if (!win)
-      continue;
+      return HRESULT_FROM_WIN32(GetLastError());
     int backdrop = 3;
     DwmSetWindowAttribute(win, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop,
                           sizeof(backdrop));
     p->bindSurface(*s);
+    if (s->status)
+      SetTimer(win, 1, 750, nullptr);
   }
-  if (p->status.wnd) {
-    SetTimer(p->status.wnd, 1, 750, nullptr);
-  }
-  return p;
+  return S_OK;
 }
 extern "C" void vitral_panel_close(Panel *p) {
   if (!p)
