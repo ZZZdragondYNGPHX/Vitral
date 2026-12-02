@@ -1,4 +1,5 @@
 #include "clipboard.hpp"
+#include "quick_paste.hpp"
 #include "vitral_tokens.hpp"
 #include <KWayland/Client/connection_thread.h>
 #include <KWayland/Client/plasmawindowmanagement.h>
@@ -9,6 +10,7 @@
 #include <LayerShellQt/Window>
 #include <QApplication>
 #include <QClipboard>
+#include <QCryptographicHash>
 #include <QDBusInterface>
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
@@ -16,6 +18,7 @@
 #include <QEasingCurve>
 #include <QElapsedTimer>
 #include <QFontMetrics>
+#include <QFile>
 #include <QGraphicsOpacityEffect>
 #include <QHBoxLayout>
 #include <QJsonArray>
@@ -32,10 +35,11 @@
 #include <QPropertyAnimation>
 #include <QPushButton>
 #include <QScreen>
-#include <QScrollArea>
 #include <QSettings>
 #include <QStyle>
 #include <QStyleHints>
+#include <QStandardPaths>
+#include <QTemporaryFile>
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -240,7 +244,7 @@ public:
           ++generation_;
           request("set-preedit", {{"text", ""}});
         }
-        history_->hide();
+        quickPaste_->hide();
       }
       refreshToolbar();
     });
@@ -250,8 +254,8 @@ public:
     extras_ = {
         makeButton(tools_, "剪贴板", "paste",
                    [this] {
-                     if (history_->isVisible()) {
-                       history_->hide();
+                     if (quickPaste_->isVisible()) {
+                       quickPaste_->hide();
                        refreshToolbar();
                      } else {
                        clipboard();
@@ -298,6 +302,12 @@ public:
     captionLabel_->setAlignment(Qt::AlignCenter);
     captionLabel_->hide();
     layout->addWidget(captionLabel_);
+    clipboardNoticeTimer_.setSingleShot(true);
+    connect(&clipboardNoticeTimer_, &QTimer::timeout, this, [this] {
+      clipboardNotice_.clear();
+      refreshToolbar();
+      poll();
+    });
 
     auto saved = preferences_.value("tools/pinned").toStringList();
     for (auto *button : extras_) {
@@ -374,50 +384,36 @@ public:
     controls->addWidget(confirmHwBtn_);
     body->addLayout(controls);
 
-    // ================= CLIPBOARD POPOVER =================
-    history_ = new QWidget(this);
-    auto *historyLayout = new QVBoxLayout(history_);
-    historyLayout->setContentsMargins(2, 4, 2, 2);
-    historyLayout->setSpacing(6);
-
-    auto *historyHead = new QHBoxLayout;
-    historyHead->setSpacing(6);
-    auto *clipTitle = new QLabel("剪贴板", history_);
-    clipTitle->setObjectName("panelTitle");
-    clipCountLabel_ = new QLabel("", history_);
-    clipCountLabel_->setObjectName("countBadge");
-    historyHead->addWidget(clipTitle);
-    historyHead->addWidget(clipCountLabel_);
-    historyHead->addStretch();
-    makeButton(historyHead, "在管理中心打开", "settings", [] {
-      QProcess::startDetached("vitral-desktop", {"--clipboard"});
+    quickPaste_ = new QuickPastePopup(this, {
+        [this](QString command, QJsonObject args, QuickPastePopup::Reply reply) {
+          request(std::move(command), std::move(args), std::move(reply));
+        },
+        [this](const QString &text, const QString &id) {
+          return applyClipboardState({{"current_copy", QJsonObject{
+              {"id", id}, {"kind", "text"}, {"content", text},
+              {"timestamp_ms", QDateTime::currentMSecsSinceEpoch()}}}},
+              clipboardRevision_, true);
+        },
+        [this](const QJsonObject &entry) {
+          return applyClipboardState({{"current_copy", entry}}, clipboardRevision_, true);
+        },
+        [this](const QJsonObject &entry) {
+          return applyClipboardState({{"current_copy", entry}}, clipboardRevision_, true);
+        },
+        [this](const QJsonObject &entry, const QString &path) {
+          return applyClipboardState({{"current_copy", entry}}, clipboardRevision_, true, path);
+        },
+        [this](const QString &copyId) { return systemClipboardMatches(copyId); },
+        [this](const QString &message) {
+          clipboardNotice_ = message;
+          clipboardNoticeTimer_.start(3500);
+          idle_.restart();
+          setFaded(false);
+          refreshToolbar();
+          poll();
+        },
+        [this] { refreshToolbar(); }
     });
-    makeButton(historyHead, "清空未置顶记录", "trash", [this] {
-      request("clipboard-clear-unpinned", {},
-              [this](auto r) { renderHistory(r); });
-    });
-    makeButton(historyHead, "关闭剪贴板", "close", [this] {
-      history_->hide();
-      refreshToolbar();
-    });
-    historyLayout->addLayout(historyHead);
-
-    auto *scroll = new QScrollArea(history_);
-    scroll->setWidgetResizable(true);
-    scroll->setFixedSize(348, 236);
-    scroll->setFrameShape(QFrame::NoFrame);
-    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    scroll->setStyleSheet(
-        "QScrollArea,QScrollArea>QWidget>QWidget{background:transparent;}");
-    auto *entries = new QWidget(scroll);
-    historyEntries_ = new QVBoxLayout(entries);
-    historyEntries_->setContentsMargins(0, 2, 4, 2);
-    historyEntries_->setSpacing(4);
-    scroll->setWidget(entries);
-    historyLayout->addWidget(scroll);
-
-    layout->addWidget(history_);
-    history_->hide();
     layout->addWidget(board_);
     board_->hide();
 
@@ -485,41 +481,35 @@ public:
       request("quick-paste-state", {}, [this, revision](auto state) {
         applyClipboardState(state, revision);
       });
+      quickPaste_->refresh();
     });
     bus_.connection().connect("dev.vitral.IME", "/dev/vitral/IME",
                               "dev.vitral.IME", "ClipboardChanged",
                               &lanClipboardNotification_, SLOT(start()));
     if (QApplication::platformName() == "wayland")
       waylandClipboard_ = std::make_unique<WaylandClipboard>(
-          [this](const QString &text, const QString &id, qint64 stamp) {
-            copied(text, id, stamp);
-          });
+          [this](ClipboardCapture capture) { copied(std::move(capture)); });
     connect(QApplication::clipboard(), &QClipboard::dataChanged, this, [this] {
-      if (waylandClipboard_ && waylandClipboard_->isActive())
+      if (waylandClipboard_ && waylandClipboard_->available())
         return;
-      auto *mime = QApplication::clipboard()->mimeData();
-      if (mime)
-        copied(mime->text(),
-               QString::fromUtf8(mime->data("application/x-vitral-copy-id")),
-               mime->formats().isEmpty() ? 0
-                                         : QDateTime::currentMSecsSinceEpoch());
+      captureQtClipboard();
     });
-    if (QApplication::platformName() != "wayland") {
-      auto *mime = QApplication::clipboard()->mimeData();
-      if (mime)
-        copied(mime->text(),
-               QString::fromUtf8(mime->data("application/x-vitral-copy-id")),
-               mime->formats().isEmpty() ? 0
-                                         : QDateTime::currentMSecsSinceEpoch());
-    }
+    if (!waylandClipboard_ || !waylandClipboard_->available())
+      captureQtClipboard();
     poll();
+  }
+
+  ~Panel() override {
+    // Destroy the popup while its callbacks and clipboard bridge are still alive.
+    delete quickPaste_;
+    quickPaste_ = nullptr;
   }
 
 protected:
   bool eventFilter(QObject *object, QEvent *event) override {
     if (auto *button = qobject_cast<QToolButton *>(object)) {
       if (event->type() == QEvent::Enter) {
-        if (captionLabel_->isVisible())
+        if (captionLabel_->isVisible() && clipboardNotice_.isEmpty())
           captionLabel_->setText(button->accessibleName());
       } else if (event->type() == QEvent::Leave) {
         updateCaptionDefault();
@@ -540,7 +530,7 @@ protected:
     p.setRenderHint(QPainter::Antialiasing);
     const QRectF r = QRectF(rect()).adjusted(0.75, 0.75, -0.75, -0.75);
     const qreal rad =
-        (board_->isVisible() || history_->isVisible() || expanded_)
+        (board_->isVisible() || quickPaste_->isVisible() || expanded_)
             ? static_cast<qreal>(radius::kPopoverPanelPx)
             : std::min(r.height() / 2.0,
                        static_cast<qreal>(radius::kDesktopStatusCapsulePx));
@@ -580,12 +570,14 @@ private:
   void updateCaptionDefault() {
     if (!captionLabel_->isVisible())
       return;
-    if (editing_)
+    if (!clipboardNotice_.isEmpty())
+      captionLabel_->setText(clipboardNotice_);
+    else if (editing_)
       captionLabel_->setText("点击图标固定或移除 · 点 ✓ 完成");
     else if (board_->isVisible())
       captionLabel_->setText(continuous_ ? "连续手写 · 原位叠写或横向连写"
                                          : "单字查音 · 注全拼与小鹤双拼码");
-    else if (history_->isVisible())
+    else if (quickPaste_->isVisible())
       captionLabel_->setText("点击条目直接粘贴 · 星标置顶免淘汰");
     else
       captionLabel_->setText("Vitral 快捷工具 · 右键图标可固定");
@@ -684,6 +676,7 @@ private:
     themeApplied_ = true;
 
     ink_->setPaletteColors(colors_);
+    quickPaste_->setPaletteColors(colors_);
 
     const auto cssColor = [](const RgbaColor &c) {
       return QString::fromUtf8(c.css.data());
@@ -702,19 +695,13 @@ private:
         QString(
             "QLabel{color:%1;font-size:12px;}"
             "QLabel#caption{color:%2;font-size:11px;padding:1px 4px;}"
-            "QLabel#panelTitle{color:%1;font-size:13px;font-weight:600;}"
             "QLabel#mutedHint{color:%2;font-size:11px;}"
-            "QLabel#sectionTitle{color:%2;font-size:11px;font-weight:600;padding:4px 4px 2px;}"
-            "QLabel#countBadge{color:%5;background:%4;border-radius:8px;padding:1px 7px;font-size:11px;font-weight:600;}"
-            "QLabel#codeBadge{color:%5;background:%4;border-radius:5px;padding:1px 6px;font-size:11px;font-weight:600;}"
             "QToolButton{color:%1;background:transparent;border:1px solid transparent;border-radius:9px;padding:4px;}"
             "QToolButton:hover{background:%4;border-color:%8;}"
             "QToolButton[active=\"true\"]{background:%4;color:%5;border-color:%3;}"
             "QToolButton#lang-toggle{min-width:26px;font-weight:700;font-size:12px;padding:3px 7px;border-radius:9px;}"
             "QToolButton#lang-toggle[zh=\"true\"]{background:%4;color:%5;}"
             "QToolButton#lang-toggle[zh=\"false\"]{background:%6;color:%1;}"
-            "QToolButton#clipText{text-align:left;padding:6px 8px;border-radius:8px;background:%7;}"
-            "QToolButton#clipText:hover{background:%4;color:%5;}"
             "QToolButton#candBtn{padding:5px 9px;border-radius:9px;background:%7;border:1px solid %8;font-size:14px;}"
             "QToolButton#candBtn:hover{background:%4;color:%5;border-color:%3;}"
             "QPushButton#segBtn{color:%2;background:%7;border:1px solid transparent;border-radius:8px;padding:4px 10px;font-size:12px;font-weight:500;}"
@@ -800,7 +787,7 @@ private:
     for (auto *b : extras_) {
       bool active = false;
       if (b->objectName() == "paste")
-        active = history_->isVisible();
+        active = quickPaste_->isVisible();
       else if (b->objectName() == "pen")
         active = board_->isVisible() && !continuous_;
       else if (b->objectName() == "draw")
@@ -812,15 +799,11 @@ private:
     for (auto *b : board_->findChildren<QToolButton *>())
       if (!b->objectName().isEmpty() && b->objectName() != "candBtn")
         applyIcon(b, false);
-    for (auto *b : history_->findChildren<QToolButton *>())
-      if (!b->objectName().isEmpty() && b->objectName() != "clipText" &&
-          b->objectName() != "pinBtn")
-        applyIcon(b, false);
   }
 
   void refreshToolbar() {
     captionLabel_->setVisible(expanded_ || board_->isVisible() ||
-                              history_->isVisible());
+                              quickPaste_->isVisible() || !clipboardNotice_.isEmpty());
     updateCaptionDefault();
 
     int index = 2;
@@ -867,8 +850,8 @@ private:
   }
 
   void request(QString cmd, QJsonObject args = {}, Reply reply = {}) {
-    int editor = editor_;
-    if (cmd == "commit-text" || cmd == "set-preedit" ||
+    int editor = args.contains("editor") ? args["editor"].toInt(-1) : editor_;
+    if (cmd == "commit-text" || cmd == "forward-paste" || cmd == "set-preedit" ||
         cmd == "toggle-language" || cmd == "translate-selection" ||
         cmd == "polish-selection")
       args.insert("editor", editor);
@@ -888,48 +871,248 @@ private:
                   hide();
                 } else
                   setToolTip(r.error().message());
+                if (reply && (cmd.startsWith("clipboard-") || cmd == "panel-state"))
+                  reply({{"error", r.error().message()}});
                 return;
               }
               if (reply && (cmd == "panel-state" ||
                             cmd == "quick-paste-state" ||
-                            cmd == "clipboard-push" || editor == editor_))
+                            cmd.startsWith("clipboard-") || editor == editor_))
                 reply(QJsonDocument::fromJson(r.value().toUtf8()).object());
             });
   }
 
-  QString systemCopyId_;
+  QString systemCopyId_, lastAppliedSha256_, localCopySha256_, localSourceDevice_;
+  QString lastAppliedPixelSha256_, lastAppliedHtmlSha256_;
+  QString pasteCopyId_, observedCopyId_;
+  bool pasteViaWayland_ = false;
   quint64 clipboardRevision_ = 0;
+  quint64 localCopySerial_ = 0, lastAppliedLocalCopySerial_ = 0;
   bool clipboardSyncing_ = false;
   bool clipboardPolling_ = false, cloudPolling_ = false;
   qint64 appliedCopyAt_ = 0;
+  qint64 lastAppliedAtMs_ = 0;
   qint64 localCopyAt_ = 0;
+  qint64 pendingCopyAt_ = 0;
   QString localCopyText_;
+  bool localCopyImage_ = false, localCopyFile_ = false;
 
-  void copied(const QString &text, const QString &id, qint64 stamp) {
+  static QString clipboardSha(const QByteArray &bytes) {
+    return QString::fromLatin1(
+        QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+  }
+
+  static QString clipboardPixelSha(const QImage &image) {
+    const auto rgba = image.convertToFormat(QImage::Format_RGBA8888);
+    if (rgba.isNull())
+      return {};
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    hash.addData(QByteArray::number(rgba.width()) + "x" + QByteArray::number(rgba.height()) + ":");
+    for (int row = 0; row < rgba.height(); ++row)
+      hash.addData(QByteArrayView(reinterpret_cast<const char *>(rgba.constScanLine(row)),
+                                 qsizetype(rgba.width()) * 4));
+    return QString::fromLatin1(hash.result().toHex());
+  }
+
+  static QByteArray normalizedPng(const QByteArray &bytes, QImage &decoded) {
+    if (bytes.isEmpty() || bytes.size() > ClipboardByteLimit)
+      return {};
+    decoded = QImage::fromData(bytes);
+    if (decoded.isNull())
+      return {};
+    if (bytes.startsWith(QByteArray::fromHex("89504e470d0a1a0a")))
+      return bytes;
+    QByteArray png;
+    QBuffer buffer(&png);
+    if (!buffer.open(QIODevice::WriteOnly) || !decoded.save(&buffer, "PNG") ||
+        png.size() > ClipboardByteLimit)
+      return {};
+    return png;
+  }
+
+  void captureQtClipboard() {
+    const auto *mime = QApplication::clipboard()->mimeData();
+    if (!mime)
+      return;
+    ClipboardCapture capture;
+    capture.timestampMs = mime->formats().isEmpty() ? 0 : QDateTime::currentMSecsSinceEpoch();
+    capture.copyId = QString::fromUtf8(mime->data("application/x-vitral-copy-id"));
+    capture.sensitive = mime->hasFormat("x-kde-passwordManagerHint");
+    for (const auto &format : mime->formats()) {
+      if (format.startsWith("application/x-vitral-copy-id-"))
+        capture.copyId = QString::fromUtf8(QByteArray::fromHex(
+            format.mid(QString("application/x-vitral-copy-id-").size()).toLatin1()));
+    }
+    if (!capture.copyId.isEmpty()) {
+      copied(std::move(capture));
+      return;
+    }
+    for (const auto &format : {"image/png", "image/webp", "image/jpeg", "image/bmp"}) {
+      if (!mime->hasFormat(format))
+        continue;
+      capture.kind = ClipboardCapture::Kind::ImageBytes;
+      capture.mime = format;
+      capture.bytes = mime->data(format);
+      copied(std::move(capture));
+      return;
+    }
+    if (mime->hasImage()) {
+      auto image = qvariant_cast<QImage>(mime->imageData());
+      if (image.isNull())
+        image = qvariant_cast<QPixmap>(mime->imageData()).toImage();
+      capture.kind = ClipboardCapture::Kind::ImageBytes;
+      capture.mime = "image/png";
+      QBuffer buffer(&capture.bytes);
+      if (!image.isNull() && buffer.open(QIODevice::WriteOnly))
+        image.save(&buffer, "PNG");
+    } else if (!clipboardImageFile(mime->urls(), capture) && mime->hasText()) {
+      capture.kind = ClipboardCapture::Kind::Text;
+      capture.text = mime->text();
+      const auto html = mime->html();
+      if (!capture.text.isEmpty() && !html.isEmpty() && html.toUtf8().size() <= ClipboardHtmlByteLimit) {
+        capture.kind = ClipboardCapture::Kind::Html;
+        capture.html = html;
+      }
+    }
+    copied(std::move(capture));
+  }
+
+  void rememberLocalSource(const QJsonObject &state, qint64 stamp, bool image) {
+    auto entries = state["ring"].toArray();
+    entries.append(state["current_copy"]);
+    for (const auto &value : entries) {
+      const auto entry = value.toObject();
+      if (entry["timestamp_ms"].toInteger() != stamp ||
+          (entry["kind"].toString() == "image") != image)
+        continue;
+      const auto device = entry["source_device"].toString();
+      if (!device.isEmpty())
+        localSourceDevice_ = device;
+      if (image && localCopyAt_ == stamp)
+        localCopySha256_ = entry["media"].toObject()["sha256"].toString();
+      return;
+    }
+  }
+
+  void copied(ClipboardCapture capture) {
     ++clipboardRevision_;
-    if (!id.isEmpty()) {
-      systemCopyId_ = id;
+    observedCopyId_ = capture.copyId;
+    if (capture.copyId != pasteCopyId_) pasteCopyId_.clear();
+    const auto stamp = capture.timestampMs;
+    if (!capture.copyId.isEmpty()) {
+      pendingCopyAt_ = 0;
+      systemCopyId_ = capture.copyId;
       return;
     }
-    if (text.isEmpty()) {
+    if (capture.kind == ClipboardCapture::Kind::Empty ||
+        ((capture.kind == ClipboardCapture::Kind::Text || capture.kind == ClipboardCapture::Kind::Html) && capture.text.isEmpty())) {
       if (stamp)
-        localCopyAt_ = stamp;
-      localCopyText_.clear();
+        pendingCopyAt_ = stamp;
       return;
     }
-    if (systemCopyId_.isEmpty() &&
-        preferences_.value("clipboard/text").toString() == text) {
+    const bool image = capture.kind == ClipboardCapture::Kind::ImageBytes ||
+                       capture.kind == ClipboardCapture::Kind::ImageFile;
+    QByteArray png;
+    QImage decoded;
+    if (image) {
+      if (capture.kind == ClipboardCapture::Kind::ImageFile) {
+        QFile file(capture.filePath);
+        if (!file.open(QIODevice::ReadOnly) || file.size() > ClipboardByteLimit)
+          return;
+        png = normalizedPng(file.read(ClipboardByteLimit + 1), decoded);
+      } else {
+        png = normalizedPng(capture.bytes, decoded);
+      }
+      if (png.isEmpty())
+        return;
+    }
+    const auto sha = clipboardSha(image ? png : capture.text.toUtf8());
+    const auto htmlSha = capture.kind == ClipboardCapture::Kind::Html ? clipboardSha(capture.html.toUtf8()) : QString();
+    const auto pixelSha = image ? clipboardPixelSha(decoded) : QString();
+    const auto sinceApplied = QDateTime::currentMSecsSinceEpoch() - lastAppliedAtMs_;
+    const bool imageLoopGuard = lastAppliedAtMs_ > 0 &&
+        ((sinceApplied >= 0 && sinceApplied <= 2000) ||
+         localCopySerial_ == lastAppliedLocalCopySerial_);
+    // Klipper can re-own the selection without preserving Vitral's MIME marker.
+    const bool textLoopGuard = lastAppliedAtMs_ > 0 && sinceApplied >= 0 && sinceApplied <= 1500;
+    if ((sha == lastAppliedSha256_ && (image || (textLoopGuard &&
+         (capture.kind != ClipboardCapture::Kind::Html || htmlSha == lastAppliedHtmlSha256_)))) ||
+        (image && !pixelSha.isEmpty() && imageLoopGuard && pixelSha == lastAppliedPixelSha256_)) {
+      pendingCopyAt_ = 0;
+      return;
+    }
+    if (capture.kind == ClipboardCapture::Kind::Text && systemCopyId_.isEmpty() && localCopySerial_ == 0 &&
+        preferences_.value("clipboard/text").toString() == capture.text) {
       systemCopyId_ = preferences_.value("clipboard/id").toString();
       if (!systemCopyId_.isEmpty()) {
         localCopyAt_ = 0;
+        pendingCopyAt_ = 0;
+        lastAppliedSha256_ = sha;
         return;
       }
     }
-    localCopyAt_ = stamp;
-    localCopyText_ = text;
-    request("clipboard-push",
-            {{"payload",
-              QJsonObject{{"content", text}, {"timestamp_ms", stamp}}}});
+    const auto revision = clipboardRevision_;
+    pendingCopyAt_ = stamp;
+    const auto recordLocal = [this, revision, stamp, image, sha, text = capture.text,
+                              fromFile = capture.kind == ClipboardCapture::Kind::ImageFile](const QJsonObject &state) {
+      if (revision != clipboardRevision_) return false;
+      pendingCopyAt_ = 0;
+      if (state["skipped"].toBool() || state.contains("error")) return false;
+      // Only an accepted capture becomes the local synchronization baseline.
+      lastAppliedSha256_.clear();
+      lastAppliedPixelSha256_.clear();
+      lastAppliedHtmlSha256_.clear();
+      lastAppliedAtMs_ = 0;
+      ++localCopySerial_;
+      localCopyAt_ = stamp;
+      localCopyImage_ = image;
+      localCopyFile_ = fromFile;
+      localCopySha256_ = sha;
+      localCopyText_ = image ? QString() : text;
+      return true;
+    };
+    if (!image) {
+      const bool html = capture.kind == ClipboardCapture::Kind::Html && !capture.html.trimmed().isEmpty() &&
+                        capture.html.toUtf8().size() <= ClipboardHtmlByteLimit;
+      QJsonObject payload{{"kind", html ? "html" : "text"}, {"content", capture.text},
+                          {"mime_type", html ? "text/html" : "text/plain"}, {"timestamp_ms", stamp}};
+      if (html) payload.insert("html_content", capture.html);
+      request("clipboard-push",
+              {{"sensitive", capture.sensitive}, {"payload", payload}},
+              [this, stamp, revision, recordLocal](auto state) {
+                if (!recordLocal(state)) return;
+                rememberLocalSource(state, stamp, false);
+                applyClipboardState(state, revision);
+              });
+      return;
+    }
+    const bool fromFile = capture.kind == ClipboardCapture::Kind::ImageFile;
+    std::shared_ptr<QTemporaryFile> upload;
+    auto path = capture.filePath;
+    if (!fromFile) {
+      auto directory = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+      if (directory.isEmpty())
+        directory = QStandardPaths::writableLocation(QStandardPaths::TempLocation);
+      upload = std::make_shared<QTemporaryFile>(directory + "/vitral-clip-upload-XXXXXX.png");
+      if (!upload->open() ||
+          !upload->setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner) ||
+          upload->write(png) != png.size() || !upload->flush())
+        return;
+      path = upload->fileName();
+      upload->close();
+    }
+    request("clipboard-push-image",
+            {{"file_path", path}, {"source_name", fromFile ? QFileInfo(path).fileName() : "clipboard.png"},
+             {"source_url", capture.sourceUrl}, {"timestamp_ms", stamp},
+             {"from_file_drop", fromFile}, {"sensitive", capture.sensitive}},
+            [this, upload, stamp, revision, recordLocal](auto state) {
+              // The shared QTemporaryFile also removes uploads on D-Bus errors or shutdown.
+              if (upload)
+                upload->remove();
+              if (!recordLocal(state)) return;
+              rememberLocalSource(state, stamp, true);
+              applyClipboardState(state, revision);
+            });
   }
 
   void syncClipboard() {
@@ -962,33 +1145,125 @@ private:
             });
   }
 
-  void applyClipboardState(const QJsonObject &state, quint64 revision) {
+  bool systemClipboardMatches(const QString &copyId) const {
+    if (copyId.isEmpty() || copyId != pasteCopyId_ || copyId != systemCopyId_)
+      return false;
+    const bool wayland = waylandClipboard_ && waylandClipboard_->available();
+    if (wayland != pasteViaWayland_) return false;
+    if (wayland) return observedCopyId_ == copyId;
+    const auto *mime = QApplication::clipboard()->mimeData();
+    if (!mime) return false;
+    if (QString::fromUtf8(mime->data("application/x-vitral-copy-id")) == copyId)
+      return true;
+    return mime->hasFormat("application/x-vitral-copy-id-" + QString::fromLatin1(copyId.toUtf8().toHex()));
+  }
+
+  bool applyClipboardState(const QJsonObject &state, quint64 revision, bool promoted = false,
+                           const QString &fileUriPath = {}) {
     if (revision != clipboardRevision_)
-      return;
+      return false;
     const auto copy = state["current_copy"].toObject();
     const auto id = copy["id"].toString();
     const auto text = copy["content"].toString();
+    const auto html = copy["kind"].toString() == "html" ? copy["html_content"].toString() : QString();
     const auto stamp = copy["timestamp_ms"].toInteger();
-    if (id.isEmpty() || id == systemCopyId_ || stamp < localCopyAt_ ||
+    const bool image = copy["kind"].toString() == "image";
+    if (state["skipped"].toBool() || id.isEmpty() || (!promoted && (id == systemCopyId_ || stamp < std::max(localCopyAt_, pendingCopyAt_) ||
         stamp < appliedCopyAt_ ||
-        (stamp == appliedCopyAt_ && id.toUtf8() < systemCopyId_.toUtf8()))
-      return;
-    if (stamp == localCopyAt_ && text == localCopyText_) {
+        (stamp == appliedCopyAt_ && id.toUtf8() < systemCopyId_.toUtf8()))))
+      return false;
+    const auto media = copy["media"].toObject();
+    auto sha = image ? media["sha256"].toString() : clipboardSha(text.toUtf8());
+    const bool local = !promoted && stamp == localCopyAt_ && image == localCopyImage_ &&
+                       (image ? sha == localCopySha256_ || localCopyFile_ : text == localCopyText_);
+    if (local) {
+      // In particular, do not replace Dolphin's file selection with a PNG selection.
       systemCopyId_ = id;
-    } else if (waylandClipboard_ && waylandClipboard_->isActive()) {
-      if (!waylandClipboard_->setText(text, id))
-        return;
+      lastAppliedSha256_ = sha;
+      lastAppliedPixelSha256_.clear();
+      lastAppliedHtmlSha256_ = html.isEmpty() ? QString() : clipboardSha(html.toUtf8());
+      lastAppliedAtMs_ = 0;
+      appliedCopyAt_ = stamp;
+      const auto device = copy["source_device"].toString();
+      if (!device.isEmpty())
+        localSourceDevice_ = device;
+      if (!image) {
+        preferences_.setValue("clipboard/id", id);
+        preferences_.setValue("clipboard/text", text);
+      }
+      return true;
+    }
+    QByteArray png;
+    QImage decoded;
+    if (image) {
+      const auto blobPath = media["blob_path"].toString();
+      if (blobPath.isEmpty() || sha.size() != 64 || sha != sha.toLower())
+        return false;
+      QFile file(blobPath);
+      if (!file.open(QIODevice::ReadOnly) || file.size() > ClipboardByteLimit)
+        return false;
+      png = file.read(ClipboardByteLimit + 1);
+      if (png.isEmpty() || png.size() > ClipboardByteLimit || clipboardSha(png) != sha)
+        return false;
+      decoded = QImage::fromData(png, "PNG");
+      if (decoded.isNull())
+        return false;
+    }
+    const auto pixelSha = image ? clipboardPixelSha(decoded) : QString();
+    if (image && pixelSha.isEmpty())
+      return false;
+    if (waylandClipboard_ && waylandClipboard_->available()) {
+      if (!(image ? (fileUriPath.isEmpty() ? waylandClipboard_->setImage(png, id)
+                                         : waylandClipboard_->setImageAsFileUri(fileUriPath, png, id))
+                  : (html.isEmpty() ? waylandClipboard_->setText(text, id)
+                                    : waylandClipboard_->setHtml(text, html, id))))
+        return false;
       systemCopyId_ = id;
+      pasteCopyId_ = id;
+      observedCopyId_.clear(); // Require the compositor to confirm this selection.
+      pasteViaWayland_ = true;
+      lastAppliedSha256_ = sha;
+      lastAppliedPixelSha256_ = pixelSha;
+      lastAppliedHtmlSha256_ = html.isEmpty() ? QString() : clipboardSha(html.toUtf8());
+      lastAppliedAtMs_ = QDateTime::currentMSecsSinceEpoch();
+      lastAppliedLocalCopySerial_ = localCopySerial_;
     } else {
       auto *mime = new QMimeData;
-      mime->setText(text);
+      if (image) {
+        mime->setData("image/png", png);
+        mime->setImageData(decoded);
+        if (!fileUriPath.isEmpty())
+          mime->setUrls({QUrl::fromLocalFile(fileUriPath)});
+      } else {
+        mime->setText(text);
+        if (!html.isEmpty()) mime->setHtml(html);
+      }
       mime->setData("application/x-vitral-copy-id", id.toUtf8());
+      // QClipboard can synchronously emit dataChanged from setMimeData.
       systemCopyId_ = id;
+      pasteCopyId_ = id;
+      pasteViaWayland_ = false;
+      lastAppliedSha256_ = sha;
+      lastAppliedPixelSha256_ = pixelSha;
+      lastAppliedHtmlSha256_ = html.isEmpty() ? QString() : clipboardSha(html.toUtf8());
+      lastAppliedAtMs_ = QDateTime::currentMSecsSinceEpoch();
+      lastAppliedLocalCopySerial_ = localCopySerial_;
       QApplication::clipboard()->setMimeData(mime);
     }
     appliedCopyAt_ = stamp;
-    preferences_.setValue("clipboard/id", id);
-    preferences_.setValue("clipboard/text", text);
+    if (!image) {
+      preferences_.setValue("clipboard/id", id);
+      preferences_.setValue("clipboard/text", text);
+    }
+    const auto source = copy["source_device"].toString();
+    if (image && !promoted && !source.isEmpty() && source != localSourceDevice_) {
+      clipboardNotice_ = QString("已同步图片 · %1×%2").arg(decoded.width()).arg(decoded.height());
+      clipboardNoticeTimer_.start(2500);
+      idle_.restart();
+      setFaded(false);
+      refreshToolbar();
+    }
+    return true;
   }
 
   int functionSerial_ = 0;
@@ -999,12 +1274,13 @@ private:
     polling_ = true;
     request("panel-state", {}, [this](auto state) {
       polling_ = false;
+      if (state.contains("error"))
+        return;
       applyTheme(state["theme"].toString("system"));
       if (editor_ != state["editor"].toInt()) {
         editor_ = state["editor"].toInt();
         ++generation_;
         board_->hide();
-        history_->hide();
         clearChoices();
         refreshToolbar();
       }
@@ -1017,24 +1293,25 @@ private:
       const bool newFunction = serial != functionSerial_ &&
                                state["function_editor"].toInt(-1) == editor_;
       functionSerial_ = serial;
-      if (!state["active"].toBool() || fullscreen) {
+      activeEditor_ = state["active"].toBool();
+      if (fullscreen) {
+        quickPaste_->hide();
         hide();
         return;
       }
-      if (history_->isVisible()) {
-        const auto generation = generation_;
-        request("clipboard-state", {}, [this, generation](auto r) {
-          if (generation == generation_ && history_->isVisible())
-            renderHistory(r);
-        });
+      // A focused Quick Paste surface temporarily deactivates the original editor.
+      if (!activeEditor_ && clipboardNotice_.isEmpty() && !quickPaste_->isVisible() && !newFunction) {
+        hide();
+        return;
       }
+      quickPaste_->refresh();
       int tick = state["activity"].toInt();
       if (tick != tick_) {
         tick_ = tick;
         idle_.restart();
       }
-      const bool shouldFade = !underMouse() && !expanded_ &&
-                              !board_->isVisible() && !history_->isVisible() &&
+      const bool shouldFade = clipboardNotice_.isEmpty() && !underMouse() && !expanded_ &&
+                              !board_->isVisible() && !quickPaste_->isVisible() &&
                               idle_.elapsed() >= motion::kDesktopIdleFadeDelayMs;
       setFaded(shouldFade);
       if (newFunction) {
@@ -1087,113 +1364,33 @@ private:
   }
 
   void clipboard() {
-    ++generation_;
+    if (quickPaste_->isVisible()) {
+      quickPaste_->hide();
+      return;
+    }
+    if (clipboardOpening_)
+      return;
+    clipboardOpening_ = true;
+    const auto generation = ++generation_;
     if (continuous_ && board_->isVisible())
       request("set-preedit", {{"text", ""}});
     board_->hide();
-    history_->show();
-    refreshToolbar();
-    request("clipboard-state", {}, [this](auto r) { renderHistory(r); });
-  }
-
-  void renderHistory(const QJsonObject &state) {
-    if (state == historyState_)
-      return;
-    historyState_ = state;
-    while (auto *item = historyEntries_->takeAt(0)) {
-      if (item->widget()) {
-        item->widget()->hide();
-        item->widget()->deleteLater();
-      }
-      delete item;
-    }
-    const auto ring = state["ring"].toArray();
-    const int capacity = state["capacity"].toInt(50);
-    clipCountLabel_->setText(
-        QString("%1 / %2").arg(ring.size()).arg(capacity));
-
-    if (ring.isEmpty()) {
-      auto *empty = new QLabel("暂无复制记录", history_);
-      empty->setObjectName("mutedHint");
-      empty->setAlignment(Qt::AlignCenter);
-      empty->setContentsMargins(0, 28, 0, 28);
-      historyEntries_->addWidget(empty);
-      historyEntries_->addStretch();
-      return;
-    }
-
-    for (bool pinned : {true, false}) {
-      bool addedHeader = false;
-      for (const auto &value : ring) {
-        auto entry = value.toObject();
-        if (entry["pinned"].toBool() != pinned)
-          continue;
-        if (!addedHeader) {
-          addedHeader = true;
-          auto *hdr = new QLabel(pinned ? "置顶收藏" : "最近复制", history_);
-          hdr->setObjectName("sectionTitle");
-          historyEntries_->addWidget(hdr);
-        }
-        auto *row = new QWidget(history_);
-        auto *layout = new QHBoxLayout(row);
-        layout->setContentsMargins(0, 0, 0, 0);
-        layout->setSpacing(4);
-
-        auto *text = new QToolButton(row);
-        text->setObjectName("clipText");
-        const auto content = entry["content"].toString();
-        const QString preview =
-            QFontMetrics(text->font())
-                .elidedText(content.simplified(), Qt::ElideRight, 236);
-        text->setText(preview);
-        text->setAccessibleName(content);
-        text->setToolTip(content);
-        text->setFocusPolicy(Qt::NoFocus);
-        text->setCursor(Qt::PointingHandCursor);
-        text->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-        connect(text, &QToolButton::clicked, this, [this, content] {
-          commit(content, true);
-          history_->hide();
-          refreshToolbar();
-        });
-        layout->addWidget(text, 1);
-
-        const auto shortcutCode = entry["shortcut_code"].toString();
-        if (pinned && !shortcutCode.isEmpty()) {
-          auto *codeLbl = new QLabel(shortcutCode, row);
-          codeLbl->setObjectName("codeBadge");
-          layout->addWidget(codeLbl);
-        }
-
-        auto *pin = new QToolButton(row);
-        pin->setObjectName("pinBtn");
-        pin->setIcon(toolIcon(
-            pinned ? "pin-filled" : "pin",
-            pinned ? qcol(colors_->accent_text)
-                   : qcol(colors_->text_secondary)));
-        pin->setIconSize(QSize(16, 16));
-        pin->setAccessibleName(pinned ? "取消置顶" : "置顶");
-        pin->setToolTip(pinned ? "取消置顶" : "置顶收藏");
-        pin->setFocusPolicy(Qt::NoFocus);
-        pin->setCursor(Qt::PointingHandCursor);
-        connect(pin, &QToolButton::clicked, this, [this, entry, pinned] {
-          request(pinned ? "clipboard-unpin" : "clipboard-pin",
-                  {{"id", entry["id"]}},
-                  [this](auto r) { renderHistory(r); });
-        });
-        layout->addWidget(pin);
-
-        historyEntries_->addWidget(row);
-      }
-    }
-    historyEntries_->addStretch();
+    // Fetch the target identity before showing a surface that takes input focus.
+    request("panel-state", {}, [this, generation](auto state) {
+      clipboardOpening_ = false;
+      if (generation != generation_ || state.contains("error"))
+        return;
+      quickPaste_->toggle(state["editor"].toInt(-1), state["active"].toBool(),
+                          state["ic_id"].toString());
+      refreshToolbar();
+    });
   }
 
   void handwriting(bool continuous) {
     ++generation_;
     if (continuous_ && board_->isVisible())
       request("set-preedit", {{"text", ""}});
-    history_->hide();
+    quickPaste_->hide();
     continuous_ = continuous;
     lookupModeBtn_->setChecked(!continuous);
     contModeBtn_->setChecked(continuous);
@@ -1304,23 +1501,24 @@ private:
               *confirmHwBtn_ = nullptr;
   bool editing_ = false;
   QList<QToolButton *> extras_;
-  QWidget *board_ = nullptr, *history_ = nullptr;
-  QJsonObject historyState_;
-  QVBoxLayout *historyEntries_ = nullptr;
-  QLabel *captionLabel_ = nullptr, *hwHintLabel_ = nullptr,
-         *clipCountLabel_ = nullptr;
+  QWidget *board_ = nullptr;
+  QuickPastePopup *quickPaste_ = nullptr;
+  QLabel *captionLabel_ = nullptr, *hwHintLabel_ = nullptr;
   QJsonObject lastHwResult_;
   const ThemePalette *colors_ = &kDarkTheme;
   bool themeApplied_ = false;
   Ink *ink_ = nullptr;
   QHBoxLayout *choices_ = nullptr;
   LayerShellQt::Window *layer_ = nullptr;
-  QTimer timer_, lanClipboardNotification_;
+  QTimer timer_, lanClipboardNotification_, clipboardNoticeTimer_;
+  QString clipboardNotice_;
   QElapsedTimer idle_;
   QSize lastSize_;
   int lastRight_ = INT_MIN;
   int tick_ = -1, generation_ = 0, editor_ = -1;
   bool expanded_ = false, continuous_ = false, polling_ = false, faded_ = false;
+  bool activeEditor_ = false;
+  bool clipboardOpening_ = false;
 };
 
 int main(int argc, char **argv) {

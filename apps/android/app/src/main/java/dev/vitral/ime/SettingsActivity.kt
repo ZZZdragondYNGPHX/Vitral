@@ -66,6 +66,7 @@ class SettingsActivity : ComponentActivity() {
     private var storageUsage by mutableStateOf<Triple<Long, Long, Long>?>(null)
     private var aiOutput by mutableStateOf("")
     private var clipboardState by mutableStateOf<JSONObject?>(null)
+    private var settingsRevision by mutableIntStateOf(0)
 
     private fun summarizeNotice(raw: String): String {
         val compact = raw.replace(Regex("\\s+"), " ").trim()
@@ -281,6 +282,7 @@ class SettingsActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        settingsRevision++
         refreshImeStatus()
     }
 
@@ -313,6 +315,44 @@ class SettingsActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        if (intent.action == ACTION_CLIPBOARD_SEARCH) {
+            val prefs = getSharedPreferences("vitral", 0)
+            val field = android.widget.EditText(this).apply {
+                hint = "内容、文件名或图片文字"
+                setSingleLine(true)
+                setText(prefs.getString("clipboard_search_query", ""))
+                setSelection(text.length)
+                imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+            }
+            fun returnToClipboard(query: String?) {
+                prefs.edit().apply {
+                    if (query != null) putString("clipboard_search_query", query)
+                    putString("clipboard_search_return_package", intent.getStringExtra("return_package"))
+                }.apply()
+                finish()
+            }
+            val dialog = android.app.AlertDialog.Builder(this)
+                .setTitle("搜索剪贴板")
+                .setView(field)
+                .setPositiveButton("搜索") { _, _ -> returnToClipboard(field.text.toString()) }
+                .setNeutralButton("清空") { _, _ -> returnToClipboard("") }
+                .setNegativeButton("取消") { _, _ -> returnToClipboard(null) }
+                .setOnCancelListener { returnToClipboard(null) }
+                .create()
+            field.setOnEditorActionListener { _, action, _ ->
+                if (action == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) {
+                    returnToClipboard(field.text.toString())
+                    dialog.dismiss()
+                    true
+                } else false
+            }
+            dialog.setOnShowListener {
+                field.requestFocus()
+                dialog.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE)
+            }
+            dialog.show()
+            return
+        }
         requestedTab = intent.getIntExtra("tab", 0).coerceIn(0, 3)
         requestedModelGroup = intent.getStringExtra("model_group")
         requestedModelCap = intent.getStringExtra("model_cap")
@@ -407,6 +447,12 @@ class SettingsActivity : ComponentActivity() {
             var offline by remember { mutableStateOf(config.optBoolean("pure_offline")) }
             var syncHealth by remember { mutableStateOf<JSONObject?>(null) }
             var capacity by remember { mutableFloatStateOf(config.optInt("clipboard_ring_capacity", 50).toFloat()) }
+            var clipboardRespectSensitive by remember { mutableStateOf(config.optBoolean("clipboard_respect_sensitive", false)) }
+            var clipboardPaused by remember { mutableStateOf(config.optBoolean("clipboard_paused", false)) }
+            LaunchedEffect(settingsRevision) {
+                clipboardPaused = Core.settings(this@SettingsActivity).optBoolean("clipboard_paused", clipboardPaused)
+                config.put("clipboard_paused", clipboardPaused)
+            }
 
             // Models & AI State
             var modelsState by remember { mutableStateOf<JSONObject?>(null) }
@@ -442,7 +488,21 @@ class SettingsActivity : ComponentActivity() {
             var privacyAudit by remember { mutableStateOf<JSONObject?>(null) }
             var textFieldsDirty by remember { mutableStateOf(false) }
 
-            fun persistConfig(feedback: String? = null, onSaved: (() -> Unit)? = null) {
+            fun persistConfig(feedback: String? = null, saveClipboardPaused: Boolean = false, onSaved: (() -> Unit)? = null) {
+                for ((key, title, default) in listOf(
+                    Triple("clipboard_media_quota_mb", "媒体配额", 200),
+                    Triple("clipboard_media_ttl_days", "媒体保留天数", 14),
+                    Triple("clipboard_cloud_image_max_mb", "云端图片自动下载上限", 10),
+                    Triple("localsend_port", "局域网端口", 53317),
+                )) {
+                    val raw = if (config.isNull(key)) default.toString() else config.optString(key, default.toString())
+                    val value = raw.trim().toLongOrNull()
+                    if (value == null || value < 0L || (key == "localsend_port" && value !in 1L..65535L)) {
+                        showToast(if (key == "localsend_port") "端口应为 1–65535" else "$title 应为非负整数")
+                        return
+                    }
+                    config.put(key, value)
+                }
                 for (trimKey in listOf("koofr_endpoint", "koofr_username", "ai_endpoint", "ai_model")) {
                     if (config.has(trimKey) && !config.isNull(trimKey)) {
                         config.put(trimKey, config.optString(trimKey).trim())
@@ -455,6 +515,7 @@ class SettingsActivity : ComponentActivity() {
                     )
                 }
                 val diskCfg = Core.settings(this@SettingsActivity)
+                if (!saveClipboardPaused) clipboardPaused = diskCfg.optBoolean("clipboard_paused", clipboardPaused)
                 if (diskCfg.has("mobile_experimental_aeviou")) {
                     config.put(
                         "mobile_experimental_aeviou",
@@ -497,7 +558,9 @@ class SettingsActivity : ComponentActivity() {
                     )
                     .put("candidate_font_px", size.roundToInt())
                     .put("clipboard_ring_capacity", capacity.roundToInt())
-                Core.save(this@SettingsActivity, config) { r ->
+                    .put("clipboard_respect_sensitive", clipboardRespectSensitive)
+                    .put("clipboard_paused", clipboardPaused)
+                Core.save(this@SettingsActivity, config, updateClipboardPaused = saveClipboardPaused) { r ->
                     r.onSuccess {
                         textFieldsDirty = false
                         if (!feedback.isNullOrBlank()) showToast(feedback)
@@ -551,6 +614,8 @@ class SettingsActivity : ComponentActivity() {
             }
 
             fun refreshClipboard() {
+                clipboardPaused = Core.settings(this@SettingsActivity).optBoolean("clipboard_paused", clipboardPaused)
+                config.put("clipboard_paused", clipboardPaused)
                 Core.call(this@SettingsActivity, "clipboard-state", background = true) { r ->
                     r.onSuccess { clipboardState = it as? JSONObject }
                 }
@@ -1368,6 +1433,34 @@ class SettingsActivity : ComponentActivity() {
                                             onValueChangeFinished = { persistConfig("剪贴板上限已更新") },
                                             contentDesc = "历史容量",
                                         )
+                                        for ((key, title, default) in listOf(
+                                            Triple("clipboard_media_quota_mb", "图片媒体配额（MiB）", 200),
+                                            Triple("clipboard_media_ttl_days", "图片保留天数", 14),
+                                            Triple("clipboard_cloud_image_max_mb", "云端图片自动下载上限（MiB）", 10),
+                                        )) {
+                                            var value by remember(key) { mutableStateOf(config.optString(key, default.toString())) }
+                                            GlassTextField(value = value, onValueChange = {
+                                                value = it
+                                                config.put(key, it)
+                                                textFieldsDirty = true
+                                            }, label = title, placeholder = default.toString())
+                                        }
+                                        GlassToggleRow(
+                                            "跳过敏感剪贴板", "默认全同步；开启后跳过系统标记的敏感内容",
+                                            checked = clipboardRespectSensitive,
+                                            onCheckedChange = {
+                                                clipboardRespectSensitive = it
+                                                persistConfig("剪贴板隐私设置已更新")
+                                            },
+                                        )
+                                        GlassToggleRow(
+                                            "暂停剪贴板同步", "暂停采集与同步，历史记录仍可使用",
+                                            checked = clipboardPaused,
+                                            onCheckedChange = {
+                                                clipboardPaused = it
+                                                persistConfig(if (it) "剪贴板同步已暂停" else "剪贴板同步已恢复", saveClipboardPaused = true)
+                                            },
+                                        )
                                         val ring = clipboardState?.optJSONArray("ring")
                                         if (ring != null && ring.length() > 0) {
                                             Spacer(Modifier.height(6.dp))
@@ -1386,7 +1479,10 @@ class SettingsActivity : ComponentActivity() {
                                                         verticalAlignment = Alignment.CenterVertically,
                                                     ) {
                                                         Text(
-                                                            item.optString("content").replace('\n', ' '),
+                                                            if (item.optString("kind") == "image") {
+                                                                item.optJSONObject("media")?.optString("source_name")?.takeIf { it.isNotBlank() }
+                                                                    ?: "图片"
+                                                            } else item.optString("content").replace('\n', ' '),
                                                             fontSize = 12.5.sp,
                                                             maxLines = 1,
                                                             overflow = TextOverflow.Ellipsis,
@@ -1420,6 +1516,36 @@ class SettingsActivity : ComponentActivity() {
                                     }
 
                                     // Offline Mode Toggle
+                                    GlassPanel {
+                                        GlassSectionHeader("局域网直连（Friends）", "自动发现受限时，填写固定设备地址")
+                                        var friendsText by remember {
+                                            mutableStateOf(config.optJSONArray("clipboard_lan_friends")?.let { array ->
+                                                (0 until array.length()).joinToString("\n") { array.optString(it) }
+                                            }.orEmpty())
+                                        }
+                                        GlassTextField(
+                                            value = friendsText,
+                                            onValueChange = {
+                                                friendsText = it
+                                                config.put("clipboard_lan_friends", JSONArray(it.split(',', '，', '\n', '\r')
+                                                    .map(String::trim).filter(String::isNotEmpty).distinct()))
+                                                textFieldsDirty = true
+                                            },
+                                            label = "固定直连地址（逗号或换行分隔）",
+                                            placeholder = "192.168.1.10:53317",
+                                            singleLine = false,
+                                            minLines = 2,
+                                        )
+                                        var portText by remember {
+                                            mutableStateOf(if (config.isNull("localsend_port")) "53317" else config.optString("localsend_port", "53317"))
+                                        }
+                                        GlassTextField(value = portText, onValueChange = {
+                                            portText = it
+                                            config.put("localsend_port", it)
+                                            textFieldsDirty = true
+                                        }, label = "固定监听端口", placeholder = "53317")
+                                    }
+
                                     GlassPanel(tinted = offline) {
                                         GlassToggleRow(
                                             "纯离线模式",
@@ -1554,6 +1680,7 @@ class SettingsActivity : ComponentActivity() {
                                                 enabled = !busy && !offline,
                                                 onClick = {
                                                     persistCloudConfig {
+                                                        val pauseVersionAtRestore = Core.currentClipboardPausedVersion()
                                                         Core.call(
                                                             this@SettingsActivity,
                                                             "restore-from-koofr",
@@ -1564,6 +1691,15 @@ class SettingsActivity : ComponentActivity() {
                                                                 val result = value as JSONObject
                                                                 val restored = result.getJSONObject("preferences")
                                                                 for (key in restored.keys()) config.put(key, restored.get(key))
+                                                                clipboardPaused =
+                                                                    if (restored.has("clipboard_paused") &&
+                                                                        Core.currentClipboardPausedVersion() == pauseVersionAtRestore
+                                                                    ) {
+                                                                        restored.optBoolean("clipboard_paused", false)
+                                                                    } else {
+                                                                        Core.settings(this@SettingsActivity).optBoolean("clipboard_paused", clipboardPaused)
+                                                                    }
+                                                                config.put("clipboard_paused", clipboardPaused)
                                                                 flypy = config.optString("schema") == "double_pinyin_flypy"
                                                                 capacity = config.optInt("clipboard_ring_capacity", 50).toFloat()
                                                                 Core.save(this@SettingsActivity, config) { saved ->

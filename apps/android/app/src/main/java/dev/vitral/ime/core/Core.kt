@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import org.json.JSONObject
 
 object VitralNative {
@@ -137,6 +138,12 @@ fun unpack(raw: String): Any {
 }
 
 object Core {
+    internal val clipboardPausedVersion = AtomicLong()
+
+    fun currentClipboardPausedVersion(): Long = clipboardPausedVersion.get()
+
+    fun bumpClipboardPausedVersion(): Long = clipboardPausedVersion.incrementAndGet()
+
     private val input = Executors.newSingleThreadExecutor()
     private val auxiliary = Executors.newSingleThreadExecutor()
     private val voice = Executors.newSingleThreadExecutor()
@@ -251,10 +258,14 @@ object Core {
             done,
         )
 
-    fun save(ctx: Context, cfg: JSONObject, done: (Result<Any>) -> Unit) =
+    fun save(ctx: Context, cfg: JSONObject, updateClipboardPaused: Boolean = false, done: (Result<Any>) -> Unit) {
+        val versionAtCall = if (updateClipboardPaused) bumpClipboardPausedVersion() else clipboardPausedVersion.get()
         call(ctx, "configure", cfg.put("undo_commit_on_backspace", true), true) { result ->
             if (result.isSuccess) {
                 (result.getOrNull() as? JSONObject)?.optJSONArray("shortcuts")?.let { cfg.put("shortcuts", it) }
+                if (clipboardPausedVersion.get() != versionAtCall) {
+                    cfg.put("clipboard_paused", settings(ctx).optBoolean("clipboard_paused", false))
+                }
                 ctx.getSharedPreferences("vitral", 0)
                     .edit()
                     .putString("settings", cfg.toString())
@@ -262,4 +273,5 @@ object Core {
             }
             done(result)
         }
+    }
 }

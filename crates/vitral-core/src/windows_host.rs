@@ -19,7 +19,7 @@ use windows_sys::Win32::{
     Security::{Authorization::*, *},
     Storage::FileSystem::*,
     System::{Pipes::*, RemoteDesktop::ProcessIdToSessionId, Threading::*, IO::*},
-    UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
+    UI::WindowsAndMessaging::{AllowSetForegroundWindow, GetForegroundWindow, GetWindowThreadProcessId},
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn wide(s: &str) -> Vec<u16> {
@@ -59,7 +59,7 @@ fn restricted_input_command(editor: &str, pid: u32, cmd: &str) -> bool {
     editor.strip_prefix(&format!("{pid}-")).is_some_and(|suffix| !suffix.is_empty())
         && matches!(cmd, "on-ime-open" | "on-ime-close" | "on-app-focus"
             | "process-key" | "candidate-state" | "select-candidate" | "pin-candidate" | "erase-candidate"
-            | "shortcuts-state" | "shortcut-key" | "profile-state"
+            | "shortcuts-state" | "shortcut-key" | "profile-state" | "show-quick-paste"
             | "predict-request" | "predict-poll" | "predict-cancel"
             | "predict-accept" | "predict-dismiss"
             | "hw-begin" | "hw-clear" | "hw-push-stroke" | "hw-confirm" | "hw-override-slot")
@@ -121,10 +121,10 @@ impl PipeCaller {
             })
         }
     }
-    fn has_focus(&self) -> bool {
+    fn owns_window(&self, window: HWND) -> bool {
         let mut pid = 0;
-        unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid); }
-        pid == self.pid
+        unsafe { GetWindowThreadProcessId(window, &mut pid); }
+        !window.is_null() && pid == self.pid
     }
 }
 
@@ -552,7 +552,24 @@ impl PipeClient {
             return Err("message exceeds 32 MiB".into());
         }
         frame[..4].copy_from_slice(&(len as u32).to_le_bytes());
-        self.exchange(&mut frame, deadline, || connect(deadline))
+        let allow_foreground = |connection: &PipeConnection| {
+            if cmd == "show-quick-paste" {
+                // The focused TSF caller grants only its authenticated engine PID
+                // permission to activate the picker across process boundaries.
+                let mut pid = 0;
+                unsafe {
+                    if GetNamedPipeServerProcessId(connection.file.as_raw_handle(), &mut pid) != 0 {
+                        AllowSetForegroundWindow(pid);
+                    }
+                }
+            }
+        };
+        if let Some(connection) = &self.connection { allow_foreground(connection); }
+        self.exchange(&mut frame, deadline, || {
+            let connection = connect(deadline)?;
+            allow_foreground(&connection);
+            Ok(connection)
+        })
     }
 
     fn exchange(
@@ -679,7 +696,10 @@ pub fn serve() -> Result<()> {
         config["frecency_half_life_sec"] = json!(crate::DEFAULT_FRECENCY_HALF_LIFE_SEC);
     }
     let core = Arc::new(VitralCore::init(&config.to_string())?);
-    crate::windows_clipboard::start(core.clone());
+    let self_writes = Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(16)));
+    crate::windows_clipboard::start(core.clone(), self_writes.clone());
+    let quick_paste = crate::windows_quick_paste::start(core.clone(), self_writes)
+        .map_err(io::Error::other)?;
     let poll = core.clone();
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(3));
@@ -696,6 +716,7 @@ pub fn serve() -> Result<()> {
         let mut client = std::mem::replace(&mut pipe, instance(false)?);
         let core = core.clone();
         let owner = active.clone();
+        let quick_paste = quick_paste.clone();
         std::thread::spawn(move || {
             let mut caller = None;
             while let Ok((id, cmd, mut args)) = read_frame::<(String, String, Value)>(&mut client) {
@@ -703,16 +724,40 @@ pub fn serve() -> Result<()> {
                     if !args.is_object() { return Err("command arguments must be an object".into()); }
                     if caller.is_none() { caller = Some(PipeCaller::read(&client)?); }
                     let caller = caller.as_ref().unwrap();
+                    // Capture once, at the authorization boundary, not later on the UI thread.
+                    let foreground = unsafe { GetForegroundWindow() };
+                    let has_focus = caller.owns_window(foreground);
                     if caller.restricted {
                         if !restricted_input_command(&id, caller.pid, &cmd) {
                             return Err("command is not available to a sandboxed input client".into());
                         }
-                        if cmd != "on-ime-close" && !caller.has_focus() {
+                        if cmd != "on-ime-close" && !has_focus {
                             return Err("input client is not focused".into());
                         }
                         if matches!(cmd.as_str(), "on-ime-open" | "on-app-focus" | "predict-request") {
                             args["app_id"] = json!(caller.app_id);
                         }
+                    }
+                    if cmd == "show-quick-paste" {
+                        if !id.is_empty() && !has_focus {
+                            return Err("input client is not focused".into());
+                        }
+                        if !id.is_empty() && *owner.lock().map_err(|_| "editor lock")? != id {
+                            return Err("editor focus changed".into());
+                        }
+                        let position = args["x"].as_i64().and_then(|x| i32::try_from(x).ok())
+                            .zip(args["y"].as_i64().and_then(|y| i32::try_from(y).ok()));
+                        let mut previous_pid = 0;
+                        unsafe { GetWindowThreadProcessId(foreground, &mut previous_pid); }
+                        if foreground.is_null() || previous_pid == 0
+                            || (has_focus && previous_pid != caller.pid) {
+                            return Err("paste target is not available".into());
+                        }
+                        quick_paste.show(crate::windows_quick_paste::ShowRequest {
+                            position, previous_hwnd: foreground as usize, previous_pid,
+                        }).map_err(io::Error::other)?;
+                        // The sandbox may request engine UI, never clipboard data.
+                        return Ok(json!({"ok": true}));
                     }
                     if id.is_empty() {
                         return commands::execute(&core, &cmd, &args);
@@ -768,7 +813,7 @@ mod tests {
 
     #[test]
     fn sandboxed_clients_are_limited_to_their_input_session() {
-        for command in ["on-ime-open", "process-key", "shortcut-key", "candidate-state", "on-ime-close"] {
+        for command in ["on-ime-open", "process-key", "shortcut-key", "candidate-state", "on-ime-close", "show-quick-paste"] {
             assert!(restricted_input_command("42-0", 42, command));
             assert!(!restricted_input_command("", 42, command));
             assert!(!restricted_input_command("43-0", 42, command));

@@ -27,6 +27,7 @@
 #include <fcitx/inputpanel.h>
 #include <fcitx/instance.h>
 #include <functional>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 
@@ -192,9 +193,13 @@ public:
           dispatcher_.schedule([this, epoch, clipboardCommit,
                                 cmd = std::move(cmd), text = std::move(text)] {
             auto *ic = instance_->lastFocusedInputContext();
-            if (epoch != editor_ || !ic || !ic->hasFocus() ||
+            if (epoch < 0 || epoch != editor_ || !ic || !ic->hasFocus() ||
                 instance_->inputMethod(ic) != "vitral")
               return;
+            if (cmd == "forward-paste") {
+              ic->forwardKey(fcitx::Key(FcitxKey_v, fcitx::KeyState::Ctrl));
+              return;
+            }
             if (cmd == "translate-selection" || cmd == "polish-selection") {
               inlineAi(ic, cmd == "translate-selection");
               return;
@@ -233,9 +238,11 @@ public:
           });
         },
         [this] {
+          std::lock_guard lock(activeIcMutex_);
           return QJsonDocument(
                      QJsonObject{
                          {"active", active_.load()},
+                         {"ic_id", active_.load() ? activeIcId_ : QString()},
                          {"editor", editor_.load()},
                          {"english", english_.load()},
                          {"theme", panelTheme_.load() == 1   ? "light"
@@ -316,9 +323,18 @@ public:
 
   void activate(const InputMethodEntry &, InputContextEvent &event) override {
     auto *ic = event.inputContext();
-    ++editor_;
+    {
+      std::lock_guard lock(activeIcMutex_);
+      ++editor_;
+      const auto &uuid = ic->uuid();
+      activeIcId_ = QString::fromLatin1(
+          QByteArray(reinterpret_cast<const char *>(uuid.data()), uuid.size()).toHex());
+    }
     syncFocusState(ic);
-    active_ = true;
+    {
+      std::lock_guard lock(activeIcMutex_);
+      active_ = true;
+    }
     ++activity_;
     startPanel();
     unpack(vitral_on_ime_open(core_));
@@ -346,9 +362,13 @@ public:
 
   void deactivate(const InputMethodEntry &entry,
                   InputContextEvent &event) override {
-    ++editor_;
+    {
+      std::lock_guard lock(activeIcMutex_);
+      ++editor_;
+      active_ = false;
+      activeIcId_.clear();
+    }
     lastFocusSensitive_.store(false);
-    active_ = false;
     reset(entry, event);
     unpack(vitral_on_ime_close(core_));
   }
@@ -906,6 +926,8 @@ private:
   int lastCommitCursor_ = -1, lastCommitEditor_ = 0;
   QString lastCommitBefore_, lastCommitAfter_;
   bool predictionEnabled_ = true;
+  std::mutex activeIcMutex_;
+  QString activeIcId_;
   std::unique_ptr<DesktopControl> control_;
   std::unique_ptr<HandlerTableEntry<EventHandler>> capabilityWatch_;
   VitralEngine *core_ = nullptr;

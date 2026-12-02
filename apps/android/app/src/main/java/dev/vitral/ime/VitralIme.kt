@@ -4,11 +4,15 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
 import android.content.ClipboardManager
+import android.content.ClipData
+import android.content.ClipDescription
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
@@ -27,11 +31,14 @@ import android.text.Spanned
 import android.text.style.ForegroundColorSpan
 import android.text.style.StyleSpan
 import android.util.Size
+import android.util.LruCache
 import android.view.*
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InlineSuggestionsRequest
 import android.view.inputmethod.InlineSuggestionsResponse
 import android.view.inputmethod.InputMethodManager
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputContentInfo
 import android.widget.*
 import android.widget.inline.InlinePresentationSpec
 import androidx.autofill.inline.UiVersions
@@ -43,6 +50,8 @@ import dev.vitral.ime.core.*
 import dev.vitral.ime.theme.VitralTokens as T
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.Executors
 
 class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedListener {
     private lateinit var frame: FrameLayout
@@ -87,6 +96,13 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     private var mode = "keys" // keys | tools | lookup | continuous | clipboard | clipboard_shortcut | candidates | emoji | symbols
     private var clipboardItems: List<ClipboardItemSnapshot>? = null
     private var clipboardFilterPreset = "all"
+    private var clipboardSearchQuery = ""
+    private var clipboardPaused = false
+    private var clipboardPausePending = false
+    private val clipboardImageLoader = Executors.newSingleThreadExecutor()
+    private val clipboardBitmaps = object : LruCache<String, Bitmap>(8 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
+    }
     private var clipboardMutationSeq = 0
     private var clipboardScrollY = 0
     private var clipboardScrollView: ScrollView? = null
@@ -229,13 +245,16 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     private var offsetX = 0
     private var offsetY = 0
     private var systemCopyId = ""
+    private var lastAppliedImageSha = ""
+    private var inFlightClipImageUri = ""
+    private var failedClipImageKey = ""
     private var clipboardRevision = 0
     private var lastPushedClipText = ""
     private var inFlightClipStamp = -1L
     private var inFlightClipText = ""
     private var pollServiceTick = 0
     private var pasteVisible = false
-    private val copyMarker = "dev.vitral.copy_id"
+    private val copyMarker = CLIPBOARD_COPY_MARKER
     private val microphone = Microphone()
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
 
@@ -259,10 +278,15 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         object : Runnable {
             override fun run() {
                 if (!alive) return
-                if (active) onPrimaryClipChanged()
+                clipboardPaused = Core.settings(this@VitralIme).optBoolean("clipboard_paused", false)
+                if (active && !clipboardPaused) onPrimaryClipChanged()
                 val revision = clipboardRevision
                 val fullSync = pollServiceTick == 0 || pollServiceTick % 6 == 0
                 pollServiceTick += 1
+                if (clipboardPaused && !fullSync) {
+                    main.postDelayed(this, if (active) 1500 else 3000)
+                    return
+                }
                 val cmd = if (fullSync) "poll-services" else "clipboard-poll-current"
                 Core.call(this@VitralIme, cmd, background = true) { result ->
                     if (alive) {
@@ -357,6 +381,8 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         invalidateEditor()
         clipboard.removePrimaryClipChangedListener(this)
         getSharedPreferences("vitral", 0).unregisterOnSharedPreferenceChangeListener(preferencesListener)
+        clipboardImageLoader.shutdownNow()
+        clipboardBitmaps.evictAll()
         super.onDestroy()
     }
 
@@ -587,6 +613,13 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         if (!active) startEditor(info)
+        val prefs = getSharedPreferences("vitral", 0)
+        if (info?.packageName != null && info.packageName == prefs.getString("clipboard_search_return_package", null)) {
+            clipboardSearchQuery = prefs.getString("clipboard_search_query", "").orEmpty()
+            prefs.edit().remove("clipboard_search_return_package").apply()
+            mode = "clipboard"
+            clipboardScrollY = 0
+        }
         layoutPanel()
         render()
     }
@@ -662,6 +695,10 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         val inputType = info?.inputType ?: InputType.TYPE_NULL
         rawKeyEditor = !shouldUseHostComposing(inputType)
         activePackageName = info?.packageName ?: ""
+        info?.packageName?.takeIf { it.isNotBlank() }?.let { appId ->
+            lastActiveAppId = appId
+            getSharedPreferences("vitral", 0).edit().putString("last_active_app_id", appId).apply()
+        }
         val inputClass = inputType and InputType.TYPE_MASK_CLASS
         val variation = inputType and InputType.TYPE_MASK_VARIATION
         passwordEditor =
@@ -1455,8 +1492,9 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     }
 
     private fun applyClipboardState(state: JSONObject) {
+        clipboardPaused = Core.settings(this).optBoolean("clipboard_paused", false)
         val entry = state.optJSONObject("current_copy")
-        if (entry != null) {
+        if (entry != null && !clipboardPaused) {
             val id = entry.getString("id")
             if (id != systemCopyId) {
                 val current = clipboard.primaryClip
@@ -1467,17 +1505,23 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                     ownId == null &&
                         (description?.timestamp ?: 0) > entry.optLong("timestamp_ms")
                 if (!newerLocal) {
-                    if (text != entry.getString("content") || ownId != id) {
-                        val clip =
-                            android.content.ClipData.newPlainText(
-                                "Vitral",
-                                entry.getString("content"),
-                            )
-                        clip.description.extras =
-                            android.os.PersistableBundle().apply { putString(copyMarker, id) }
-                        clipboard.setPrimaryClip(clip)
+                    if (entry.optString("kind") == "image") {
+                        val media = entry.optJSONObject("media")
+                        val sha = media?.optString("sha256").orEmpty()
+                        if (readyClipboardImage(sha, media?.optString("blob_path")) != null) {
+                            if (lastAppliedImageSha != sha || ownId != id) copyClipboardImage(sha, id)
+                            systemCopyId = id
+                            lastAppliedImageSha = sha
+                        }
+                    } else {
+                        if (text != entry.getString("content") || ownId != id) {
+                            val clip = ClipData.newPlainText("Vitral", entry.getString("content"))
+                            clip.description.extras = android.os.PersistableBundle().apply { putString(copyMarker, id) }
+                            clipboard.setPrimaryClip(clip)
+                        }
+                        systemCopyId = id
+                        lastAppliedImageSha = ""
                     }
-                    systemCopyId = id
                 }
             }
         }
@@ -1497,16 +1541,45 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     }
 
     override fun onPrimaryClipChanged() {
-        val clip = clipboard.primaryClip ?: return
+        clipboardPaused = Core.settings(this).optBoolean("clipboard_paused", false)
+        if (clipboardPaused) return
+        val clip = clipboard.primaryClip ?: run { failedClipImageKey = ""; return }
         val description = clip.description
         val marker = description.extras?.getString(copyMarker)
         if (marker != null) {
+            failedClipImageKey = ""
             systemCopyId = marker
             return
         }
         val rawStamp = description.timestamp
+        val imageUri = clipboardImageUri(this, clip)
+        val imageKey = imageUri?.let { "${rawStamp.coerceAtLeast(0L)}:$it" }
+        if (imageKey != failedClipImageKey) failedClipImageKey = ""
+        if (imageKey != null && imageKey == failedClipImageKey) return
         val prefs = getSharedPreferences("vitral", 0)
         if (rawStamp > 0L && (prefs.getLong("clipboard_stamp", -1L) == rawStamp || inFlightClipStamp == rawStamp)) return
+        if (imageUri != null) {
+            val uriKey = imageUri.toString()
+            if (inFlightClipImageUri == uriKey || (rawStamp <= 0L && prefs.getString("clipboard_last_image_uri", null) == uriKey)) return
+            inFlightClipImageUri = uriKey
+            if (rawStamp > 0L) inFlightClipStamp = rawStamp
+            val revision = ++clipboardRevision
+            pushClipboardImageUri(this, imageUri, rawStamp.takeIf { it > 0L } ?: System.currentTimeMillis(), rawStamp,
+                sensitive = description.extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true,
+                activePackageName = currentInputEditorInfo?.packageName) { result ->
+                if (inFlightClipImageUri == uriKey) inFlightClipImageUri = ""
+                if (inFlightClipStamp == rawStamp) inFlightClipStamp = -1L
+                result.onSuccess { if (it !is ClipboardImageSkip && alive && revision == clipboardRevision) reconcileClipboard() }
+                    .onFailure {
+                        if (revision == clipboardRevision) {
+                            failedClipImageKey = imageKey.orEmpty()
+                            if (alive) message("图片同步失败：${it.message.orEmpty()}")
+                        }
+                    }
+            }
+            return
+        }
+        if (clip.itemCount > 0 && clip.getItemAt(0).uri?.authority == "$packageName.clipboard") return
         val text = clip.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString() ?: return
         if (text.isEmpty()) return
         if (rawStamp <= 0L && (text == lastPushedClipText || text == inFlightClipText || prefs.getString("clipboard_last_text", null) == text)) return
@@ -1517,17 +1590,20 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         Core.call(
             this,
             "clipboard-push",
-            json("payload" to json("content" to text, "timestamp_ms" to stamp)),
+            json("payload" to json("content" to text, "timestamp_ms" to stamp),
+                "sensitive" to (description.extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true)),
             background = true,
         ) { result ->
             if (rawStamp > 0L && inFlightClipStamp == rawStamp) inFlightClipStamp = -1L
             if (rawStamp <= 0L && inFlightClipText == text) inFlightClipText = ""
+            val skipped = (result.getOrNull() as? JSONObject)?.optBoolean("skipped", false) == true
             result.onSuccess {
+                if (skipped) return@onSuccess
                 lastPushedClipText = text
                 if (rawStamp > 0L) prefs.edit().putLong("clipboard_stamp", rawStamp).apply()
                 else prefs.edit().putString("clipboard_last_text", text).apply()
             }
-            if (alive && revision == clipboardRevision) reconcileClipboard()
+            if (!skipped && alive && revision == clipboardRevision) reconcileClipboard()
         }
     }
 
@@ -2117,6 +2193,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 }
             }
             "clipboard" -> {
+                clipboardPaused = Core.settings(this).optBoolean("clipboard_paused", false)
                 val cached = clipboardItems
                 if (cached != null) showRing(cached)
                 val fetchSeq = clipboardMutationSeq
@@ -3997,6 +4074,141 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         }
     }
 
+    private fun readyClipboardImage(sha: String, path: String?): File? {
+        if (path.isNullOrBlank()) return null
+        val file = ClipboardFileProvider.imageFile(this, sha) ?: return null
+        return file.takeIf { File(path).canonicalFile == it }
+    }
+
+    private fun copyClipboardImage(sha: String, id: String) {
+        val clip = ClipData.newUri(contentResolver, "Vitral", ClipboardFileProvider.imageUri(this, sha))
+        clip.description.extras = android.os.PersistableBundle().apply { putString(copyMarker, id) }
+        clipboard.setPrimaryClip(clip)
+        systemCopyId = id
+        lastAppliedImageSha = sha
+    }
+
+    private fun sendClipboardImage(item: ClipboardItemSnapshot) {
+        val sha = item.sha256 ?: return
+        if (readyClipboardImage(sha, item.blobPath) == null) {
+            message("请先下载原图")
+            return
+        }
+        Core.call(this, "clipboard-promote", json("id" to item.id), background = true) { result ->
+            result.onSuccess { syncClipboardInBackground() }
+                .onFailure { if (alive) message("同步失败：${it.message.orEmpty()}") }
+        }
+        val ic = currentInputConnection
+        val accepted = if (!rawKeyEditor && editorAcceptsPng(currentInputEditorInfo?.contentMimeTypes) && ic != null) {
+            // An editor may advertise PNG and still reject content while its connection closes.
+            runCatching {
+                ic.finishComposingText()
+                ic.commitContent(
+                    InputContentInfo(ClipboardFileProvider.imageUri(this, sha), ClipDescription("Vitral Image", arrayOf("image/png")), null),
+                    InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION, null,
+                )
+            }.getOrDefault(false)
+        } else false
+        if (!accepted) {
+            copyClipboardImage(sha, item.id)
+            message("图片已复制，请长按输入框粘贴")
+        }
+        lastCommittedText = ""
+        Core.call(this, "reset-commit-context")
+        cancelPrediction()
+        invalidateSurroundingCache()
+        switch("keys")
+    }
+
+    private fun loadClipboardThumbnail(view: ImageView, item: ClipboardItemSnapshot) {
+        val paths = listOfNotNull(item.thumbPath, item.blobPath).distinct()
+        if (paths.isEmpty()) return
+        val cacheKey = paths.joinToString("|")
+        val cached = clipboardBitmaps.get(cacheKey)
+        if (cached != null) {
+            view.setImageBitmap(cached)
+            return
+        }
+        val target = dp(72)
+        clipboardImageLoader.execute {
+            val bitmap = paths.firstNotNullOfOrNull { path -> runCatching {
+                val root = noBackupFilesDir.canonicalFile
+                val file = File(path).canonicalFile
+                if (!file.toPath().startsWith(File(root, "clipboard-thumbs").toPath()) &&
+                    !file.toPath().startsWith(File(root, "clipboard-blobs").toPath())) return@runCatching null
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(file.path, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+                var sample = 1
+                while (bounds.outWidth / sample > target * 2 || bounds.outHeight / sample > target * 2) sample *= 2
+                BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample })
+            }.getOrNull() }
+            if (bitmap != null && !Thread.currentThread().isInterrupted) {
+                clipboardBitmaps.put(cacheKey, bitmap)
+                main.post { if (alive && view.isAttachedToWindow) view.setImageBitmap(bitmap) }
+            }
+        }
+    }
+
+    private val clipboardPendingActions = mutableSetOf<String>()
+
+    private fun mutateClipboardPanel(command: String, args: JSONObject, key: String) {
+        if (!clipboardPendingActions.add(key)) return
+        val seq = ++clipboardMutationSeq
+        Core.call(this, command, args, background = true) { result ->
+            clipboardPendingActions.remove(key)
+            result.onSuccess { syncClipboardInBackground() }.onFailure { if (alive) message(it.message.orEmpty()) }
+            if (alive && active && mode == "clipboard" && seq == clipboardMutationSeq) {
+                Core.call(this, "clipboard-state", background = true) { refreshed ->
+                    if (alive && active && mode == "clipboard" && seq == clipboardMutationSeq) {
+                        refreshed.onSuccess { value ->
+                            (value as? JSONObject)?.let {
+                                clipboardItems = parseClipboardRing(it)
+                                showRing(clipboardItems.orEmpty())
+                            }
+                        }.onFailure { message(it.message.orEmpty()) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun toggleClipboardPaused() {
+        if (clipboardPausePending) return
+        clipboardPausePending = true
+        val previous = Core.settings(this).optBoolean("clipboard_paused", false)
+        val paused = !previous
+        val version = Core.bumpClipboardPausedVersion()
+        clipboardPaused = paused
+        val settings = Core.settings(this).put("clipboard_paused", paused)
+        getSharedPreferences("vitral", 0).edit().putString("settings", settings.toString()).apply()
+        if (alive && active && mode == "clipboard") showRing(clipboardItems.orEmpty())
+        Core.call(this, "clipboard-set-paused", json("paused" to paused), background = true) { result ->
+            clipboardPausePending = false
+            result.onSuccess {
+                val latest = Core.settings(this)
+                if (Core.clipboardPausedVersion.get() == version && latest.optBoolean("clipboard_paused", false) == paused) {
+                    latest.put("clipboard_paused", paused)
+                    getSharedPreferences("vitral", 0).edit().putString("settings", latest.toString()).apply()
+                }
+                clipboardPaused = Core.settings(this).optBoolean("clipboard_paused", false)
+                if (alive && active && mode == "clipboard") showRing(clipboardItems.orEmpty())
+            }
+            result.onFailure {
+                if (Core.clipboardPausedVersion.get() == version) {
+                    Core.bumpClipboardPausedVersion()
+                    val reverted = Core.settings(this).put("clipboard_paused", previous)
+                    getSharedPreferences("vitral", 0).edit().putString("settings", reverted.toString()).apply()
+                }
+                clipboardPaused = Core.settings(this).optBoolean("clipboard_paused", false)
+                if (alive) {
+                    if (active && mode == "clipboard") showRing(clipboardItems.orEmpty())
+                    message(it.message.orEmpty())
+                }
+            }
+        }
+    }
+
     private fun showRing(items: List<ClipboardItemSnapshot>) {
         val dark = isDarkTheme
         clipboardScrollView?.scrollY?.let { clipboardScrollY = it }
@@ -4011,22 +4223,6 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         body.addView(scroll, -1, -1)
         clipboardScrollView = scroll
 
-        if (items.isEmpty()) {
-            clipboardScrollY = 0
-            list.addView(
-                TextView(this).apply {
-                    text = "暂无剪贴板记录\n复制文本后将自动同步并显示在此处"
-                    textSize = 13f
-                    gravity = Gravity.CENTER
-                    setPadding(dp(16), dp(28), dp(16), dp(28))
-                    setTextColor(
-                        (if (dark) T.Dark.textSecondaryArgb else T.Light.textSecondaryArgb).toInt()
-                    )
-                }
-            )
-            return
-        }
-
         val headerRow =
             LinearLayout(this).apply {
                 gravity = Gravity.CENTER_VERTICAL
@@ -4034,7 +4230,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             }
         headerRow.addView(
             TextView(this).apply {
-                text = "共 ${items.size} 条 · 点击粘贴 · 长按设简码"
+                text = "共 ${items.size} 条 · 点击粘贴/发图"
                 textSize = 11.5f
                 setTextColor(
                     (if (dark) T.Dark.textSecondaryArgb else T.Light.textSecondaryArgb).toInt()
@@ -4042,6 +4238,9 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             },
             LinearLayout.LayoutParams(0, -2, 1f),
         )
+        headerRow.addView(label(if (clipboardPaused) "恢复" else "暂停", highlight = clipboardPaused, subtle = true) {
+            toggleClipboardPaused()
+        })
         headerRow.addView(
             label("清空未置顶", subtle = true) {
                 val seq = ++clipboardMutationSeq
@@ -4079,13 +4278,13 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         )
         list.addView(headerRow)
 
-        // Quick filter bar (全部 / 收藏 / 链接 / 数字)
+        // Keep all presets reachable on narrow floating keyboards.
         val filterRow =
             LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(dp(2), 0, dp(2), dp(6))
             }
-        val presets = listOf("all" to "全部", "pinned" to "收藏", "links" to "链接", "numbers" to "数字")
+        val presets = listOf("all" to "全部", "pinned" to "置顶", "images" to "图片", "links" to "链接", "numbers" to "数字")
         for ((presetKey, presetLabel) in presets) {
             val selected = clipboardFilterPreset == presetKey
             filterRow.addView(
@@ -4099,13 +4298,34 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 LinearLayout.LayoutParams(-2, -2).apply { setMargins(0, 0, dp(6), 0) },
             )
         }
-        list.addView(filterRow)
+        list.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(filterRow)
+        })
 
-        val visibleItems = filterClipboardItems(items, "", preset = clipboardFilterPreset)
+        val cards = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        // An ordinary editor surface lets the selected IME compose Chinese search text.
+        val search = label(clipboardSearchQuery.ifBlank { "搜索内容、文件名或图片文字" }, subtle = true) {
+            getSharedPreferences("vitral", 0).edit().putString("clipboard_search_query", clipboardSearchQuery).apply()
+            startActivity(Intent(this, SettingsActivity::class.java).setAction(ACTION_CLIPBOARD_SEARCH)
+                .putExtra("return_package", currentInputEditorInfo?.packageName)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS))
+        }.apply { contentDescription = "搜索剪贴板"; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
+        list.addView(search, LinearLayout.LayoutParams(-1, dp(44)))
+        list.addView(cards)
+        showClipboardCards(cards, items)
+        val targetScrollY = clipboardScrollY
+        if (targetScrollY > 0) scroll.post { scroll.scrollTo(0, targetScrollY) }
+    }
+
+    private fun showClipboardCards(list: LinearLayout, items: List<ClipboardItemSnapshot>) {
+        val dark = isDarkTheme
+        list.removeAllViews()
+        val visibleItems = filterClipboardItems(items, clipboardSearchQuery, preset = clipboardFilterPreset)
         if (visibleItems.isEmpty()) {
             list.addView(
                 TextView(this).apply {
-                    text = "该分类下暂无剪贴板记录"
+                    text = if (items.isEmpty()) "暂无剪贴板记录，复制文本或图片后显示在此处" else "没有匹配的剪贴板记录"
                     textSize = 12.5f
                     gravity = Gravity.CENTER
                     setPadding(dp(12), dp(20), dp(12), dp(20))
@@ -4162,7 +4382,19 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                     }
                 val content = item.content
                 val codeText = item.shortcutCode
-                if (codeText != null) {
+                if (item.kind == "image") {
+                    val thumbnail = ImageView(this).apply {
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        background = pillDrawable(if (dark) 0x20FFFFFFL else 0x180F172AL, 8)
+                        clipToOutline = true
+                        contentDescription = item.sourceName ?: "图片 ${item.width}×${item.height}"
+                        isFocusable = true
+                        setOnClickListener { sendClipboardImage(item) }
+                    }
+                    card.addView(thumbnail, LinearLayout.LayoutParams(dp(56), dp(56)).apply { setMargins(0, 0, dp(8), 0) })
+                    loadClipboardThumbnail(thumbnail, item)
+                }
+                if (codeText != null && item.kind != "image") {
                     val codeBadge =
                         label(codeText, highlight = true, mono = true) {
                             currentInputConnection?.commitText(content, 1)
@@ -4186,14 +4418,23 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 val textView =
                     TextView(this).apply {
                         val preview = clipboardPreviewText(content, 220)
-                        text = if (content.length > 220) "$preview (${content.length}字)" else preview
+                        text = if (item.kind == "image") {
+                            val size = android.text.format.Formatter.formatShortFileSize(this@VitralIme, item.byteLen)
+                            val name = item.sourceName ?: "图片 ${item.width}×${item.height}"
+                            "$name\n$size · ${item.sourceDevice ?: "未知设备"}" +
+                                (item.ocrText?.let { "\n${clipboardPreviewText(it, 60)}" } ?: "")
+                        } else if (content.length > 220) "$preview (${content.length}字)" else preview
                         textSize = 13.5f
-                        maxLines = 2
+                        maxLines = if (item.kind == "image" && item.ocrText != null) 3 else 2
                         ellipsize = android.text.TextUtils.TruncateAt.END
                         setTextColor(
                             (if (dark) T.Dark.textPrimaryArgb else T.Light.textPrimaryArgb).toInt()
                         )
                         setOnClickListener {
+                            if (item.kind == "image") {
+                                sendClipboardImage(item)
+                                return@setOnClickListener
+                            }
                             currentInputConnection?.commitText(content, 1)
                             lastCommittedText = ""
                             Core.call(this@VitralIme, "reset-commit-context")
@@ -4210,7 +4451,18 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                     }
                 card.addView(textView, LinearLayout.LayoutParams(0, -2, 1f))
 
-                if (content.length >= 4) {
+                val actions = if (item.kind == "image") LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    card.addView(this, LinearLayout.LayoutParams(-2, -2))
+                } else card
+                if (item.kind == "image" && readyClipboardImage(item.sha256.orEmpty(), item.blobPath) == null) {
+                    actions.addView(label("下载原图", subtle = true) {
+                        val sha = item.sha256 ?: return@label
+                        mutateClipboardPanel("clipboard-fetch-blob", json("sha256" to sha), "fetch:$sha")
+                    }.apply { textSize = 11.5f; setPadding(dp(4), dp(6), dp(4), dp(6)) })
+                }
+                if (item.kind != "image" && content.length >= 4) {
                     val splitBtn =
                         label("分词", subtle = true) {
                             showClipboardTokenize(content)
@@ -4252,16 +4504,15 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                             toggleClipboardPin(item)
                         }
                     }
-                card.addView(pinBtn, LinearLayout.LayoutParams(dp(34), dp(30)))
+                actions.addView(pinBtn, LinearLayout.LayoutParams(dp(34), dp(30)))
+                actions.addView(label("删除", subtle = true) {
+                    mutateClipboardPanel("clipboard-delete", json("id" to item.id), "delete:${item.id}")
+                }.apply { textSize = 11.5f; setPadding(dp(5), dp(6), dp(5), dp(6)) })
 
                 val lp =
                     LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(3), 0, dp(3)) }
                 list.addView(card, lp)
             }
-        }
-        val targetScrollY = clipboardScrollY
-        if (targetScrollY > 0) {
-            scroll.post { scroll.scrollTo(0, targetScrollY) }
         }
     }
 

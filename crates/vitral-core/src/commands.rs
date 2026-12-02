@@ -54,7 +54,7 @@ fn keycode(key: &str) -> Result<u32> {
 }
 
 pub fn execute(core: &VitralCore, cmd: &str, v: &Value) -> Result<Value> {
-    Ok(match cmd {
+    let mut result = match cmd {
         "context-next-hints" => json!({"hints": core.context_next_hints(
             v["context_before"].as_str().unwrap_or(""), v["prediction_text"].as_str(),
         )}),
@@ -184,11 +184,76 @@ pub fn execute(core: &VitralCore, cmd: &str, v: &Value) -> Result<Value> {
                 arg(v, "payload")?
             };
             if cmd == "clipboard-push" {
-                to_value(core.clipboard_push(payload))?
+                let force = v["force"]
+                    .as_bool()
+                    .or_else(|| v["payload"]["force"].as_bool())
+                    .unwrap_or(false);
+                let sensitive = v["sensitive"]
+                    .as_bool()
+                    .or_else(|| v["payload"]["sensitive"].as_bool())
+                    .unwrap_or(false);
+                let (state, skipped) = core.clipboard_push_checked_with_status(payload, force, sensitive)?;
+                let mut state = to_value(state)?;
+                if skipped { state["skipped"] = json!(true); }
+                state
             } else {
-                to_value(core.clipboard_ingest_remote(payload, arg(v, "is_cold_boot")?))?
+                to_value(core.clipboard_ingest_remote_checked(payload, arg(v, "is_cold_boot")?)?)?
             }
         }
+        "clipboard-push-image" => {
+            let (state, skipped) = core.clipboard_push_image_with_status(
+                v["file_path"].as_str().map(Path::new), None, v["raw_bytes_b64"].as_str(),
+                v["source_name"].as_str().map(str::to_owned), v["source_url"].as_str().map(str::to_owned),
+                v["timestamp_ms"].as_u64(), v["from_file_drop"].as_bool().unwrap_or(false),
+                v["sensitive"].as_bool().unwrap_or(false),
+            )?;
+            let mut state = to_value(state)?;
+            if skipped { state["skipped"] = json!(true); }
+            state
+        }
+        "clipboard-delete" => to_value(core.clipboard_delete(string(v, "id")?)?)?,
+        "clipboard-edit" => {
+            to_value(core.clipboard_edit(string(v, "id")?, string(v, "content")?.to_owned())?)?
+        }
+        "clipboard-set-group" => {
+            let group: Option<String> = v
+                .get("group")
+                .map(|_| arg(v, "group"))
+                .transpose()?
+                .flatten();
+            to_value(core.clipboard_set_group(string(v, "id")?, group.as_deref())?)?
+        }
+        "clipboard-promote" => to_value(core.clipboard_promote_with_plain_text(
+            string(v, "id")?,
+            v.get("as_plain_text")
+                .map(|_| arg(v, "as_plain_text"))
+                .transpose()?
+                .unwrap_or(false),
+        )?)?,
+        "clipboard-merge-paste" => {
+            let ids: Vec<String> = arg(v, "ids")?;
+            let separator = v.get("separator")
+                .map(|_| string(v, "separator"))
+                .transpose()?
+                .unwrap_or("\n");
+            json!({"text":core.clipboard_merge_paste(&ids, separator)?,"count":ids.len()})
+        }
+        "clipboard-ocr-image" => core.clipboard_ocr_image(
+            v.get("id").map(|_| string(v, "id")).transpose()?,
+            v.get("sha256").map(|_| string(v, "sha256")).transpose()?,
+        )?,
+        "clipboard-set-ocr-text" => core.clipboard_set_ocr_text(
+            v.get("id").map(|_| string(v, "id")).transpose()?,
+            v.get("sha256").map(|_| string(v, "sha256")).transpose()?,
+            string(v, "text")?,
+        )?,
+        "clipboard-fetch-blob" => core.clipboard_fetch_blob(string(v, "sha256")?)?,
+        "clipboard-export-image" => {
+            core.clipboard_export_image(string(v, "sha256")?, Path::new(string(v, "dest_path")?))?;
+            json!({"ok":true})
+        }
+        "clipboard-set-paused" => to_value(core.clipboard_set_paused(arg(v, "paused")?))?,
+        "clipboard-media-stats" => core.clipboard_media_stats(),
         "clipboard-state" => to_value(core.clipboard_state())?,
         "sync-status" => to_value(core.sync_status())?,
         "cloud-check" => { core.check_cloud_connection()?; json!({"connected": true}) },
@@ -281,5 +346,39 @@ pub fn execute(core: &VitralCore, cmd: &str, v: &Value) -> Result<Value> {
             result
         }
         _ => return Err(format!("unknown command {cmd}").into()),
-    })
+    };
+    enrich_clipboard_paths(core, &mut result);
+    Ok(result)
+}
+
+fn enrich_clipboard_paths(core: &VitralCore, value: &mut Value) {
+    match value {
+        Value::Array(values) => {
+            for value in values {
+                enrich_clipboard_paths(core, value);
+            }
+        }
+        Value::Object(object) => {
+            if let Some(media) = object.get_mut("media").and_then(Value::as_object_mut) {
+                if let Some(sha) = media
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                {
+                    if let Ok(store) = core.clipboard_blob_store() {
+                        if let Some(path) = store.blob_path(&sha) {
+                            media.insert("blob_path".into(), json!(path));
+                        }
+                        if let Some(path) = store.thumb_path(&sha) {
+                            media.insert("thumb_path".into(), json!(path));
+                        }
+                    }
+                }
+            }
+            for value in object.values_mut() {
+                enrich_clipboard_paths(core, value);
+            }
+        }
+        _ => {}
+    }
 }

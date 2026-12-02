@@ -2,8 +2,13 @@
 pub mod windows_host;
 #[cfg(windows)]
 mod windows_clipboard;
+#[cfg(windows)] mod windows_quick_paste;
+#[cfg(any(windows, test))]
+pub(crate) mod windows_dib;
 pub mod ai;
 pub mod clip;
+pub mod clip_media;
+pub mod clip_ocr;
 pub mod commands;
 pub mod dav;
 pub mod eng;
@@ -61,6 +66,35 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use vitral_tokens::validate_generated_parity;
+
+fn clipboard_entry_available(
+    store: Option<&clip_media::ClipboardBlobStore>,
+    entry: &clip::ClipboardEntry,
+    max_bytes: u64,
+) -> bool {
+    if entry.validate_shape().is_err() {
+        return false;
+    }
+    if entry.kind != clip::ClipboardKind::Image {
+        return true;
+    }
+    let Some(media) = entry.media.as_ref() else {
+        return false;
+    };
+    if max_bytes == 0 || media.byte_len > max_bytes {
+        return false;
+    }
+    let Some(store) = store else {
+        return false;
+    };
+    store.read_blob(&media.sha256).is_ok_and(|png| {
+        png.is_some_and(|png| {
+            png.len() as u64 == media.byte_len
+                && png.len() as u64 <= max_bytes
+                && png.starts_with(b"\x89PNG\r\n\x1a\n")
+        })
+    })
+}
 
 pub struct InputState {
     pub engine: EngineState,
@@ -143,6 +177,7 @@ struct SyncStateIo {
 
 pub struct VitralCore {
     local_dir: Option<std::path::PathBuf>,
+    clipboard_blobs: Option<clip_media::ClipboardBlobStore>,
     retention_backup_dir: Option<std::path::PathBuf>,
     clipboard_io: Mutex<()>,
     clipboard_current_io: Mutex<()>,
@@ -215,6 +250,7 @@ impl VitralCore {
         } else {
             EngineConfig::parse_json(config_json)?
         };
+        config.clipboard_lan_friends = config.clipboard_lan_friends.iter().map(|url| lan::normalize_friend_url(url)).collect::<Result<_, _>>()?;
         shortcuts::normalize(&mut config.shortcuts).map_err(VitralError::InvalidArgument)?;
         if config.clipboard_ring_capacity == 0 {
             return Err(VitralError::InvalidArgument(
@@ -243,6 +279,7 @@ impl VitralCore {
         engine.pure_rust.get_gram();
         let local_dir = (!engine.config.data_dir.is_empty())
             .then(|| std::path::PathBuf::from(&engine.config.data_dir));
+        let clipboard_blobs = local_dir.as_ref().map(clip_media::ClipboardBlobStore::new).transpose()?;
         let retention_backup_dir = engine.config.state_dir.as_deref()
             .filter(|dir| !dir.trim().is_empty())
             .map(std::path::PathBuf::from)
@@ -284,8 +321,24 @@ impl VitralCore {
                 imported_lexicon.write().inject_hotwords(&snapshot.imported_entries);
             }
             if let Some(memory)=local::load(dir,"app-languages.json")? {engine.app_lang_memory=memory;}
-            if let Some(ring)=local::load(dir,"clipboard-history.json")? { clipboard.restore_ring_cold_boot(ring); }
-            if let Some(current)=local::load(dir,"clipboard-current.json")? { clipboard.restore_current(current); }
+            let mut current = local::load::<clip::ClipboardCurrent>(dir,"clipboard-current.json")?;
+            if let Some(entry) = current.as_mut().and_then(|c| c.current_copy.as_mut()) {
+                if entry.timestamp_ms == u64::MAX {
+                    entry.timestamp_ms = 0;
+                }
+            }
+            if let Some(mut ring) = local::load::<Vec<clip::ClipboardEntry>>(dir,"clipboard-history.json")? {
+                for entry in &mut ring {
+                    if entry.timestamp_ms == u64::MAX {
+                        entry.timestamp_ms = 0;
+                    }
+                }
+                if let Some(entry) = ring.iter().filter(|_| current.is_none()).max_by_key(|entry| clip::copy_order(entry)).filter(|entry| clipboard_entry_available(clipboard_blobs.as_ref(),entry, engine.config.clipboard_cloud_image_max_mb.saturating_mul(1024 * 1024))) { clipboard.observe_current(entry.clone()); }
+                clipboard.replace_ring(ring);
+            }
+            if let Some(current) = current {
+                if current.current_copy.as_ref().is_none_or(|entry| clipboard_entry_available(clipboard_blobs.as_ref(),entry, clip_media::MAX_CLIPBOARD_IMAGE_BYTES as u64)) { clipboard.restore_current(current); }
+            }
         }
         let backup_pending = match &local_dir {
             Some(dir) => local::load(dir, "backup-pending.json")?.unwrap_or(false),
@@ -301,6 +354,7 @@ impl VitralCore {
         Ok(Self {
             prediction: predict::PredictEngine::with_audit(privacy_audit.clone(), offline_guard.clone()),
             local_dir,
+            clipboard_blobs,
             retention_backup_dir,
             clipboard_io: Mutex::new(()),
             clipboard_current_io: Mutex::new(()),
@@ -622,15 +676,34 @@ impl VitralCore {
     pub fn poll_services(&self) -> Result<QuickPasteState, VitralError> {
         self.sync_tier1(Tier1Sync::Local)?;
         let clipboard = self.poll_clipboard()?;
-        if self.is_pure_offline() { return Ok(clipboard); }
-        self.sync_tier1(Tier1Sync::All)?;
+        if !self.is_pure_offline() {
+            self.sync_tier1(Tier1Sync::All)?;
+        }
         let cleanup = {
             let mut s = self.sync.lock();
-            let due = s.dav_config.is_some() && s.last_cleanup.is_none_or(|last| last.elapsed().as_secs() >= 3600);
-            if due { s.last_cleanup = Some(std::time::Instant::now()); }
+            let due = s
+                .last_cleanup
+                .is_none_or(|last| last.elapsed().as_secs() >= 3600);
+            if due {
+                s.last_cleanup = Some(std::time::Instant::now());
+            }
             due
         };
-        if cleanup { self.relay_cleanup_orphans()?; }
+        if cleanup {
+            self.gc_local_clipboard_media()?;
+            let (cfg, referenced) = {
+                let s = self.sync.lock();
+                (s.dav_config.clone(), s.clipboard.referenced_cloud_blobs()?)
+            };
+            if let Some(cfg) = cfg.filter(|_| !self.is_pure_offline()) {
+                self.relay_cleanup_orphans()?;
+                self.track_cloud(dav::gc_clipboard_blobs(
+                    &self.offline_guard,
+                    &cfg,
+                    &referenced,
+                ))?;
+            }
+        }
         Ok(clipboard)
     }
 
@@ -673,7 +746,41 @@ impl VitralCore {
         self.save_clipboard(&mut io, writes);
     }
 
+    fn publish_cloud_clipboard_image(
+        &self,
+        cfg: &DavConfig,
+        entry: &mut clip::ClipboardEntry,
+    ) -> Result<(), VitralError> {
+        entry.validate_shape()?;
+        if entry.kind != clip::ClipboardKind::Image {
+            return Ok(());
+        }
+        let media = entry.media.as_mut().expect("validated image metadata");
+        let png = self
+            .clipboard_blob_store()?
+            .read_blob(&media.sha256)?
+            .ok_or_else(|| {
+                VitralError::InvalidArgument("clipboard image blob is missing".into())
+            })?;
+        if png.len() as u64 != media.byte_len {
+            return Err(VitralError::InvalidArgument(
+                "clipboard image byte length mismatch".into(),
+            ));
+        }
+        let mut nonce = [0u8; 16];
+        getrandom::getrandom(&mut nonce).map_err(|error| {
+            VitralError::Internal(format!("clipboard upload ID generation failed: {error}"))
+        })?;
+        let upload_id: String = nonce.iter().map(|byte| format!("{byte:02x}")).collect();
+        let name = format!("{}_{upload_id}", media.sha256);
+        dav::upload_clipboard_blob(&self.offline_guard, cfg, &name, &png)?;
+        media.cloud_blob = Some(name);
+        Ok(())
+    }
+
     pub fn poll_clipboard_current(&self) -> Result<QuickPasteState, VitralError> {
+        let paused = self.input.lock().engine.config.clipboard_paused;
+        if paused { return Ok(self.quick_paste_state()); }
         let _current_io = self.clipboard_current_io.lock();
         self.consume_lan_clipboard();
         self.flush_dirty_clipboard(false);
@@ -694,18 +801,100 @@ impl VitralCore {
                 .and(s.current_copy_etag.clone());
             (cfg.clone(), current, etag)
         };
-        let result = self.track_cloud(dav::sync_current_copy(
+        let limit = self
+            .input
+            .lock()
+            .engine
+            .config
+            .clipboard_cloud_image_max_mb
+            .saturating_mul(1024 * 1024);
+        let publish = current.as_ref().filter(|entry| {
+            entry.kind != clip::ClipboardKind::Image
+                || entry.media.as_ref().is_some_and(|media| {
+                    clip_media::is_valid_sha256(&media.sha256) && media.byte_len <= limit
+                })
+        });
+        // The callback runs only after GET selects the local entry for conditional PUT.
+        let result = self.track_cloud(dav::sync_current_copy_with_upload(
             &self.offline_guard,
             &cfg,
-            current.as_ref(),
+            publish,
             etag.as_deref(),
+            |entry| self.publish_cloud_clipboard_image(&cfg, entry),
         ))?;
+        if let Some(entry) = result.entry.as_ref() {
+            self.track_cloud(entry.validate_shape())?;
+            if entry.kind == clip::ClipboardKind::Image
+                && (limit == 0
+                    || entry
+                        .media
+                        .as_ref()
+                        .is_some_and(|media| media.byte_len > limit))
+            {
+                return Ok(self.quick_paste_state());
+            }
+        }
+        let prepared = self.track_cloud((|| {
+            let prepared = if let Some(entry) = result
+                .entry
+                .as_ref()
+                .filter(|entry| entry.kind == clip::ClipboardKind::Image)
+            {
+                if clipboard_entry_available(self.clipboard_blobs.as_ref(), entry, limit) {
+                    None
+                } else {
+                    let media = entry
+                        .media
+                        .as_ref()
+                        .filter(|media| clip_media::is_valid_sha256(&media.sha256))
+                        .ok_or_else(|| {
+                            VitralError::InvalidArgument("invalid remote image metadata".into())
+                        })?;
+                    let png = dav::download_clipboard_blob(
+                        &self.offline_guard,
+                        &cfg,
+                        &media.sha256,
+                        media.cloud_blob.as_deref(),
+                        Some(media.byte_len),
+                        limit.min(clip_media::MAX_CLIPBOARD_IMAGE_BYTES as u64) as usize,
+                    )?
+                    .ok_or_else(|| {
+                        VitralError::NotFound(
+                            "current clipboard image blob not uploaded yet".into(),
+                        )
+                    });
+                    let png = png?;
+                    let image = self.clipboard_blob_store()?.prepare_png(
+                        &png,
+                        media.source_name.clone(),
+                        media.source_url.clone(),
+                    )?;
+                    Some((png, image))
+                }
+            } else {
+                None
+            };
+            Ok(prepared)
+        })())?;
         let version = result
             .etag
             .as_ref()
             .and_then(|_| result.entry.as_ref().or(current.as_ref()))
             .map(|entry| (entry.timestamp_ms, entry.id.clone()));
         let mut io = self.sync_state_io.lock();
+        if self.is_pure_offline() || self.sync.lock().dav_config.as_ref() != Some(&cfg) {
+            return Ok(self.sync.lock().clipboard.quick_paste_state());
+        }
+        if let Some((png, image)) = prepared {
+            self.clipboard_blob_store()?.put_prepared(&png, &image)?;
+        }
+        if result.entry.as_ref().is_some_and(|entry| {
+            !clipboard_entry_available(self.clipboard_blobs.as_ref(), entry, limit)
+        }) {
+            return Err(VitralError::NotFound(
+                "current clipboard image blob is not available".into(),
+            ));
+        }
         let writes = {
             let mut s = self.sync.lock();
             if self.is_pure_offline() || s.dav_config.as_ref() != Some(&cfg) {
@@ -713,11 +902,16 @@ impl VitralCore {
             }
             s.current_copy_etag = result.etag;
             s.current_copy_version = version;
-            let changed = result
-                .entry
-                .is_some_and(|entry| s.clipboard.observe_current(entry));
+            let mut changed = false;
+            let mut reference_changed = false;
+            if let Some(entry) = result.entry {
+                changed = s.clipboard.observe_current(entry.clone());
+                reference_changed = s.clipboard.apply_cloud_reference(&entry);
+            }
             ClipboardWrites {
-                current: (changed && self.local_dir.is_some())
+                history: (reference_changed && self.local_dir.is_some())
+                    .then(|| s.clipboard.export_ring()),
+                current: ((changed || reference_changed) && self.local_dir.is_some())
                     .then(|| s.clipboard.current().clone()),
                 ..Default::default()
             }
@@ -728,6 +922,8 @@ impl VitralCore {
     }
 
     pub fn poll_clipboard(&self) -> Result<QuickPasteState, VitralError> {
+        let paused = self.input.lock().engine.config.clipboard_paused;
+        if paused { return Ok(self.quick_paste_state()); }
         let first_current = self.poll_clipboard_current().map(|_| ());
         self.poll_clipboard_history(first_current)
     }
@@ -736,9 +932,11 @@ impl VitralCore {
         &self,
         first_current: Result<(), VitralError>,
     ) -> Result<QuickPasteState, VitralError> {
+        let paused = self.input.lock().engine.config.clipboard_paused;
+        if paused { return Ok(self.quick_paste_state()); }
         let _io = self.clipboard_io.lock();
         self.flush_dirty_clipboard(true);
-        let (cfg, before, changes, capacity) = {
+        let (cfg, mut before, mut changes, capacity) = {
             let s = self.sync.lock();
             let Some(cfg) = s.dav_config.as_ref().filter(|_| !self.is_pure_offline()) else {
                 return Ok(s.clipboard.quick_paste_state());
@@ -750,34 +948,165 @@ impl VitralCore {
                 s.clipboard.capacity(),
             )
         };
+        let limit = self
+            .input
+            .lock()
+            .engine
+            .config
+            .clipboard_cloud_image_max_mb
+            .saturating_mul(1024 * 1024);
+        let mut publishing = before.clone();
+        let mut fresh_image_ids = std::collections::BTreeSet::new();
+        for entry in publishing.iter_mut().filter(|entry| {
+            changes.is_fresh_image(&entry.id) && entry.kind == clip::ClipboardKind::Image
+        }) {
+            if entry
+                .media
+                .as_ref()
+                .is_some_and(|media| media.byte_len <= limit)
+                && clipboard_entry_available(
+                    self.clipboard_blobs.as_ref(),
+                    entry,
+                    clip_media::MAX_CLIPBOARD_IMAGE_BYTES as u64,
+                )
+            {
+                self.track_cloud(self.publish_cloud_clipboard_image(&cfg, entry))?;
+                fresh_image_ids.insert(entry.id.clone());
+            }
+        }
         let fetched = self.track_cloud(if changes.is_empty() {
             dav::download_clipboard_ring(&self.offline_guard, &cfg)
         } else {
-            dav::merge_clipboard_ring(&self.offline_guard, &cfg, &changes, &before, capacity)
-                .map(Some)
+            dav::merge_clipboard_ring(
+                &self.offline_guard,
+                &cfg,
+                &changes,
+                &publishing,
+                capacity,
+                &fresh_image_ids,
+            )
+            .map(Some)
         })?;
+        // Immediately acknowledge published image IDs under the same WebDAV config
+        // before pure-offline transitions or remote-media disk writes can return early.
+        if !fresh_image_ids.is_empty() {
+            let mut io = self.sync_state_io.lock();
+            let ack_writes = {
+                let mut s = self.sync.lock();
+                let mut writes = ClipboardWrites::default();
+                if s.dav_config.as_ref() == Some(&cfg) {
+                    let ring_matched_before = s.clipboard.ring_matches(&before);
+                    for id in &fresh_image_ids {
+                        if let Some(entry) = publishing.iter().find(|entry| &entry.id == id) {
+                            if s.clipboard.apply_cloud_reference(entry) {
+                                writes.history =
+                                    self.local_dir.as_ref().map(|_| s.clipboard.export_ring());
+                                writes.current =
+                                    self.local_dir.as_ref().map(|_| s.clipboard.current().clone());
+                            }
+                        }
+                        if s.clipboard_changes.mark_image_published(id) {
+                            writes.changes =
+                                self.local_dir.as_ref().map(|_| s.clipboard_changes.clone());
+                        }
+                        changes.mark_image_published(id);
+                    }
+                    if ring_matched_before {
+                        before = s.clipboard.export_ring();
+                    }
+                }
+                writes
+            };
+            self.save_clipboard(&mut io, ack_writes);
+        }
+        let prepared = fetched
+            .as_ref()
+            .map(|entries| self.prepare_remote_clipboard_media(&cfg, entries))
+            .unwrap_or_default();
         let mut io = self.sync_state_io.lock();
+        if self.is_pure_offline() || self.sync.lock().dav_config.as_ref() != Some(&cfg) {
+            return Ok(self.sync.lock().clipboard.quick_paste_state());
+        }
+        for (png, image) in prepared {
+            self.clipboard_blob_store()?.put_prepared(&png, &image)?;
+        }
+        let latest_ready = fetched
+            .iter()
+            .flatten()
+            .max_by_key(|entry| clip::copy_order(entry))
+            .filter(|entry| {
+                entry.kind != clip::ClipboardKind::Image
+                    || entry
+                        .media
+                        .as_ref()
+                        .is_some_and(|media| media.byte_len <= limit)
+            })
+            .filter(|entry| clipboard_entry_available(self.clipboard_blobs.as_ref(), entry, limit));
         let (current_changed, writes) = {
             let mut s = self.sync.lock();
             let mut writes = ClipboardWrites::default();
             let mut current_changed = false;
             if !self.is_pure_offline() && s.dav_config.as_ref() == Some(&cfg) {
-                let latest = fetched
-                    .iter()
-                    .flatten()
-                    .max_by_key(|entry| clip::copy_order(entry));
-                current_changed =
-                    latest.is_some_and(|entry| s.clipboard.observe_current(entry.clone()));
-                if s.clipboard.ring_matches(&before) && s.clipboard_changes == changes {
+                let history_unchanged =
+                    s.clipboard.ring_matches(&before) && s.clipboard_changes == changes;
+                current_changed = latest_ready
+                    .filter(|entry| {
+                        s.clipboard
+                            .current()
+                            .current_copy
+                            .as_ref()
+                            .is_none_or(|current| {
+                                current.timestamp_ms != entry.timestamp_ms
+                                    || !current.same_content_as(entry)
+                            })
+                    })
+                    .is_some_and(|entry| s.clipboard.observe_current(entry.clone()));
+                if history_unchanged {
+                    let mut reference_changed = false;
+                    for entry in publishing
+                        .iter()
+                        .filter(|entry| changes.is_changed(&entry.id))
+                    {
+                        reference_changed |= s.clipboard.apply_cloud_reference(entry);
+                    }
+                    if reference_changed {
+                        writes.current = self
+                            .local_dir
+                            .as_ref()
+                            .map(|_| s.clipboard.current().clone());
+                    }
                     if !changes.is_empty() {
                         s.clipboard_changes = Default::default();
                         writes.changes =
                             self.local_dir.as_ref().map(|_| s.clipboard_changes.clone());
                     }
-                    if let Some(entries) = fetched {
+                    if let Some(mut entries) = fetched {
+                        for local_entry in &before {
+                            if local_entry.kind == clip::ClipboardKind::Image
+                                && local_entry.media.as_ref().is_some_and(|media| {
+                                    media.cloud_blob.is_none() && media.byte_len > limit
+                                })
+                                && clipboard_entry_available(
+                                    self.clipboard_blobs.as_ref(),
+                                    local_entry,
+                                    clip_media::MAX_CLIPBOARD_IMAGE_BYTES as u64,
+                                )
+                                && !entries.iter().any(|entry| entry.id == local_entry.id)
+                            {
+                                entries.push(local_entry.clone());
+                            }
+                        }
+                        entries.sort_by_key(|entry| std::cmp::Reverse(entry.timestamp_ms));
+                        while entries.len() > capacity {
+                            let Some(oldest) = entries.iter().rposition(|entry| !entry.pinned) else {
+                                break;
+                            };
+                            entries.remove(oldest);
+                        }
                         if entries != before {
                             s.clipboard.replace_ring(entries);
-                            writes.history = self.local_dir.as_ref().map(|_| s.clipboard.export_ring());
+                            writes.history =
+                                self.local_dir.as_ref().map(|_| s.clipboard.export_ring());
                         }
                     }
                 }
@@ -854,6 +1183,7 @@ impl VitralCore {
         let fuzzy_pairs = cfg.validated_fuzzy_pairs()?;
         let typo_correction_level = cfg.validated_typo_correction_level()?;
         if let Some(url) = cfg.model_catalog_url.as_deref().filter(|s| !s.is_empty()) { models::validate_url(url)?; }
+        cfg.clipboard_lan_friends = cfg.clipboard_lan_friends.iter().map(|url| lan::normalize_friend_url(url)).collect::<Result<_, _>>()?;
         shortcuts::normalize(&mut cfg.shortcuts).map_err(VitralError::InvalidArgument)?;
         if cfg.clipboard_ring_capacity == 0 {
             return Err(VitralError::InvalidArgument(
@@ -971,6 +1301,16 @@ impl VitralCore {
             active.schema = cfg.schema;
             active.opencc_mode = cfg.opencc_mode;
             active.clipboard_ring_capacity = cfg.clipboard_ring_capacity;
+            if active.localsend_port != cfg.localsend_port { self.lan_session.lock().take(); }
+            active.localsend_port = cfg.localsend_port;
+            active.clipboard_media_quota_mb = cfg.clipboard_media_quota_mb;
+            active.clipboard_media_ttl_days = cfg.clipboard_media_ttl_days;
+            active.clipboard_cloud_image_max_mb = cfg.clipboard_cloud_image_max_mb;
+            active.clipboard_lan_friends = cfg.clipboard_lan_friends;
+            active.clipboard_paused = cfg.clipboard_paused;
+            active.clipboard_respect_sensitive = cfg.clipboard_respect_sensitive;
+            active.clipboard_excluded_apps = cfg.clipboard_excluded_apps;
+
             active.koofr_endpoint = cfg.koofr_endpoint;
             active.koofr_username = cfg.koofr_username;
             active.koofr_password = cfg.koofr_password;
@@ -1669,6 +2009,10 @@ impl VitralCore {
     }
 
     pub fn clipboard_push(&self, payload: ClipboardPayload) -> ClipboardState {
+        self.clipboard_push_forced(payload, false)
+    }
+
+    fn clipboard_push_captured(&self, payload: ClipboardPayload) -> ClipboardState {
         let state = self.enqueue_clipboard_copy(payload);
         let first_current = self.poll_clipboard_current().map(|_| ());
         let background_sync = self.input.lock().engine.config.background_sync;
@@ -1680,89 +2024,874 @@ impl VitralCore {
 
     #[cfg(any(test, windows))]
     fn clipboard_push_local(&self, payload: ClipboardPayload) -> ClipboardState {
+        if !self.clipboard_capture_allowed(false) { return self.clipboard_state(); }
         self.enqueue_clipboard_copy(payload)
     }
 
-    fn enqueue_clipboard_copy(&self, mut payload: ClipboardPayload) -> ClipboardState {
+    fn enqueue_clipboard_copy(&self, payload: ClipboardPayload) -> ClipboardState {
+        match self.enqueue_clipboard_copy_checked(payload) {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!("Vitral: clipboard copy: {error}");
+                self.clipboard_state()
+            }
+        }
+    }
+
+    fn enqueue_clipboard_copy_checked(
+        &self,
+        payload: ClipboardPayload,
+    ) -> Result<ClipboardState, VitralError> {
+        self.validate_clipboard_payload(&payload)?;
+        let (state, outgoing) = {
+            let mut io = self.sync_state_io.lock();
+            if payload.kind == clip::ClipboardKind::Image
+                && payload.media.as_ref().is_none_or(|media| {
+                    self.clipboard_blob_store()
+                        .ok()
+                        .and_then(|store| store.blob_path(&media.sha256))
+                        .is_none()
+                })
+            {
+                return Err(VitralError::InvalidArgument(
+                    "clipboard image blob is missing".into(),
+                ));
+            }
+            self.enqueue_clipboard_copy_locked(payload, &mut io)
+        };
+        if let Some(entry) = outgoing {
+            self.send_clipboard_entry_lan(&entry);
+        }
+        Ok(state)
+    }
+
+    pub(crate) fn clipboard_push_checked_with_status(
+        &self,
+        payload: ClipboardPayload,
+        force: bool,
+        sensitive: bool,
+    ) -> Result<(ClipboardState, bool), VitralError> {
+        let (state, outgoing) = {
+            // Keep the policy guard until the entry is committed. A concurrent
+            // pause or privacy change is ordered before or after this capture.
+            let input = self.input.lock();
+            if !Self::clipboard_capture_allowed_in_input(&input, force, sensitive) {
+                return Ok((self.clipboard_state(), true));
+            }
+            self.validate_clipboard_payload(&payload)?;
+            let mut io = self.sync_state_io.lock();
+            if payload.kind == clip::ClipboardKind::Image
+                && payload.media.as_ref().is_none_or(|media| {
+                    self.clipboard_blobs
+                        .as_ref()
+                        .and_then(|store| store.blob_path(&media.sha256))
+                        .is_none()
+                })
+            {
+                return Err(VitralError::InvalidArgument(
+                    "clipboard image blob is missing".into(),
+                ));
+            }
+            self.enqueue_clipboard_copy_locked(payload, &mut io)
+        };
+        if let Some(entry) = outgoing {
+            self.send_clipboard_entry_lan(&entry);
+        }
+        let first_current = self.poll_clipboard_current().map(|_| ());
+        let background_sync = self.input.lock().engine.config.background_sync;
+        if !background_sync {
+            let _ = self.poll_clipboard_history(first_current);
+        }
+        Ok((state, false))
+    }
+
+    fn enqueue_clipboard_copy_locked(
+        &self,
+        mut payload: ClipboardPayload,
+        io: &mut SyncStateIo,
+    ) -> (ClipboardState, Option<clip::ClipboardEntry>) {
         if payload.timestamp_ms == 0 {
             payload.timestamp_ms = RetentionEngine::now_epoch_ms();
         }
+        let (state, writes, outgoing) = {
+            let mut sync = self.sync.lock();
+            if payload.source_device.is_empty() {
+                payload.source_device.clone_from(&sync.device_id);
+            }
+            let before = sync.clipboard.export_ring();
+            let previous = sync
+                .clipboard
+                .current()
+                .current_copy
+                .as_ref()
+                .map(|entry| (entry.timestamp_ms, entry.id.clone()));
+            let state = sync.clipboard.push(payload);
+            let mut writes = self.record_clipboard_change(&mut sync, &before);
+            writes.current = self
+                .local_dir
+                .as_ref()
+                .map(|_| sync.clipboard.current().clone());
+            let outgoing = sync
+                .clipboard
+                .current()
+                .current_copy
+                .as_ref()
+                .filter(|entry| {
+                    previous
+                        .as_ref()
+                        .is_none_or(|(ts, id)| clip::copy_order(entry) != (*ts, id.as_str()))
+                })
+                .cloned();
+            (state, writes, outgoing)
+        };
+        self.save_clipboard(io, writes);
+        (state, outgoing)
+    }
+
+    fn send_clipboard_entry_lan(&self, entry: &clip::ClipboardEntry) {
+        self.send_clipboard_entry_lan_with_png(entry, None);
+    }
+
+    fn send_clipboard_entry_lan_with_png(
+        &self,
+        entry: &clip::ClipboardEntry,
+        preloaded_png: Option<Arc<Vec<u8>>>,
+    ) {
+        if self.is_pure_offline() {
+            return;
+        }
+        let friends = {
+            let input = self.input.lock();
+            if input.engine.config.clipboard_paused {
+                return;
+            }
+            input.engine.config.clipboard_lan_friends.clone()
+        };
+        let (key, peers) = {
+            let sync = self.sync.lock();
+            let Some(key) = sync
+                .clipboard_sync_key
+                .as_ref()
+                .filter(|key| !key.trim().is_empty())
+            else {
+                return;
+            };
+            let peers: std::collections::HashSet<_> = sync
+                .devices
+                .iter()
+                .filter(|peer| peer.lan_online == Some(true) && peer.device_id != sync.device_id)
+                .filter_map(|peer| peer.localsend_url.as_deref())
+                .chain(friends.iter().map(String::as_str))
+                .filter_map(|url| match lan::normalize_friend_url(url) {
+                    Ok(url) => Some(url),
+                    Err(error) => {
+                        eprintln!("Vitral: clipboard LAN peer URL: {error}");
+                        None
+                    }
+                })
+                .collect();
+            (Arc::new(key.clone()), peers)
+        };
+        if peers.is_empty() {
+            return;
+        }
+        let runtime = match dav::network_runtime() {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                self.sync.lock().record_lan_result(&Err::<(), _>(error));
+                return;
+            }
+        };
+        let legacy_text = entry.kind == clip::ClipboardKind::Text
+            && entry.html_content.is_none()
+            && serde_json::to_vec(entry)
+                .is_ok_and(|json| json.len() + 45 <= lan::MAX_CLIPBOARD_BODY_BYTES);
+        let entry = Arc::new(entry.clone());
+        let store = self.clipboard_blobs.clone();
+        let guard = self.offline_guard.clone();
+        let sync = Arc::downgrade(&self.sync);
+        runtime.spawn(async move {
+            // Read and verify an image once, off the caller's/UI thread, then
+            // share those bytes across all peers. Quick Paste supplies them directly.
+            let png = if entry.kind == clip::ClipboardKind::Image {
+                if let Some(png) = preloaded_png {
+                    Some(png)
+                } else {
+                    let sha = entry.media.as_ref().map(|media| media.sha256.clone());
+                    let result = tokio::task::spawn_blocking(move || {
+                        let sha = sha.ok_or_else(|| {
+                            VitralError::InvalidArgument("image metadata missing".into())
+                        })?;
+                        let store = store.ok_or_else(|| {
+                            VitralError::InvalidArgument("clipboard images require data_dir".into())
+                        })?;
+                        store.read_blob(&sha)?.map(Arc::new).ok_or_else(|| {
+                            VitralError::NotFound("clipboard image not available locally".into())
+                        })
+                    })
+                    .await
+                    .map_err(|error| {
+                        VitralError::Internal(format!("clipboard LAN image reader: {error}"))
+                    })
+                    .and_then(|result| result);
+                    match result {
+                        Ok(png) => Some(png),
+                        Err(error) => {
+                            if let Some(sync) = sync.upgrade() {
+                                sync.lock().record_lan_result(&Err::<(), _>(error));
+                            }
+                            return;
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+            for url in peers {
+                let (guard, entry, key, png, sync) = (
+                    guard.clone(),
+                    entry.clone(),
+                    key.clone(),
+                    png.clone(),
+                    sync.clone(),
+                );
+                tokio::spawn(async move {
+                    let result = if legacy_text {
+                        lan::LocalSendTransport::push_clipboard_to_peer(&guard, &url, &entry, &key)
+                            .await
+                    } else {
+                        lan::LocalSendTransport::push_clipboard_item_to_peer(
+                            &guard,
+                            &url,
+                            &entry,
+                            png.as_deref().map(Vec::as_slice),
+                            &key,
+                        )
+                        .await
+                    };
+                    if let Some(sync) = sync.upgrade() {
+                        sync.lock().record_lan_result(&result);
+                    }
+                });
+            }
+        });
+    }
+
+    pub fn clipboard_blob_store(&self) -> Result<clip_media::ClipboardBlobStore, VitralError> {
+        self.clipboard_blobs
+            .clone()
+            .ok_or_else(|| VitralError::InvalidArgument("clipboard images require data_dir".into()))
+    }
+
+    pub(crate) fn validate_clipboard_payload(
+        &self,
+        payload: &ClipboardPayload,
+    ) -> Result<(), VitralError> {
+        clip::validate_timestamp(payload.timestamp_ms)?;
+        clip::validate_html(payload.kind, &payload.content, payload.html_content.as_deref())?;
+        clip::validate_clipboard_shape(payload.kind, &payload.mime_type, payload.media.as_ref())?;
+        if payload.kind == clip::ClipboardKind::Image {
+            let media = payload.media.as_ref().expect("validated image metadata");
+            let blob = self
+                .clipboard_blob_store()?
+                .read_blob(&media.sha256)
+                .map_err(|error| {
+                    VitralError::InvalidArgument(format!(
+                        "clipboard image blob is invalid: {error}"
+                    ))
+                })?;
+            if !blob.is_some_and(|png| {
+                png.len() as u64 == media.byte_len && png.starts_with(b"\x89PNG\r\n\x1a\n")
+            }) {
+                return Err(VitralError::InvalidArgument(
+                    "clipboard image blob is missing or invalid".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn clipboard_bridge_policy(&self) -> (bool, bool, Vec<String>) {
+        let input = self.input.lock();
+        let cfg = &input.engine.config;
+        (
+            cfg.clipboard_paused,
+            cfg.clipboard_respect_sensitive,
+            cfg.clipboard_excluded_apps.clone(),
+        )
+    }
+
+    #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
+    fn clipboard_push_image_local(
+        &self,
+        file_path: Option<&std::path::Path>,
+        raw_bytes: Option<&[u8]>,
+        source_name: Option<String>,
+        source_url: Option<String>,
+        timestamp_ms: Option<u64>,
+        _from_file_drop: bool,
+    ) -> Result<ClipboardState, VitralError> {
+        if self.clipboard_bridge_policy().0 {
+            return Ok(self.clipboard_state());
+        }
+        let timestamp_ms = timestamp_ms.unwrap_or_default();
+        clip::validate_timestamp(timestamp_ms)?;
+        let (png, mut prepared) = if let Some(path) = file_path {
+            clip_media::normalize_file_to_prepared(path, source_name, source_url)?
+        } else if let Some(raw) = raw_bytes {
+            clip_media::normalize_bytes_to_prepared(raw, source_name, source_url)?
+        } else {
+            return Err(VitralError::InvalidArgument(
+                "expected image path or bytes".into(),
+            ));
+        };
+        if self.clipboard_bridge_policy().0 {
+            return Ok(self.clipboard_state());
+        }
+        let store = self.clipboard_blob_store()?;
+        store.prepare_write(&mut prepared)?;
         let (state, outgoing) = {
             let mut io = self.sync_state_io.lock();
-            let (state, writes, outgoing) =
-                {
-                    let mut sync = self.sync.lock();
-                    if payload.source_device.is_empty() {
-                        payload.source_device.clone_from(&sync.device_id);
+            let media = store.put_prepared(&png, &prepared)?;
+            self.enqueue_clipboard_copy_locked(
+                ClipboardPayload {
+                    kind: clip::ClipboardKind::Image,
+                    content: String::new(),
+                    mime_type: "image/png".into(),
+                    timestamp_ms,
+                    content_sha256: Some(media.sha256.clone()),
+                    media: Some(media),
+                    ..Default::default()
+                },
+                &mut io,
+            )
+        };
+        if let Some(entry) = outgoing {
+            self.send_clipboard_entry_lan(&entry);
+        }
+        self.gc_local_clipboard_media()?;
+        Ok(state)
+    }
+
+    fn clipboard_capture_allowed(&self, force: bool) -> bool {
+        self.clipboard_capture_allowed_with_sensitive(force, false)
+    }
+
+    pub(crate) fn clipboard_capture_allowed_with_sensitive(
+        &self,
+        force: bool,
+        sensitive: bool,
+    ) -> bool {
+        Self::clipboard_capture_allowed_in_input(&self.input.lock(), force, sensitive)
+    }
+
+    fn clipboard_capture_allowed_in_input(
+        input: &InputState,
+        force: bool,
+        sensitive: bool,
+    ) -> bool {
+        let cfg = &input.engine.config;
+        force
+            || (!cfg.clipboard_paused
+                && !(cfg.clipboard_respect_sensitive
+                    && (sensitive || input.engine.is_active_privacy_app()))
+                && !input.engine.active_app_id.as_ref().is_some_and(|app| {
+                    cfg.clipboard_excluded_apps
+                        .iter()
+                        .any(|excluded| excluded.eq_ignore_ascii_case(app))
+                }))
+    }
+
+    pub fn clipboard_push_forced(&self, payload: ClipboardPayload, force: bool) -> ClipboardState {
+        if !self.clipboard_capture_allowed(force) {
+            return self.clipboard_state();
+        }
+        self.clipboard_push_captured(payload)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn clipboard_push_image(
+        &self,
+        file_path: Option<&std::path::Path>,
+        raw_bytes: Option<&[u8]>,
+        source_name: Option<String>,
+        source_url: Option<String>,
+        timestamp_ms: Option<u64>,
+        from_file_drop: bool,
+    ) -> Result<ClipboardState, VitralError> {
+        self.clipboard_push_image_with_status(
+            file_path,
+            raw_bytes,
+            None,
+            source_name,
+            source_url,
+            timestamp_ms,
+            from_file_drop,
+            false,
+        )
+        .map(|(state, _)| state)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn clipboard_push_image_with_status(
+        &self,
+        file_path: Option<&std::path::Path>,
+        raw_bytes: Option<&[u8]>,
+        raw_bytes_b64: Option<&str>,
+        source_name: Option<String>,
+        source_url: Option<String>,
+        timestamp_ms: Option<u64>,
+        _from_file_drop: bool,
+        sensitive: bool,
+    ) -> Result<(ClipboardState, bool), VitralError> {
+        if !self.clipboard_capture_allowed_with_sensitive(false, sensitive) {
+            return Ok((self.clipboard_state(), true));
+        }
+        clip::validate_timestamp(timestamp_ms.unwrap_or_default())?;
+        if raw_bytes_b64.is_some_and(|raw| {
+            raw.len() > clip_media::MAX_CLIPBOARD_IMAGE_BYTES.div_ceil(3) * 4 + 4
+        }) {
+            return Err(VitralError::InvalidArgument(
+                "clipboard image Base64 exceeds size limit".into(),
+            ));
+        }
+        let decoded = raw_bytes_b64.map(sync::base64_decode).transpose()?;
+        let (png, mut prepared) = if let Some(path) = file_path {
+            clip_media::normalize_file_to_prepared(path, source_name, source_url)?
+        } else if let Some(raw) = raw_bytes.or(decoded.as_deref()) {
+            clip_media::normalize_bytes_to_prepared(raw, source_name, source_url)?
+        } else {
+            return Err(VitralError::InvalidArgument(
+                "expected file_path or raw_bytes_b64".into(),
+            ));
+        };
+        let store = self.clipboard_blob_store()?;
+        store.prepare_write(&mut prepared)?;
+        let (_, outgoing) = {
+            let input = self.input.lock();
+            if !Self::clipboard_capture_allowed_in_input(&input, false, sensitive) {
+                return Ok((self.clipboard_state(), true));
+            }
+            let mut io = self.sync_state_io.lock();
+            let media = store.put_prepared(&png, &prepared)?;
+            self.enqueue_clipboard_copy_locked(
+                ClipboardPayload {
+                    kind: clip::ClipboardKind::Image,
+                    content: String::new(),
+                    mime_type: "image/png".into(),
+                    timestamp_ms: timestamp_ms.unwrap_or_default(),
+                    content_sha256: Some(media.sha256.clone()),
+                    media: Some(media),
+                    ..Default::default()
+                },
+                &mut io,
+            )
+        };
+        if let Some(entry) = outgoing {
+            self.send_clipboard_entry_lan(&entry);
+        }
+        let first_current = self.poll_clipboard_current().map(|_| ());
+        let background_sync = self.input.lock().engine.config.background_sync;
+        if !background_sync {
+            let _ = self.poll_clipboard_history(first_current);
+        }
+        self.gc_local_clipboard_media()?;
+        Ok((self.clipboard_state(), false))
+    }
+
+    fn mutate_clipboard_history(
+        &self,
+        mutate: impl FnOnce(&mut ClipboardManager) -> Result<ClipboardState, VitralError>,
+    ) -> Result<ClipboardState, VitralError> {
+        let state = {
+            let mut io = self.sync_state_io.lock();
+            let (state, writes) = {
+                let mut sync = self.sync.lock();
+                let before = sync.clipboard.export_ring();
+                let state = mutate(&mut sync.clipboard)?;
+                (state, self.record_clipboard_change(&mut sync, &before))
+            };
+            self.save_clipboard(&mut io, writes);
+            state
+        };
+        let background_sync = self.input.lock().engine.config.background_sync;
+        if !background_sync {
+            let _ = self.track_cloud(self.poll_clipboard());
+        }
+        self.gc_local_clipboard_media()?;
+        Ok(state)
+    }
+
+    pub fn clipboard_delete(&self, item_id: &str) -> Result<ClipboardState, VitralError> {
+        self.mutate_clipboard_history(|manager| manager.delete(item_id))
+    }
+    pub fn clipboard_edit(
+        &self,
+        item_id: &str,
+        content: String,
+    ) -> Result<ClipboardState, VitralError> {
+        self.mutate_clipboard_history(|manager| manager.edit_text(item_id, content))
+    }
+    pub fn clipboard_set_group(
+        &self,
+        item_id: &str,
+        group: Option<&str>,
+    ) -> Result<ClipboardState, VitralError> {
+        self.mutate_clipboard_history(|manager| manager.set_group(item_id, group))
+    }
+    pub fn clipboard_promote(&self, item_id: &str) -> Result<clip::ClipboardEntry, VitralError> {
+        self.clipboard_promote_with_plain_text(item_id, false)
+    }
+
+    pub fn clipboard_promote_with_plain_text(
+        &self,
+        item_id: &str,
+        as_plain_text: bool,
+    ) -> Result<clip::ClipboardEntry, VitralError> {
+        let entry = self.clipboard_promote_local_with_plain_text(item_id, as_plain_text)?;
+        let _ = self.poll_clipboard_current();
+        self.gc_local_clipboard_media()?;
+        let current = self.sync.lock().clipboard.current().current_copy.clone();
+        Ok(current
+            .filter(|current| current.id == entry.id && current.timestamp_ms == entry.timestamp_ms)
+            .unwrap_or(entry))
+    }
+
+    pub(crate) fn clipboard_promote_local_with_plain_text(
+        &self,
+        item_id: &str,
+        as_plain_text: bool,
+    ) -> Result<clip::ClipboardEntry, VitralError> {
+        self.clipboard_promote_local_verified(item_id, as_plain_text, None)
+    }
+
+    pub(crate) fn clipboard_promote_local_verified(
+        &self,
+        item_id: &str,
+        as_plain_text: bool,
+        verified_image: Option<(&str, Arc<Vec<u8>>)>,
+    ) -> Result<clip::ClipboardEntry, VitralError> {
+        let entry = {
+            let mut io = self.sync_state_io.lock();
+            let image = self
+                .sync
+                .lock()
+                .clipboard
+                .entry_by_id(item_id)
+                .filter(|entry| entry.kind == clip::ClipboardKind::Image)
+                .cloned();
+            if let Some(image) = &image {
+                image.validate_shape()?;
+                if let Some((sha, png)) = &verified_image {
+                    if !image.media.as_ref().is_some_and(|media| {
+                        media.sha256 == *sha && media.byte_len == png.len() as u64
+                    }) || png.len() > clip_media::MAX_CLIPBOARD_IMAGE_BYTES
+                        || !png.starts_with(b"\x89PNG\r\n\x1a\n")
+                    {
+                        return Err(VitralError::InvalidArgument(
+                            "prepared clipboard image changed or is invalid".into(),
+                        ));
                     }
-                    let before = sync.clipboard.export_ring();
-                    let previous = sync
-                        .clipboard
+                } else if !clipboard_entry_available(
+                    self.clipboard_blobs.as_ref(),
+                    image,
+                    clip_media::MAX_CLIPBOARD_IMAGE_BYTES as u64,
+                ) {
+                    return Err(VitralError::InvalidArgument(
+                        "clipboard image blob is missing or invalid".into(),
+                    ));
+                }
+            }
+            let (entry, writes) = {
+                let mut sync = self.sync.lock();
+                let before = sync.clipboard.export_ring();
+                let timestamp = RetentionEngine::now_epoch_ms().max(
+                    sync.clipboard
                         .current()
                         .current_copy
                         .as_ref()
-                        .map(|entry| (entry.timestamp_ms, entry.id.clone()));
-                    let state = sync.clipboard.push(payload);
-                    let mut writes = self.record_clipboard_change(&mut sync, &before);
-                    writes.current = self
-                        .local_dir
-                        .as_ref()
-                        .map(|_| sync.clipboard.current().clone());
-                    let outgoing =
-                        if self.is_pure_offline() {
-                            None
-                        } else {
-                            sync.clipboard_sync_key
-                                .as_ref()
-                                .filter(|key| !key.trim().is_empty())
-                                .zip(sync.clipboard.current().current_copy.as_ref().filter(
-                                    |entry| {
-                                        previous.as_ref().is_none_or(|(ts, id)| {
-                                            clip::copy_order(entry) != (*ts, id.as_str())
-                                        })
-                                    },
-                                ))
-                                .and_then(|(key, entry)| {
-                                    let peers: Vec<_> = sync
-                                        .devices
-                                        .iter()
-                                        .filter(|peer| {
-                                            peer.lan_online == Some(true)
-                                                && peer.device_id != sync.device_id
-                                        })
-                                        .filter_map(|peer| peer.localsend_url.clone())
-                                        .collect();
-                                    (!peers.is_empty()).then(|| {
-                                        (Arc::new(entry.clone()), Arc::new(key.clone()), peers)
-                                    })
-                                })
-                        };
-                    (state, writes, outgoing)
-                };
+                        .map_or(0, |e| e.timestamp_ms.saturating_add(1)),
+                );
+                let entry =
+                    sync.clipboard
+                        .promote_with_plain_text(item_id, timestamp, as_plain_text)?;
+                let mut writes = self.record_clipboard_change(&mut sync, &before);
+                writes.current = self
+                    .local_dir
+                    .as_ref()
+                    .map(|_| sync.clipboard.current().clone());
+                (entry, writes)
+            };
             self.save_clipboard(&mut io, writes);
-            (state, outgoing)
+            entry
         };
-        if let Some((entry, key, peers)) = outgoing {
-            match dav::network_runtime() {
-                Ok(runtime) => {
-                    for url in peers {
-                        let (guard, entry, key) =
-                            (self.offline_guard.clone(), entry.clone(), key.clone());
-                        let sync = Arc::downgrade(&self.sync);
-                        runtime.spawn(async move {
-                            let result = lan::LocalSendTransport::push_clipboard_to_peer(
-                                &guard, &url, &entry, &key,
-                            ).await;
-                            if let Some(sync) = sync.upgrade() {
-                                sync.lock().record_lan_result(&result);
-                            }
-                        });
-                    }
-                }
-                Err(error) => self.sync.lock().record_lan_result(&Err::<(), _>(error)),
+        self.send_clipboard_entry_lan_with_png(&entry, verified_image.map(|(_, png)| png));
+        Ok(entry)
+    }
+
+    pub fn clipboard_merge_paste(
+        &self,
+        ids: &[String],
+        separator: &str,
+    ) -> Result<String, VitralError> {
+        if ids.is_empty() || ids.len() > 64 || separator.len() > 16 {
+            return Err(VitralError::InvalidArgument(
+                "merge requires 1..=64 IDs and a separator within 16 bytes".into(),
+            ));
+        }
+        const MAX_MERGED_BYTES: usize = 1024 * 1024;
+        let parts = {
+            let sync = self.sync.lock();
+            let mut parts = Vec::with_capacity(ids.len());
+            let mut byte_len = separator.len() * (ids.len() - 1);
+            for id in ids {
+                let entry = sync.clipboard.entry_by_id(id).ok_or_else(|| {
+                    VitralError::NotFound(format!("clipboard item '{id}' not found"))
+                })?;
+                let text = if entry.kind == clip::ClipboardKind::Image {
+                    entry
+                        .media
+                        .as_ref()
+                        .and_then(|media| media.ocr_text.as_deref())
+                        .unwrap_or("")
+                } else {
+                    &entry.content
+                };
+                byte_len = byte_len
+                    .checked_add(text.len())
+                    .filter(|size| *size <= MAX_MERGED_BYTES)
+                    .ok_or_else(|| {
+                        VitralError::InvalidArgument("merged clipboard text exceeds 1 MiB".into())
+                    })?;
+                parts.push(text.to_owned());
+            }
+            parts
+        };
+        if parts.iter().all(|text| text.trim().is_empty()) {
+            return Err(VitralError::InvalidArgument(
+                "selected clipboard entries contain no text".into(),
+            ));
+        }
+        Ok(parts.join(separator))
+    }
+
+    fn clipboard_ocr_sha(
+        &self,
+        id: Option<&str>,
+        sha256: Option<&str>,
+    ) -> Result<String, VitralError> {
+        if let Some(sha) = sha256 {
+            if !clip_media::is_valid_sha256(sha) {
+                return Err(VitralError::InvalidArgument("invalid image SHA-256".into()));
             }
         }
-        state
+        if id.is_none() && sha256.is_none() {
+            return Err(VitralError::InvalidArgument(
+                "expected image id or sha256".into(),
+            ));
+        }
+        let sync = self.sync.lock();
+        sync.clipboard
+            .export_ring()
+            .iter()
+            .chain(sync.clipboard.current().current_copy.iter())
+            .filter(|entry| id.is_none_or(|id| entry.id == id))
+            .filter(|entry| entry.kind == clip::ClipboardKind::Image)
+            .filter_map(|entry| entry.media.as_ref())
+            .find(|media| sha256.is_none_or(|sha| media.sha256 == sha))
+            .map(|media| media.sha256.clone())
+            .ok_or_else(|| VitralError::NotFound("clipboard image not found".into()))
+    }
+
+    pub fn clipboard_ocr_image(
+        &self,
+        id: Option<&str>,
+        sha256: Option<&str>,
+    ) -> Result<serde_json::Value, VitralError> {
+        let sha = self.clipboard_ocr_sha(id, sha256)?;
+        let path = self
+            .clipboard_blobs
+            .as_ref()
+            .and_then(|store| store.blob_path(&sha))
+            .ok_or_else(|| VitralError::NotFound("local clipboard image not found".into()))?;
+        // The external engine runs without input, sync or persistence locks.
+        let text = clip_ocr::extract_text_from_png(&path)?;
+        self.clipboard_set_ocr_text(None, Some(&sha), &text)
+    }
+
+    pub fn clipboard_set_ocr_text(
+        &self,
+        id: Option<&str>,
+        sha256: Option<&str>,
+        text: &str,
+    ) -> Result<serde_json::Value, VitralError> {
+        let sha = self.clipboard_ocr_sha(id, sha256)?;
+        let text = clip::normalize_ocr_text(text)
+            .ok_or_else(|| VitralError::InvalidArgument("OCR returned no text".into()))?;
+        let state = {
+            let mut io = self.sync_state_io.lock();
+            let (state, writes) = {
+                let mut sync = self.sync.lock();
+                let before = sync.clipboard.export_ring();
+                sync.clipboard.set_ocr_text(&sha, &text);
+                let mut writes = self.record_clipboard_change(&mut sync, &before);
+                writes.current = self
+                    .local_dir
+                    .as_ref()
+                    .map(|_| sync.clipboard.current().clone());
+                (sync.clipboard.state(), writes)
+            };
+            self.save_clipboard(&mut io, writes);
+            state
+        };
+        Ok(serde_json::json!({"text":text,"sha256":sha,"state":state}))
+    }
+
+    pub fn clipboard_set_paused(&self, paused: bool) -> ClipboardState {
+        self.input.lock().engine.config.clipboard_paused = paused;
+        self.clipboard_state()
+    }
+    pub fn clipboard_media_stats(&self) -> serde_json::Value {
+        let cfg = self.input.lock().engine.config.clone();
+        let stats = self
+            .clipboard_blobs
+            .as_ref()
+            .map(|store| store.usage_stats())
+            .unwrap_or_default();
+        serde_json::json!({"blob_count":stats.blob_count,"total_bytes":stats.total_bytes,"quota_bytes":cfg.clipboard_media_quota_mb.saturating_mul(1024*1024),"paused":cfg.clipboard_paused})
+    }
+    pub fn clipboard_fetch_blob(&self, sha256: &str) -> Result<serde_json::Value, VitralError> {
+        if !clip_media::is_valid_sha256(sha256) {
+            return Err(VitralError::InvalidArgument("invalid image SHA-256".into()));
+        }
+        let store = self.clipboard_blob_store()?;
+        let available = match store.read_blob(sha256) {
+            Ok(Some(_)) => true,
+            Ok(None) | Err(VitralError::Integrity(_)) => false,
+            Err(error) => return Err(error),
+        };
+        if !available {
+            let cfg = self
+                .sync
+                .lock()
+                .dav_config
+                .clone()
+                .ok_or_else(|| VitralError::NotFound("WebDAV is not configured".into()))?;
+            let media = {
+                let sync = self.sync.lock();
+                sync.clipboard
+                    .export_ring()
+                    .into_iter()
+                    .chain(sync.clipboard.current().current_copy.clone())
+                    .filter(|entry| {
+                        entry
+                            .media
+                            .as_ref()
+                            .is_some_and(|media| media.sha256 == sha256)
+                    })
+                    .max_by_key(|entry| entry.timestamp_ms)
+                    .and_then(|entry| entry.media)
+            };
+            let bytes = dav::download_clipboard_blob(
+                &self.offline_guard,
+                &cfg,
+                sha256,
+                media.as_ref().and_then(|media| media.cloud_blob.as_deref()),
+                media.as_ref().map(|media| media.byte_len),
+                clip_media::MAX_CLIPBOARD_IMAGE_BYTES,
+            )?
+            .ok_or_else(|| VitralError::NotFound("clipboard blob not found in WebDAV".into()))?;
+            let image = store.prepare_png(&bytes, None, None)?;
+            let _io = self.sync_state_io.lock();
+            store.put_prepared(&bytes, &image)?;
+        }
+        Ok(
+            serde_json::json!({"sha256":sha256,"blob_path":store.blob_path(sha256),"thumb_path":store.thumb_path(sha256)}),
+        )
+    }
+    pub fn clipboard_export_image(
+        &self,
+        sha256: &str,
+        dest: &std::path::Path,
+    ) -> Result<(), VitralError> {
+        self.clipboard_fetch_blob(sha256)?;
+        self.clipboard_blob_store()?.export_blob(sha256, dest)
+    }
+    fn gc_local_clipboard_media(&self) -> Result<(), VitralError> {
+        if self.clipboard_blobs.is_none() {
+            return Ok(());
+        }
+        let cfg = self.input.lock().engine.config.clone();
+        let _io = self.sync_state_io.lock();
+        let (referenced, protected) = self.sync.lock().clipboard.referenced_media_shas();
+        self.clipboard_blob_store()?.gc(
+            &referenced,
+            &protected,
+            cfg.clipboard_media_quota_mb.saturating_mul(1024 * 1024),
+            cfg.clipboard_media_ttl_days,
+        )
+    }
+    fn prepare_remote_clipboard_media(
+        &self,
+        cfg: &DavConfig,
+        entries: &[clip::ClipboardEntry],
+    ) -> Vec<(Vec<u8>, clip_media::PreparedClipboardImage)> {
+        let Some(store) = self.clipboard_blobs.as_ref() else {
+            return Vec::new();
+        };
+        let config = self.input.lock().engine.config.clone();
+        let quota = config.clipboard_media_quota_mb.saturating_mul(1024 * 1024);
+        let cloud_limit = config
+            .clipboard_cloud_image_max_mb
+            .saturating_mul(1024 * 1024);
+        let mut usage = store.usage_stats().total_bytes;
+        let mut prepared = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for entry in entries
+            .iter()
+            .filter(|entry| entry.kind == clip::ClipboardKind::Image)
+        {
+            let Some(media) = entry.media.as_ref() else {
+                continue;
+            };
+            if !seen.insert(media.sha256.clone())
+                || cloud_limit == 0
+                || media.byte_len > cloud_limit
+                || usage.saturating_add(media.byte_len) > quota
+                || clipboard_entry_available(Some(store), entry, cloud_limit)
+            {
+                continue;
+            }
+            let result = dav::download_clipboard_blob(
+                &self.offline_guard,
+                cfg,
+                &media.sha256,
+                media.cloud_blob.as_deref(),
+                Some(media.byte_len),
+                cloud_limit.min(clip_media::MAX_CLIPBOARD_IMAGE_BYTES as u64) as usize,
+            )
+            .and_then(|png| {
+                png.map(|png| {
+                    store
+                        .prepare_png(&png, media.source_name.clone(), media.source_url.clone())
+                        .map(|image| (png, image))
+                })
+                .transpose()
+            });
+            match result {
+                Ok(Some((png, image))) => {
+                    if usage.saturating_add(image.media.byte_len) <= quota {
+                        usage += image.media.byte_len;
+                        prepared.push((png, image));
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("Vitral: clipboard image download: {error}"),
+            }
+        }
+        prepared
     }
 
     pub fn clipboard_ingest_remote(
@@ -1770,19 +2899,65 @@ impl VitralCore {
         payload: ClipboardPayload,
         is_cold_boot: bool,
     ) -> QuickPasteState {
+        match self.clipboard_ingest_remote_checked(payload, is_cold_boot) {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!("Vitral: clipboard remote metadata: {error}");
+                self.quick_paste_state()
+            }
+        }
+    }
+
+    pub(crate) fn clipboard_ingest_remote_checked(
+        &self,
+        payload: ClipboardPayload,
+        is_cold_boot: bool,
+    ) -> Result<QuickPasteState, VitralError> {
+        self.validate_clipboard_payload(&payload)?;
         let mut io = self.sync_state_io.lock();
+        if payload.kind == clip::ClipboardKind::Image
+            && payload.media.as_ref().is_none_or(|media| {
+                self.clipboard_blob_store()
+                    .ok()
+                    .and_then(|store| store.blob_path(&media.sha256))
+                    .is_none()
+            })
+        {
+            return Err(VitralError::InvalidArgument(
+                "clipboard image blob is missing".into(),
+            ));
+        }
         let (state, writes) = {
             let mut sync = self.sync.lock();
-            let state = sync.clipboard.ingest_remote(payload, is_cold_boot);
+            let state = if payload.kind == clip::ClipboardKind::Image {
+                let entry = sync.clipboard.alloc_entry(payload);
+                if clipboard_entry_available(
+                    self.clipboard_blobs.as_ref(),
+                    &entry,
+                    clip_media::MAX_CLIPBOARD_IMAGE_BYTES as u64,
+                ) {
+                    sync.clipboard.observe_current(entry.clone());
+                }
+                sync.clipboard.receive_ring_entry(entry);
+                sync.clipboard.quick_paste_state()
+            } else {
+                sync.clipboard.ingest_remote(payload, is_cold_boot)
+            };
             let writes = ClipboardWrites {
                 changes: None,
-                history: self.local_dir.as_ref().map(|_| sync.clipboard.export_ring()),
-                current: self.local_dir.as_ref().map(|_| sync.clipboard.current().clone()),
+                history: self
+                    .local_dir
+                    .as_ref()
+                    .map(|_| sync.clipboard.export_ring()),
+                current: self
+                    .local_dir
+                    .as_ref()
+                    .map(|_| sync.clipboard.current().clone()),
             };
             (state, writes)
         };
         self.save_clipboard(&mut io, writes);
-        state
+        Ok(state)
     }
 
     fn record_profile_commit(&self, st: &mut InputState, text: &str) {
@@ -2120,7 +3295,8 @@ impl VitralCore {
     }
 
     fn consume_lan_clipboard(&self) {
-        if self.is_pure_offline()
+        let paused = self.input.lock().engine.config.clipboard_paused;
+        if paused || self.is_pure_offline()
             || self
                 .lan_session
                 .lock()
@@ -2129,26 +3305,86 @@ impl VitralCore {
         {
             return;
         }
-        let mut io = self.sync_state_io.lock();
         let Some(entries) = self
             .lan_session
             .lock()
             .as_ref()
             .filter(|_| !self.is_pure_offline())
             .map(lan::DiscoverySession::take_received_clipboard)
-        else { return };
-        let current = {
+        else {
+            return;
+        };
+        let mut ready = Vec::new();
+        for item in entries {
+            let prepared = if let Some(png) = item.png_bytes {
+                let result = self.clipboard_blob_store().and_then(|store| {
+                    store.prepare_png(
+                        &png,
+                        item.entry
+                            .media
+                            .as_ref()
+                            .and_then(|m| m.source_name.clone()),
+                        item.entry.media.as_ref().and_then(|m| m.source_url.clone()),
+                    )
+                });
+                match result {
+                    Ok(image) => Some((png, image)),
+                    Err(error) => {
+                        self.sync.lock().record_lan_result(&Err::<(), _>(error));
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            ready.push((item.entry, prepared));
+        }
+        let mut io = self.sync_state_io.lock();
+        let mut landed = Vec::new();
+        for (mut entry, prepared) in ready {
+            let has_image = prepared.is_some();
+            if let Some((png, image)) = prepared {
+                match self
+                    .clipboard_blob_store()
+                    .and_then(|store| store.put_prepared(&png, &image))
+                {
+                    Ok(mut media) => {
+                        if let Some(received) = entry.media.as_ref() {
+                            media.cloud_blob.clone_from(&received.cloud_blob);
+                            media.ocr_text.clone_from(&received.ocr_text);
+                            if media.source_name.is_none() { media.source_name.clone_from(&received.source_name); }
+                            if media.source_url.is_none() { media.source_url.clone_from(&received.source_url); }
+                        }
+                        entry.media = Some(media);
+                    }
+                    Err(error) => {
+                        self.sync.lock().record_lan_result(&Err::<(), _>(error));
+                        continue;
+                    }
+                }
+            }
+            landed.push((entry, has_image));
+        }
+        let writes = {
             let mut s = self.sync.lock();
-            if self.is_pure_offline() || entries.is_empty() {
+            if self.is_pure_offline() || landed.is_empty() {
                 return;
             }
             s.record_lan_result(&Ok(()));
-            let latest = entries.into_iter()
-                .max_by(|a, b| clip::copy_order(a).cmp(&clip::copy_order(b)));
-            let changed = latest.is_some_and(|entry| s.clipboard.observe_current(entry));
-            (changed && self.local_dir.is_some()).then(|| s.clipboard.current().clone())
+            let mut changed = false;
+            landed.sort_by(|a, b| clip::copy_order(&a.0).cmp(&clip::copy_order(&b.0)));
+            for (entry, _) in landed {
+                changed |= s.clipboard.observe_current(entry.clone());
+                s.clipboard.receive_ring_entry(entry);
+            }
+            ClipboardWrites {
+                history: self.local_dir.as_ref().map(|_| s.clipboard.export_ring()),
+                current: (changed && self.local_dir.is_some())
+                    .then(|| s.clipboard.current().clone()),
+                changes: None,
+            }
         };
-        self.save_clipboard(&mut io, ClipboardWrites { current, ..Default::default() });
+        self.save_clipboard(&mut io, writes);
     }
 
     pub fn consume_quick_paste(&self) -> QuickPasteConsumeResult {
@@ -2223,6 +3459,7 @@ impl VitralCore {
         if !background_sync {
             let _ = self.poll_clipboard();
         }
+        self.gc_local_clipboard_media()?;
         Ok(state)
     }
 
@@ -2240,6 +3477,7 @@ impl VitralCore {
         };
         let background_sync = self.input.lock().engine.config.background_sync;
         if !background_sync { let _ = self.poll_clipboard(); }
+        self.gc_local_clipboard_media()?;
         Ok(state)
     }
 
@@ -2257,6 +3495,7 @@ impl VitralCore {
         };
         let background_sync = self.input.lock().engine.config.background_sync;
         if !background_sync { let _ = self.poll_clipboard(); }
+        if let Err(error) = self.gc_local_clipboard_media() { eprintln!("Vitral: clipboard media cleanup: {error}"); }
         state
     }
 
@@ -2267,6 +3506,7 @@ impl VitralCore {
     }
 
     fn discover_lan_devices(&self) -> Result<Vec<RelayDevice>, VitralError> {
+        let port = self.input.lock().engine.config.localsend_port;
         let id = {
             let s = self.sync.lock();
             let mut session = self.lan_session.lock();
@@ -2274,7 +3514,7 @@ impl VitralCore {
             drop(s);
             self.offline_guard.require_online("device discovery")?;
             if session.is_none() {
-                *session = Some(lan::DiscoverySession::start(&self.offline_guard, &id, &name, key)?);
+                *session = Some(lan::DiscoverySession::start_on_port(&self.offline_guard, &id, &name, key, port)?);
             }
             id
         };
@@ -2652,7 +3892,10 @@ impl VitralCore {
             if let Some(entries) = fetched.clipboard_ring {
                 sync_st.clipboard_changes = Default::default();
                 writes.changes = self.local_dir.as_ref().map(|_| sync_st.clipboard_changes.clone());
-                sync_st.clipboard.restore_ring_cold_boot(entries);
+                if let Some(entry) = entries.iter().max_by_key(|entry|clip::copy_order(entry)).filter(|entry|clipboard_entry_available(self.clipboard_blobs.as_ref(),entry, st.engine.config.clipboard_cloud_image_max_mb.saturating_mul(1024 * 1024))) {
+                    sync_st.clipboard.observe_current(entry.clone());
+                }
+                sync_st.clipboard.replace_ring(entries);
             }
 
             st.engine.config.koofr_endpoint = Some(cfg.endpoint.clone());
@@ -2827,6 +4070,7 @@ mod tests {
             mime_type: "text/plain".into(),
             source_device: "test".into(),
             timestamp_ms: 1,
+            ..Default::default()
         });
         let id = &pushed.ring[0].id;
         for invalid in ["a1", "a-b", "a b", "汉", "abcdefghijklmnopq"] {
@@ -2872,6 +4116,7 @@ mod tests {
             mime_type: "text/plain".into(),
             source_device: "test".into(),
             timestamp_ms: 1,
+            ..Default::default()
         });
         let id = &state.ring[0].id;
         let pinned = core.clipboard_pin(id, Some("saved")).unwrap();
@@ -2896,6 +4141,7 @@ mod tests {
             mime_type: "text/plain".into(),
             source_device: "host".into(),
             timestamp_ms: 1,
+            ..Default::default()
         });
         let id1 = s1.ring[0].id.clone();
         core.clipboard_pin(&id1, Some("ksb")).unwrap();
@@ -2921,6 +4167,7 @@ mod tests {
             ]}).to_string()).unwrap();
             let push = core.clipboard_push(ClipboardPayload {
                 id: Some("saved-set".into()), content: "收藏正文".into(), mime_type: "text/plain".into(), source_device: "test".into(), timestamp_ms: 1,
+                ..Default::default()
             });
             core.clipboard_pin(&push.ring[0].id, Some("set")).unwrap();
             core.dismiss_quick_paste();
@@ -2956,6 +4203,7 @@ mod tests {
         let core = VitralCore::init(&cfg).unwrap();
         let push = |core: &VitralCore, id: &str, stamp| core.clipboard_push(ClipboardPayload {
             id: Some(id.into()), content: "可反复粘贴".into(), mime_type: "text/plain".into(), source_device: "phone".into(), timestamp_ms: stamp,
+            ..Default::default()
         });
         push(&core, "first", 10);
         core.on_ime_open();
@@ -2999,7 +4247,9 @@ mod tests {
         for platform in ["linux", "windows", "android"] {
             let core = VitralCore::init(&serde_json::json!({"pure_offline":true,"platform":platform,"schema":"rime_ice"}).to_string()).unwrap();
             core.on_ime_open();
-            core.clipboard_push(ClipboardPayload { id: Some("text".into()), content: "复制内容".into(), mime_type:"text/plain".into(), source_device:"test".into(), timestamp_ms:10 });
+            core.clipboard_push(ClipboardPayload { id: Some("text".into()), content: "复制内容".into(), mime_type:"text/plain".into(), source_device:"test".into(), timestamp_ms:10,
+            ..Default::default()
+        });
             assert_eq!(core.candidate_state().unwrap().candidates.len(), usize::from(platform == "android"));
             core.process_key('a' as u32, 0, SwipeDir::None).unwrap();
             let typed = core.process_key('i' as u32, 0, SwipeDir::None).unwrap();
@@ -3013,7 +4263,9 @@ mod tests {
     #[test]
     fn clipboard_late_candidate_click_and_older_remote_are_safe() {
         let core = VitralCore::init(r#"{"pure_offline":true,"platform":"android","assets_dir":"/nonexistent-vitral-assets"}"#).unwrap();
-        let payload = |id:&str, stamp| ClipboardPayload { id:Some(id.into()), content:id.into(), mime_type:"text/plain".into(), source_device:"test".into(), timestamp_ms:stamp };
+        let payload = |id:&str, stamp| ClipboardPayload { id:Some(id.into()), content:id.into(), mime_type:"text/plain".into(), source_device:"test".into(), timestamp_ms:stamp,
+            ..Default::default()
+        };
         core.on_ime_open();
         core.clipboard_push(payload("old",10));
         core.candidate_state().unwrap();
@@ -3037,7 +4289,7 @@ mod tests {
         assert!(core.candidate_state().unwrap().candidates[0].quick_paste_id.is_some());
         assert_eq!(core.select_candidate(0).unwrap().commit_text.as_deref(), Some("中文\n原文"));
 
-        core.clipboard_push(serde_json::from_value(serde_json::json!({"content": "OpenAI", "timestamp_ms": u64::MAX})).unwrap());
+        core.clipboard_push(serde_json::from_value(serde_json::json!({"content": "OpenAI", "timestamp_ms": u64::MAX - 1})).unwrap());
         assert_eq!(core.consume_quick_paste().consumed.unwrap().content, "OpenAI");
     }
 
@@ -3186,6 +4438,7 @@ mod tests {
                 mime_type: "text/plain".into(),
                 source_device: "dev-a".into(),
                 timestamp_ms: 10,
+                ..Default::default()
             },
             true,
         );
@@ -3199,6 +4452,7 @@ mod tests {
             mime_type: "text/plain".into(),
             source_device: "dev-a".into(),
             timestamp_ms: 20,
+            ..Default::default()
         });
         let qp_b = dev_b.clipboard_ingest_remote(
             ClipboardPayload {
@@ -3207,6 +4461,7 @@ mod tests {
                 mime_type: "text/plain".into(),
                 source_device: "dev-a".into(),
                 timestamp_ms: 20,
+                ..Default::default()
             },
             false,
         );
@@ -3221,6 +4476,7 @@ mod tests {
                 mime_type: "text/plain".into(),
                 source_device: "dev-a".into(),
                 timestamp_ms: 30,
+                ..Default::default()
             },
             false,
         );
@@ -3233,6 +4489,7 @@ mod tests {
             mime_type: "text/plain".into(),
             source_device: "dev-a".into(),
             timestamp_ms: 30,
+            ..Default::default()
         });
         let consumed_a = dev_a.consume_quick_paste();
         assert_eq!(consumed_a.consumed.unwrap().content, "second-secret");
@@ -3265,6 +4522,7 @@ mod tests {
                 mime_type: "text/plain".into(),
                 source_device: "dev-a".into(),
                 timestamp_ms: 40,
+                ..Default::default()
             },
             false,
         );
@@ -3311,6 +4569,7 @@ mod tests {
             mime_type: "text/plain".into(),
             source_device: "devA".into(),
             timestamp_ms: 1000,
+            ..Default::default()
         });
         let entry_a = state_a.ring[0].clone();
         assert!(entry_a.id.starts_with("devA-"));
@@ -3321,6 +4580,7 @@ mod tests {
             mime_type: "text/plain".into(),
             source_device: "devB".into(),
             timestamp_ms: 1000,
+            ..Default::default()
         });
         let entry_b = state_b.ring[0].clone();
         assert!(entry_b.id.starts_with("devB-"));
@@ -3333,6 +4593,7 @@ mod tests {
                 mime_type: entry_a.mime_type.clone(),
                 source_device: entry_a.source_device.clone(),
                 timestamp_ms: entry_a.timestamp_ms,
+                ..Default::default()
             },
             false,
         );
@@ -3348,6 +4609,7 @@ mod tests {
             mime_type: "text/plain".into(),
             source_device: "d1".into(),
             timestamp_ms: 42,
+            ..Default::default()
         });
         let s2 = def_2.clipboard_push(ClipboardPayload {
             id: None,
@@ -3355,6 +4617,7 @@ mod tests {
             mime_type: "text/plain".into(),
             source_device: "d2".into(),
             timestamp_ms: 42,
+            ..Default::default()
         });
         assert_ne!(s1.ring[0].id, s2.ring[0].id);
 
@@ -3365,6 +4628,7 @@ mod tests {
                 mime_type: s1.ring[0].mime_type.clone(),
                 source_device: s1.ring[0].source_device.clone(),
                 timestamp_ms: s1.ring[0].timestamp_ms,
+                ..Default::default()
             },
             false,
         );
@@ -4268,6 +5532,7 @@ mod m1a_tests {
             mime_type: "text/plain".into(),
             source_device: "test".into(),
             timestamp_ms: 1,
+            ..Default::default()
         });
         clip.pin(&s.ring[0].id, Some("xian")).unwrap();
         let ret = RetentionEngine::default();
@@ -6006,10 +7271,10 @@ mod m1c_tests {
                 }
             }
 
-            if method == "GET" {
+            if method == "GET" || method == "PROPFIND" {
                 let matched = {
                     let mut guard = get_gate.lock();
-                    if guard.as_ref().is_some_and(|(target, _)| *target == norm_path) {
+                    if guard.as_ref().is_some_and(|(target, _)| *target == norm_path || *target == format!("{method} {norm_path}")) {
                         guard.take().map(|(_, gate)| gate)
                     } else {
                         None
@@ -6172,6 +7437,1882 @@ mod m1c_tests {
     }
 
     #[test]
+    fn clipboard_html_commands_merge_and_promote_plain_event() {
+        let core = VitralCore::init(r#"{"pure_offline":true,"background_sync":true}"#).unwrap();
+        for value in [
+            serde_json::json!({"kind":"html","content":"hello"}),
+            serde_json::json!({"content":"text","html_content":"<b>text</b>"}),
+            serde_json::json!({"kind":"html","content":" ","html_content":"<b>x</b>"}),
+        ] {
+            assert!(commands::execute(
+                &core,
+                "clipboard-push",
+                &serde_json::json!({"payload":value})
+            )
+            .is_err());
+        }
+        commands::execute(&core,"clipboard-push",&serde_json::json!({"payload":{"id":"html","kind":"html","content":"hello","mime_type":"text/html","html_content":"<b>hello</b>"}})).unwrap();
+        commands::execute(
+            &core,
+            "clipboard-push",
+            &serde_json::json!({"payload":{"id":"text","content":"world"}}),
+        )
+        .unwrap();
+        let original = commands::execute(
+            &core,
+            "clipboard-promote",
+            &serde_json::json!({"id":"html"}),
+        )
+        .unwrap();
+        assert_eq!(original["kind"], "html");
+        assert_eq!(original["html_content"], "<b>hello</b>");
+        let plain = commands::execute(
+            &core,
+            "clipboard-promote",
+            &serde_json::json!({"id":"html","as_plain_text":true}),
+        )
+        .unwrap();
+        assert!(plain.get("kind").is_none());
+        assert!(plain.get("html_content").is_none());
+        assert_eq!(plain["mime_type"], "text/plain");
+        assert_eq!(
+            core.clipboard_state()
+                .ring
+                .iter()
+                .find(|entry| entry.id == "html")
+                .unwrap()
+                .html_content
+                .as_deref(),
+            Some("<b>hello</b>")
+        );
+        let merged = commands::execute(
+            &core,
+            "clipboard-merge-paste",
+            &serde_json::json!({"ids":["text","html"]}),
+        )
+        .unwrap();
+        assert_eq!(merged, serde_json::json!({"text":"world\nhello","count":2}));
+        assert_eq!(
+            core.clipboard_merge_paste(&["html".into(), "text".into()], " · ")
+                .unwrap(),
+            "hello · world"
+        );
+        assert!(core.clipboard_merge_paste(&[], "\n").is_err());
+        assert!(core
+            .clipboard_merge_paste(&vec!["html".into(); 65], "\n")
+            .is_err());
+        assert!(core
+            .clipboard_merge_paste(&["html".into()], &"中".repeat(6))
+            .is_err());
+        assert!(core
+            .clipboard_merge_paste(&["missing".into()], "\n")
+            .is_err());
+        assert!(commands::execute(
+            &core,
+            "clipboard-promote",
+            &serde_json::json!({"id":"html","as_plain_text":"true"})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn clipboard_ocr_text_persists_current_and_ring_and_merges_offline() {
+        let dir = state_dir_for_test("clipboard-ocr-metadata");
+        let cfg = serde_json::json!({"data_dir":dir.0,"pure_offline":true,"background_sync":true});
+        let core = VitralCore::init(&cfg.to_string()).unwrap();
+        let png = clip_ocr::english_test_png();
+        let entry = core
+            .clipboard_push_image(None, Some(&png), None, None, Some(10), false)
+            .unwrap()
+            .ring[0]
+            .clone();
+        let sha = entry.media.as_ref().unwrap().sha256.clone();
+        assert!(core
+            .clipboard_merge_paste(std::slice::from_ref(&entry.id), "\n")
+            .is_err());
+        assert!(core.clipboard_ocr_image(None, Some("bad")).is_err());
+        assert!(core
+            .clipboard_set_ocr_text(Some(&entry.id), None, " ")
+            .is_err());
+        let response = commands::execute(
+            &core,
+            "clipboard-set-ocr-text",
+            &serde_json::json!({"id":entry.id,"text":"  离线文字  "}),
+        )
+        .unwrap();
+        assert_eq!(response["text"], "离线文字");
+        assert_eq!(response["sha256"], sha);
+        #[cfg(target_os = "linux")]
+        if std::process::Command::new("tesseract")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            let result = commands::execute(
+                &core,
+                "clipboard-ocr-image",
+                &serde_json::json!({"sha256":sha}),
+            )
+            .unwrap();
+            assert!(result["text"]
+                .as_str()
+                .unwrap()
+                .to_uppercase()
+                .contains("HELLO"));
+            core.clipboard_set_ocr_text(None, Some(&sha), "离线文字")
+                .unwrap();
+        }
+        core.clipboard_push(ClipboardPayload {
+            id: Some("plain".into()),
+            content: "plain".into(),
+            timestamp_ms: 20,
+            ..Default::default()
+        });
+        assert_eq!(
+            core.clipboard_merge_paste(&["plain".into(), entry.id.clone()], "\n")
+                .unwrap(),
+            "plain\n离线文字"
+        );
+        core.clipboard_promote(&entry.id).unwrap();
+        let current = core.quick_paste_state().current_copy.unwrap();
+        assert_eq!(
+            current.media.as_ref().unwrap().ocr_text.as_deref(),
+            Some("离线文字")
+        );
+        // The current copy has a separate event ID, and must receive the same metadata update.
+        core.clipboard_set_ocr_text(None, Some(&sha), "updated")
+            .unwrap();
+        assert_eq!(
+            core.quick_paste_state()
+                .current_copy
+                .unwrap()
+                .media
+                .unwrap()
+                .ocr_text
+                .as_deref(),
+            Some("updated")
+        );
+        drop(core);
+        let restored = VitralCore::init(&cfg.to_string()).unwrap();
+        assert_eq!(
+            restored.clipboard_state().ring[0]
+                .media
+                .as_ref()
+                .unwrap()
+                .ocr_text
+                .as_deref(),
+            Some("updated")
+        );
+        assert_eq!(
+            restored
+                .quick_paste_state()
+                .current_copy
+                .unwrap()
+                .media
+                .unwrap()
+                .ocr_text
+                .as_deref(),
+            Some("updated")
+        );
+        let path = restored
+            .clipboard_blob_store()
+            .unwrap()
+            .blob_path(&sha)
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(matches!(
+            restored.clipboard_ocr_image(Some(&entry.id), None),
+            Err(VitralError::NotFound(_))
+        ));
+    }
+
+    fn clipboard_test_png() -> Vec<u8> {
+        let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            64,
+            32,
+            image::Rgba([1, 2, 3, 40]),
+        ));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        png.into_inner()
+    }
+
+    fn clipboard_test_image_entry(id: &str, timestamp_ms: u64) -> clip::ClipboardEntry {
+        clip::ClipboardEntry {
+            id: id.into(),
+            kind: clip::ClipboardKind::Image,
+            mime_type: "image/png".into(),
+            timestamp_ms,
+            media: Some(
+                clip_media::prepare_png(&clipboard_test_png(), None, None)
+                    .unwrap()
+                    .media,
+            ),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn clipboard_first_image_publish_acknowledges_freshness_during_concurrent_ocr() {
+        let mock = InProcessWebDavMock::start();
+        let dir = state_dir_for_test("clipboard-first-publish-ocr-race");
+        let config = serde_json::json!({"data_dir":dir.0,"background_sync":true,"koofr_endpoint":mock.koofr_endpoint(),"sync_key":"first-publish-key"});
+        let core = VitralCore::init(&config.to_string()).unwrap();
+        let image = core
+            .clipboard_push_image(
+                None,
+                Some(&clipboard_test_png()),
+                None,
+                None,
+                Some(100),
+                false,
+            )
+            .unwrap()
+            .ring[0]
+            .clone();
+        assert!(core.sync.lock().clipboard_changes.is_fresh_image(&image.id));
+        let (hit, release) = mock.arm_get_gate("clipboard/history_ring.jsonl.enc");
+        std::thread::scope(|scope| {
+            let pending = scope.spawn(|| core.poll_clipboard_history(Ok(())));
+            hit.recv_timeout(Duration::from_secs(5)).unwrap();
+            core.clipboard_set_ocr_text(Some(&image.id), None, "concurrent OCR")
+                .unwrap();
+            release.send(()).unwrap();
+            pending.join().unwrap().unwrap();
+        });
+        let cfg = core.sync.lock().dav_config.clone().unwrap();
+        let remote = dav::download_clipboard_ring(&core.offline_guard, &cfg)
+            .unwrap()
+            .unwrap();
+        let published = remote.iter().find(|entry| entry.id == image.id).unwrap();
+        assert!(published.media.as_ref().unwrap().ocr_text.is_none());
+        assert!(!core.sync.lock().clipboard_changes.is_fresh_image(&image.id));
+        assert!(core.sync.lock().clipboard_changes.is_changed(&image.id));
+        assert_eq!(
+            core.clipboard_state().ring[0]
+                .media
+                .as_ref()
+                .unwrap()
+                .ocr_text
+                .as_deref(),
+            Some("concurrent OCR")
+        );
+        assert_eq!(
+            core.clipboard_state().ring[0]
+                .media
+                .as_ref()
+                .unwrap()
+                .cloud_blob,
+            published.media.as_ref().unwrap().cloud_blob
+        );
+        assert_eq!(
+            core.quick_paste_state()
+                .current_copy
+                .unwrap()
+                .media
+                .as_ref()
+                .unwrap()
+                .cloud_blob,
+            published.media.as_ref().unwrap().cloud_blob
+        );
+        drop(core);
+        let core = VitralCore::init(&config.to_string()).unwrap();
+        assert!(!core.sync.lock().clipboard_changes.is_fresh_image(&image.id));
+        assert!(core.sync.lock().clipboard_changes.is_changed(&image.id));
+        dav::upload_clipboard_ring(&core.offline_guard, &cfg, &[]).unwrap();
+        mock.clear_log();
+        core.poll_clipboard_history(Ok(())).unwrap();
+        assert!(core.clipboard_state().ring.is_empty());
+        assert!(dav::download_clipboard_ring(&core.offline_guard, &cfg)
+            .unwrap()
+            .unwrap()
+            .is_empty());
+        assert!(!mock
+            .log()
+            .iter()
+            .any(|(method, path)| method == "PUT" && path.contains("clipboard/blobs/")));
+    }
+
+    #[test]
+    fn clipboard_image_capture_reports_skipped_when_policy_changes_during_decode() {
+        for sensitive in [false, true] {
+            let dir = state_dir_for_test(if sensitive {
+                "clipboard-sensitive-decode-race"
+            } else {
+                "clipboard-paused-decode-race"
+            });
+            let core = VitralCore::init(&serde_json::json!({"data_dir":dir.0,"pure_offline":true,"clipboard_respect_sensitive":false}).to_string()).unwrap();
+            let args = serde_json::json!({"raw_bytes_b64":sync::base64_encode(&clipboard_test_png()),"sensitive":sensitive});
+            let (hit, ready) = std::sync::mpsc::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let pending = scope.spawn(|| {
+                    clip_media::gate_next_decode(hit, resume);
+                    commands::execute(&core, "clipboard-push-image", &args)
+                        .map_err(|error| error.to_string())
+                });
+                ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                if sensitive {
+                    core.input.lock().engine.config.clipboard_respect_sensitive = true;
+                } else {
+                    core.clipboard_set_paused(true);
+                }
+                release.send(()).unwrap();
+                let result = pending.join().unwrap().unwrap();
+                assert_eq!(result["skipped"], true);
+                assert!(result["ring"].as_array().unwrap().is_empty());
+            });
+            assert_eq!(
+                core.clipboard_blob_store()
+                    .unwrap()
+                    .usage_stats()
+                    .blob_count,
+                0
+            );
+            assert!(core.quick_paste_state().current_copy.is_none());
+        }
+    }
+
+    #[test]
+    fn clipboard_verified_image_promote_reuses_png_and_lan_read_errors_are_reported() {
+        let dir = state_dir_for_test("clipboard-verified-promote");
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let key = "verified-promote-key";
+        let core = VitralCore::init(&serde_json::json!({"data_dir":dir.0,"background_sync":true,"sync_key":key,"clipboard_lan_friends":[format!("http://{}",server.server_addr())]}).to_string()).unwrap();
+        let image = clipboard_test_image_entry("verified-image", 100);
+        let sha = image.media.as_ref().unwrap().sha256.clone();
+        let png = Arc::new(clipboard_test_png());
+        let store = core.clipboard_blob_store().unwrap();
+        store.put_png(&png, None, None).unwrap();
+        core.sync.lock().clipboard.replace_ring(vec![image.clone()]);
+        std::fs::remove_file(store.blob_path(&sha).unwrap()).unwrap();
+        assert!(core
+            .clipboard_promote_local_with_plain_text(&image.id, false)
+            .is_err());
+        assert!(core
+            .clipboard_promote_local_verified(
+                &image.id,
+                false,
+                Some((&"b".repeat(64), Arc::clone(&png)))
+            )
+            .is_err());
+        assert!(core
+            .clipboard_promote_local_verified(
+                &image.id,
+                false,
+                Some((&sha, Arc::new(png[..png.len() - 1].to_vec())))
+            )
+            .is_err());
+        let promoted = core
+            .clipboard_promote_local_verified(&image.id, false, Some((&sha, Arc::clone(&png))))
+            .unwrap();
+        assert_eq!(promoted.media, image.media);
+        let mut request = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert!(request.url().ends_with("vitral-clipboard-item"));
+        let mut body = Vec::new();
+        request.as_reader().read_to_end(&mut body).unwrap();
+        let frame = decrypt_envelope(&body, Some(key)).unwrap();
+        assert!(frame.starts_with(b"VCIP1"));
+        let metadata_len = u32::from_be_bytes(frame[5..9].try_into().unwrap()) as usize;
+        let sent: clip::ClipboardEntry =
+            serde_json::from_slice(&frame[9..9 + metadata_len]).unwrap();
+        assert_eq!(sent, promoted);
+        assert_eq!(&frame[9 + metadata_len..], png.as_slice());
+        request.respond(tiny_http::Response::empty(204)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while core.sync_status().last_lan_sync_ms == 0 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        core.send_clipboard_entry_lan(&promoted);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while core.sync_status().last_lan_error.is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(core
+            .sync_status()
+            .last_lan_error
+            .unwrap()
+            .contains("not available locally"));
+        assert!(server
+            .recv_timeout(Duration::from_millis(100))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn clipboard_synced_ocr_metadata_does_not_reupload_deleted_cloud_image() {
+        let mock = InProcessWebDavMock::start();
+        let dir = state_dir_for_test("clipboard-synced-ocr-deletion");
+        let config = serde_json::json!({"data_dir":dir.0,"background_sync":true,"koofr_endpoint":mock.koofr_endpoint(),"sync_key":"ocr-deletion-key"});
+        let core = VitralCore::init(&config.to_string()).unwrap();
+        let image = core
+            .clipboard_push_image(
+                None,
+                Some(&clipboard_test_png()),
+                None,
+                None,
+                Some(100),
+                false,
+            )
+            .unwrap()
+            .ring[0]
+            .clone();
+        core.poll_clipboard_history(Ok(())).unwrap();
+        assert!(core.sync.lock().clipboard_changes.is_empty());
+        core.clipboard_set_ocr_text(Some(&image.id), None, "recognized image")
+            .unwrap();
+        core.clipboard_pin(&image.id, None).unwrap();
+        core.clipboard_set_group(&image.id, Some("screenshots"))
+            .unwrap();
+        assert!(!core.sync.lock().clipboard_changes.is_fresh_image(&image.id));
+        // Persist and reload the pending metadata edit, then remove the remote history.
+        drop(core);
+        let core = VitralCore::init(&config.to_string()).unwrap();
+        assert!(!core.sync.lock().clipboard_changes.is_fresh_image(&image.id));
+        let cfg = core.sync.lock().dav_config.clone().unwrap();
+        dav::upload_clipboard_ring(&core.offline_guard, &cfg, &[]).unwrap();
+        mock.clear_log();
+        core.poll_clipboard_history(Ok(())).unwrap();
+        assert!(core.clipboard_state().ring.is_empty());
+        assert!(dav::download_clipboard_ring(&core.offline_guard, &cfg)
+            .unwrap()
+            .unwrap()
+            .is_empty());
+        assert!(!mock
+            .log()
+            .iter()
+            .any(|(method, path)| method == "PUT" && path.contains("clipboard/blobs/")));
+        assert!(mock
+            .log()
+            .iter()
+            .any(|(method, path)| method == "PUT"
+                && path.ends_with("clipboard/history_ring.jsonl.enc")));
+        assert!(core.sync.lock().clipboard_changes.is_empty());
+    }
+
+    #[test]
+    fn clipboard_merge_enforces_total_utf8_bytes_including_separator() {
+        let core = VitralCore::init(r#"{"pure_offline":true,"background_sync":true}"#).unwrap();
+        core.clipboard_push(ClipboardPayload {
+            id: Some("large".into()),
+            content: "x".repeat(1024 * 1024),
+            ..Default::default()
+        });
+        assert_eq!(
+            core.clipboard_merge_paste(&["large".into()], "")
+                .unwrap()
+                .len(),
+            1024 * 1024
+        );
+        core.clipboard_push(ClipboardPayload {
+            id: Some("suffix".into()),
+            content: "中".into(),
+            ..Default::default()
+        });
+        assert!(matches!(
+            core.clipboard_merge_paste(&["large".into(), "suffix".into()], ""),
+            Err(VitralError::InvalidArgument(_))
+        ));
+        core.clipboard_edit("large", "x".repeat(1024 * 1024 - 3))
+            .unwrap();
+        assert_eq!(
+            core.clipboard_merge_paste(&["large".into(), "suffix".into()], "")
+                .unwrap()
+                .len(),
+            1024 * 1024
+        );
+        assert!(matches!(
+            core.clipboard_merge_paste(&["large".into(), "suffix".into()], "\n"),
+            Err(VitralError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn clipboard_pause_blocks_background_sync_and_reports_skipped_capture() {
+        let mock = InProcessWebDavMock::start();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let core = VitralCore::init(&serde_json::json!({"clipboard_paused":true,"clipboard_respect_sensitive":true,"background_sync":false,"koofr_endpoint":mock.koofr_endpoint(),"sync_key":"paused-key","clipboard_lan_friends":[format!("http://{}",server.server_addr())]}).to_string()).unwrap();
+        let forced = commands::execute(
+            &core,
+            "clipboard-push",
+            &serde_json::json!({"payload":{"content":"forced"},"force":true}),
+        )
+        .unwrap();
+        assert!(forced.get("skipped").is_none());
+        let current = core.quick_paste_state().current_copy.unwrap();
+        for (command, args) in [
+            (
+                "clipboard-push",
+                serde_json::json!({"payload":{"content":"skip"}}),
+            ),
+            (
+                "clipboard-push-image",
+                serde_json::json!({"raw_bytes_b64":"invalid base64"}),
+            ),
+        ] {
+            let skipped = commands::execute(&core, command, &args).unwrap();
+            assert_eq!(skipped["skipped"], true);
+            assert!(skipped["capacity"].is_number());
+            assert!(skipped["pinned_count"].is_number());
+            assert_eq!(skipped["ring"], forced["ring"]);
+        }
+        core.send_clipboard_entry_lan(&current);
+        assert_eq!(
+            core.poll_clipboard_current().unwrap().current_copy,
+            Some(current.clone())
+        );
+        assert_eq!(
+            core.poll_clipboard().unwrap().current_copy,
+            Some(current.clone())
+        );
+        core.poll_clipboard_history(Ok(())).unwrap();
+        assert!(mock.log().is_empty());
+        assert!(server
+            .recv_timeout(Duration::from_millis(100))
+            .unwrap()
+            .is_none());
+        core.clipboard_set_paused(false);
+        for (command, args) in [
+            (
+                "clipboard-push",
+                serde_json::json!({"payload":{"content":"private"},"sensitive":true}),
+            ),
+            (
+                "clipboard-push-image",
+                serde_json::json!({"raw_bytes_b64":"invalid base64","sensitive":true}),
+            ),
+        ] {
+            let skipped = commands::execute(&core, command, &args).unwrap();
+            assert_eq!(skipped["skipped"], true);
+            assert_eq!(skipped["ring"], forced["ring"]);
+        }
+        core.poll_clipboard().unwrap();
+        assert!(mock
+            .log()
+            .iter()
+            .any(|(method, path)| method == "PUT" && path.ends_with("clipboard/current.json.enc")));
+    }
+
+    #[test]
+    fn clipboard_lan_image_preserves_ocr_metadata_and_pause_defers_consumption() {
+        let dir = state_dir_for_test("clipboard-lan-ocr");
+        let key = "lan-ocr-key";
+        let receiver = VitralCore::init(
+            &serde_json::json!({"device_id":"receiver","data_dir":dir.0,"sync_key":key})
+                .to_string(),
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let session = lan::DiscoverySession::start_on_port(
+            &receiver.offline_guard,
+            "receiver",
+            "Receiver",
+            Some(key.into()),
+            Some(port),
+        )
+        .unwrap();
+        *receiver.lan_session.lock() = Some(session);
+        let url = format!("http://127.0.0.1:{port}");
+        let mut entry = clipboard_test_image_entry("lan-recognized-image", 100);
+        let media = entry.media.as_mut().unwrap();
+        media.ocr_text = Some("截图里的文字".into());
+        media.source_name = Some("screenshot.png".into());
+        media.source_url = Some("https://example.com/image".into());
+        media.cloud_blob = Some(format!("{}_{}", media.sha256, "1".repeat(32)));
+        let png = clipboard_test_png();
+        receiver.clipboard_set_paused(true);
+        dav::network_runtime()
+            .unwrap()
+            .block_on(lan::LocalSendTransport::push_clipboard_item_to_peer(
+                &receiver.offline_guard,
+                &url,
+                &entry,
+                Some(&png),
+                key,
+            ))
+            .unwrap();
+        assert!(receiver.quick_paste_state().current_copy.is_none());
+        assert!(receiver
+            .poll_clipboard_current()
+            .unwrap()
+            .current_copy
+            .is_none());
+        assert!(receiver
+            .lan_session
+            .lock()
+            .as_ref()
+            .unwrap()
+            .has_received_clipboard());
+        receiver.clipboard_set_paused(false);
+        assert_eq!(
+            receiver.quick_paste_state().current_copy,
+            Some(entry.clone())
+        );
+        assert_eq!(receiver.clipboard_state().ring, vec![entry.clone()]);
+        receiver.stop_discovery();
+        drop(receiver);
+        let restored = VitralCore::init(
+            &serde_json::json!({"data_dir":dir.0,"pure_offline":true}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            restored.quick_paste_state().current_copy.unwrap().media,
+            entry.media
+        );
+        assert_eq!(restored.clipboard_state().ring[0].media, entry.media);
+    }
+
+    #[test]
+    fn clipboard_unfresh_metadata_edits_do_not_revive_deleted_cloud_images() {
+        for cached_but_over_limit in [false, true] {
+            let mock = InProcessWebDavMock::start();
+            let root = std::env::temp_dir().join(format!(
+                "vitral-unfresh-image-{}-{cached_but_over_limit}",
+                std::process::id()
+            ));
+            let core = VitralCore::init(&serde_json::json!({"data_dir":root,"background_sync":true,"koofr_endpoint":mock.koofr_endpoint(),"sync_key":"unfresh-key","clipboard_cloud_image_max_mb":if cached_but_over_limit {0} else {10}}).to_string()).unwrap();
+            let cfg = core.sync.lock().dav_config.clone().unwrap();
+            let mut image = clipboard_test_image_entry("deleted-cloud-image", 100);
+            let name = format!(
+                "{}_{}",
+                image.media.as_ref().unwrap().sha256,
+                "a".repeat(32)
+            );
+            image.media.as_mut().unwrap().cloud_blob = Some(name.clone());
+            if cached_but_over_limit {
+                core.clipboard_blob_store()
+                    .unwrap()
+                    .put_png(&clipboard_test_png(), None, None)
+                    .unwrap();
+            }
+            core.sync.lock().clipboard.replace_ring(vec![image.clone()]);
+            dav::upload_clipboard_ring(&core.offline_guard, &cfg, &[]).unwrap();
+            dav::upload_clipboard_blob(&core.offline_guard, &cfg, &name, &clipboard_test_png())
+                .unwrap();
+            mock.write_file(
+                &format!("clipboard/blobs/{name}.enc"),
+                b"old blob",
+                Utc::now().timestamp() - 86401,
+            );
+            let (hit, ready) = std::sync::mpsc::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            *mock.get_gate.lock() = Some((
+                "PROPFIND /dav/Koofr/Vitral/clipboard/blobs".into(),
+                (hit, resume),
+            ));
+            let gc_cfg = cfg.clone();
+            let guard = core.offline_guard.clone();
+            let gc = std::thread::spawn(move || {
+                dav::gc_clipboard_blobs(&guard, &gc_cfg, &Default::default())
+            });
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            core.clipboard_set_group(&image.id, Some("local edit"))
+                .unwrap();
+            core.clipboard_pin(&image.id, Some("img")).unwrap();
+            core.poll_clipboard_history(Ok(())).unwrap();
+            assert!(core.clipboard_state().ring.is_empty());
+            assert!(dav::download_clipboard_ring(&core.offline_guard, &cfg)
+                .unwrap()
+                .unwrap()
+                .is_empty());
+            release.send(()).unwrap();
+            gc.join().unwrap().unwrap();
+            assert!(!mock.exists(&format!("clipboard/blobs/{name}.enc")));
+            drop(core);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn clipboard_actual_png_length_enforces_entry_and_receive_limits() {
+        let mock = InProcessWebDavMock::start();
+        let root =
+            std::env::temp_dir().join(format!("vitral-actual-image-size-{}", std::process::id()));
+        let core = VitralCore::init(&serde_json::json!({"data_dir":root,"background_sync":true,"clipboard_cloud_image_max_mb":1,"koofr_endpoint":mock.koofr_endpoint(),"sync_key":"length-key"}).to_string()).unwrap();
+        core.clipboard_push(ClipboardPayload {
+            content: "keep text".into(),
+            timestamp_ms: 10,
+            ..Default::default()
+        });
+        let previous = core.quick_paste_state().current_copy;
+        let etag = core.sync.lock().current_copy_etag.clone();
+        let version = core.sync.lock().current_copy_version.clone();
+        let mut random = 17u32;
+        let pixels = (0..600 * 600 * 4)
+            .map(|_| {
+                random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+                (random >> 24) as u8
+            })
+            .collect();
+        let bitmap =
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(600, 600, pixels).unwrap());
+        let mut png = std::io::Cursor::new(Vec::new());
+        bitmap.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let png = png.into_inner();
+        assert!(png.len() > 1024 * 1024);
+        let mut image = clipboard_test_image_entry("forged-length", 100);
+        image.media = Some(
+            core.clipboard_blob_store()
+                .unwrap()
+                .put_png(&png, None, None)
+                .unwrap(),
+        );
+        image.media.as_mut().unwrap().byte_len = 0;
+        let before = core.clipboard_state().ring;
+        for command in ["clipboard-push", "clipboard-ingest-remote"] {
+            assert!(commands::execute(
+                &core,
+                command,
+                &serde_json::json!({"payload":image,"is_cold_boot":false})
+            )
+            .is_err());
+            assert_eq!(core.clipboard_state().ring, before);
+        }
+        let cfg = core.sync.lock().dav_config.clone().unwrap();
+        let sha = image.media.as_ref().unwrap().sha256.clone();
+        dav::upload_clipboard_blob(&core.offline_guard, &cfg, &sha, &png).unwrap();
+        mock.write_file(
+            "clipboard/current.json.enc",
+            &encrypt_envelope(
+                &serde_json::to_vec(&image).unwrap(),
+                cfg.sync_key.as_deref(),
+            )
+            .unwrap(),
+            Utc::now().timestamp(),
+        );
+        assert!(!clipboard_entry_available(
+            core.clipboard_blobs.as_ref(),
+            &image,
+            1024 * 1024
+        ));
+        assert!(core.poll_clipboard_current().is_err());
+        assert_eq!(core.quick_paste_state().current_copy, previous);
+        assert_eq!(core.sync.lock().current_copy_etag, etag);
+        assert_eq!(core.sync.lock().current_copy_version, version);
+        assert!(dav::download_clipboard_blob(
+            &core.offline_guard,
+            &cfg,
+            &sha,
+            None,
+            Some(0),
+            clip_media::MAX_CLIPBOARD_IMAGE_BYTES
+        )
+        .is_err());
+        core.input.lock().engine.config.clipboard_cloud_image_max_mb = 0;
+        mock.clear_log();
+        assert_eq!(
+            core.poll_clipboard_current().unwrap().current_copy,
+            previous
+        );
+        assert!(!mock
+            .log()
+            .iter()
+            .any(|(_, path)| path.contains("clipboard/blobs/")));
+        for command in ["clipboard-push", "clipboard-ingest-remote"] {
+            let error = commands::execute(&core, command, &serde_json::json!({"payload":{"content":"overflow","timestamp_ms":u64::MAX},"is_cold_boot":false})).unwrap_err();
+            assert!(error.to_string().contains("timestamp overflow"));
+        }
+        assert!(core
+            .clipboard_push_image(
+                None,
+                Some(&clipboard_test_png()),
+                None,
+                None,
+                Some(u64::MAX),
+                false
+            )
+            .is_err());
+        drop(core);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clipboard_downloaded_over_limit_history_does_not_become_current_on_restore() {
+        let mock = InProcessWebDavMock::start();
+        let root =
+            std::env::temp_dir().join(format!("vitral-restore-image-limit-{}", std::process::id()));
+        let config = serde_json::json!({"data_dir":root,"background_sync":true,"clipboard_cloud_image_max_mb":0,"koofr_endpoint":mock.koofr_endpoint(),"sync_key":"restore-limit"});
+        let receiver = VitralCore::init(&config.to_string()).unwrap();
+        let cfg = receiver.sync.lock().dav_config.clone().unwrap();
+        let image = clipboard_test_image_entry("history-only-image", 100);
+        let sha = &image.media.as_ref().unwrap().sha256;
+        dav::upload_clipboard_blob(&receiver.offline_guard, &cfg, sha, &clipboard_test_png())
+            .unwrap();
+        dav::upload_clipboard_ring(&receiver.offline_guard, &cfg, std::slice::from_ref(&image))
+            .unwrap();
+        receiver.poll_clipboard_history(Ok(())).unwrap();
+        receiver.clipboard_fetch_blob(sha).unwrap();
+        assert!(receiver.quick_paste_state().current_copy.is_none());
+        assert!(!root.join("clipboard-current.json").exists());
+        drop(receiver);
+        let receiver = VitralCore::init(&config.to_string()).unwrap();
+        assert!(receiver.quick_paste_state().current_copy.is_none());
+        assert_eq!(receiver.clipboard_state().ring, vec![image]);
+        receiver.restore_from_koofr(&config.to_string()).unwrap();
+        assert!(receiver.quick_paste_state().current_copy.is_none());
+        drop(receiver);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clipboard_cloud_gc_unions_remote_references_and_fails_closed() {
+        let mock = InProcessWebDavMock::start();
+        let guard = OfflineGuard::new(false);
+        let cfg = DavConfig {
+            endpoint: mock.koofr_endpoint(),
+            sync_key: Some("gc-key".into()),
+            ..Default::default()
+        };
+        let ring_entry = clipboard_test_image_entry("cloud-history", 1);
+        let mut current_entry = clipboard_test_image_entry("cloud-current", 2);
+        current_entry.media.as_mut().unwrap().sha256 = "b".repeat(64);
+        let ring_sha = &ring_entry.media.as_ref().unwrap().sha256;
+        let current_sha = &current_entry.media.as_ref().unwrap().sha256;
+        let local_sha = "c".repeat(64);
+        let orphan_sha = "d".repeat(64);
+        dav::upload_clipboard_blob(&guard, &cfg, ring_sha, &clipboard_test_png()).unwrap();
+        let old = Utc::now().timestamp() - 86401;
+        for sha in [ring_sha, current_sha, &local_sha, &orphan_sha] {
+            mock.write_file(&format!("clipboard/blobs/{sha}.enc"), b"old", old);
+        }
+        let history = encrypt_envelope(
+            &sync::encode_clipboard_ring_jsonl(&[ring_entry.clone()]).unwrap(),
+            cfg.sync_key.as_deref(),
+        )
+        .unwrap();
+        let current = encrypt_envelope(
+            &serde_json::to_vec(&current_entry).unwrap(),
+            cfg.sync_key.as_deref(),
+        )
+        .unwrap();
+        mock.write_file("clipboard/history_ring.jsonl.enc", &history, old);
+        mock.write_file("clipboard/current.json.enc", &current, old);
+        dav::gc_clipboard_blobs(
+            &guard,
+            &cfg,
+            &std::collections::HashSet::from([local_sha.clone()]),
+        )
+        .unwrap();
+        for sha in [ring_sha, current_sha, &local_sha] {
+            assert!(mock.exists(&format!("clipboard/blobs/{sha}.enc")));
+        }
+        assert!(!mock.exists(&format!("clipboard/blobs/{orphan_sha}.enc")));
+        for failed in [
+            "clipboard/history_ring.jsonl.enc",
+            "clipboard/current.json.enc",
+        ] {
+            mock.write_file("clipboard/history_ring.jsonl.enc", &history, old);
+            mock.write_file("clipboard/current.json.enc", &current, old);
+            mock.write_file(failed, b"corrupt", old);
+            mock.write_file(&format!("clipboard/blobs/{orphan_sha}.enc"), b"old", old);
+            assert!(dav::gc_clipboard_blobs(&guard, &cfg, &Default::default()).is_err());
+            assert!(mock.exists(&format!("clipboard/blobs/{orphan_sha}.enc")));
+        }
+        for invalid in [
+            clip::ClipboardEntry {
+                kind: clip::ClipboardKind::Image,
+                media: None,
+                ..current_entry.clone()
+            },
+            clip::ClipboardEntry {
+                timestamp_ms: u64::MAX,
+                ..current_entry.clone()
+            },
+            clip::ClipboardEntry {
+                kind: clip::ClipboardKind::Text,
+                ..current_entry.clone()
+            },
+        ] {
+            mock.write_file("clipboard/history_ring.jsonl.enc", &history, old);
+            mock.write_file(
+                "clipboard/current.json.enc",
+                &encrypt_envelope(
+                    &serde_json::to_vec(&invalid).unwrap(),
+                    cfg.sync_key.as_deref(),
+                )
+                .unwrap(),
+                old,
+            );
+            mock.clear_log();
+            assert!(matches!(
+                dav::gc_clipboard_blobs(&guard, &cfg, &Default::default()),
+                Err(VitralError::Integrity(_))
+            ));
+            assert!(mock.exists(&format!("clipboard/blobs/{orphan_sha}.enc")));
+            assert!(!mock
+                .log()
+                .iter()
+                .any(|(method, _)| method == "DELETE" || method == "PROPFIND"));
+        }
+    }
+
+    #[test]
+    fn clipboard_remote_missing_current_blob_preserves_copy_and_etag_until_retry() {
+        let mock = InProcessWebDavMock::start();
+        let root = std::env::temp_dir().join(format!("vitral-image-retry-{}", std::process::id()));
+        let core = VitralCore::init(&serde_json::json!({"data_dir":root,"background_sync":true,"koofr_endpoint":mock.koofr_endpoint(),"sync_key":"retry-key"}).to_string()).unwrap();
+        core.clipboard_push(ClipboardPayload {
+            content: "pasteable text".into(),
+            timestamp_ms: 10,
+            ..Default::default()
+        });
+        let previous = core.quick_paste_state().current_copy;
+        let etag = core.sync.lock().current_copy_etag.clone();
+        let image = clipboard_test_image_entry("cloud-image", 20);
+        let sha = &image.media.as_ref().unwrap().sha256;
+        mock.write_file(
+            "clipboard/current.json.enc",
+            &encrypt_envelope(&serde_json::to_vec(&image).unwrap(), Some("retry-key")).unwrap(),
+            Utc::now().timestamp(),
+        );
+        assert!(core.poll_clipboard_current().is_err());
+        assert_eq!(core.quick_paste_state().current_copy, previous);
+        assert_eq!(core.sync.lock().current_copy_etag, etag);
+        mock.write_file(
+            &format!("clipboard/blobs/{sha}.enc"),
+            &encrypt_envelope(b"corrupt", Some("retry-key")).unwrap(),
+            Utc::now().timestamp(),
+        );
+        assert!(core.poll_clipboard_current().is_err());
+        assert_eq!(core.quick_paste_state().current_copy, previous);
+        assert_eq!(core.sync.lock().current_copy_etag, etag);
+        let cfg = core.sync.lock().dav_config.clone().unwrap();
+        dav::upload_clipboard_blob(&core.offline_guard, &cfg, sha, &clipboard_test_png()).unwrap();
+        assert_eq!(
+            core.poll_clipboard_current().unwrap().current_copy,
+            Some(image)
+        );
+        assert_ne!(core.sync.lock().current_copy_etag, etag);
+        drop(core);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clipboard_missing_history_blob_and_generic_metadata_never_replace_current() {
+        let mock = InProcessWebDavMock::start();
+        let root = std::env::temp_dir().join(format!(
+            "vitral-history-image-metadata-{}",
+            std::process::id()
+        ));
+        let core = VitralCore::init(&serde_json::json!({"data_dir":root,"background_sync":true,"koofr_endpoint":mock.koofr_endpoint(),"sync_key":"metadata-key"}).to_string()).unwrap();
+        core.clipboard_push(ClipboardPayload {
+            content: "pasteable text".into(),
+            timestamp_ms: 10,
+            ..Default::default()
+        });
+        let previous = core.quick_paste_state().current_copy;
+        let image = clipboard_test_image_entry("metadata-only", 20);
+        mock.write_file(
+            "clipboard/history_ring.jsonl.enc",
+            &encrypt_envelope(
+                &sync::encode_clipboard_ring_jsonl(&[image.clone()]).unwrap(),
+                Some("metadata-key"),
+            )
+            .unwrap(),
+            Utc::now().timestamp(),
+        );
+        assert_eq!(core.poll_clipboard().unwrap().current_copy, previous);
+        assert!(core
+            .clipboard_state()
+            .ring
+            .iter()
+            .any(|entry| entry.id == image.id));
+        assert!(commands::execute(
+            &core,
+            "clipboard-push",
+            &serde_json::json!({"payload":image})
+        )
+        .is_err());
+        let count = core.clipboard_state().ring.len();
+        assert!(commands::execute(&core,"clipboard-ingest-remote",&serde_json::json!({"payload":image,"is_cold_boot":false})).is_err());
+        assert_eq!(core.clipboard_state().ring.len(),count);
+        assert_eq!(core.quick_paste_state().current_copy, previous);
+        for payload in [
+            serde_json::json!({"kind":"image","content":""}),
+            serde_json::json!({"content":"not text","mime_type":"ImAgE/PNG"}),
+            serde_json::json!({"content":"not text","media":image.media}),
+            serde_json::json!({"kind":"image","content":"","media":{"sha256":"../bad","mime":"image/png","width":1,"height":1,"byte_len":1}}),
+        ] {
+            for command in ["clipboard-push", "clipboard-ingest-remote"] {
+                assert!(commands::execute(
+                    &core,
+                    command,
+                    &serde_json::json!({"payload":payload,"is_cold_boot":false})
+                )
+                .is_err());
+            }
+        }
+        let oversized = "A".repeat(clip_media::MAX_CLIPBOARD_IMAGE_BYTES.div_ceil(3) * 4 + 5);
+        let error = commands::execute(
+            &core,
+            "clipboard-push-image",
+            &serde_json::json!({"raw_bytes_b64":oversized}),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("Base64 exceeds size limit"));
+        drop(core);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clipboard_media_writes_and_gc_share_the_reference_commit_lock() {
+        let root = std::env::temp_dir().join(format!("vitral-media-atomic-{}", std::process::id()));
+        let core = Arc::new(
+            VitralCore::init(&serde_json::json!({"data_dir":root,"pure_offline":true}).to_string())
+                .unwrap(),
+        );
+        let png = clipboard_test_png();
+        let store = core.clipboard_blob_store().unwrap();
+        let prepared = store.prepare_png(&png, None, None).unwrap();
+        let io = core.sync_state_io.lock();
+        store.put_prepared(&png, &prepared).unwrap();
+        let (started, ready) = std::sync::mpsc::channel();
+        let (finished, done) = std::sync::mpsc::channel();
+        let worker_core = core.clone();
+        let worker = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            finished
+                .send(worker_core.gc_local_clipboard_media())
+                .unwrap();
+        });
+        ready.recv().unwrap();
+        assert!(matches!(
+            done.recv_timeout(Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        core.sync.lock().clipboard.push(ClipboardPayload {
+            kind: clip::ClipboardKind::Image,
+            media: Some(prepared.media.clone()),
+            timestamp_ms: 1,
+            ..Default::default()
+        });
+        drop(io);
+        done.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        worker.join().unwrap();
+        assert!(store.blob_path(&prepared.media.sha256).is_some());
+        // Conversely, a writer must not create an unreferenced blob while GC owns this boundary.
+        let other_png = {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(image::RgbImage::new(3, 3))
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            bytes.into_inner()
+        };
+        let other_sha = sha256_hex(&other_png);
+        let io = core.sync_state_io.lock();
+        let worker_core = core.clone();
+        let (started, ready) = std::sync::mpsc::channel();
+        let (finished, done) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            finished
+                .send(worker_core.clipboard_push_image(
+                    None,
+                    Some(&other_png),
+                    None,
+                    None,
+                    Some(2),
+                    false,
+                ))
+                .unwrap();
+        });
+        ready.recv().unwrap();
+        assert!(matches!(
+            done.recv_timeout(Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(store.blob_path(&other_sha).is_none());
+        drop(io);
+        done.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        worker.join().unwrap();
+        assert!(store.blob_path(&other_sha).is_some());
+        drop(core);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clipboard_committed_delete_survives_network_failure_and_collects_media() {
+        let mock = InProcessWebDavMock::start();
+        mock.write_file(
+            "clipboard/current.json.enc",
+            b"corrupt",
+            Utc::now().timestamp(),
+        );
+        let root = std::env::temp_dir().join(format!(
+            "vitral-delete-offline-error-{}",
+            std::process::id()
+        ));
+        let core = VitralCore::init(&serde_json::json!({"data_dir":root,"koofr_endpoint":mock.koofr_endpoint(),"sync_key":"key"}).to_string()).unwrap();
+        let image = core
+            .clipboard_push_image(
+                None,
+                Some(&clipboard_test_png()),
+                None,
+                None,
+                Some(10),
+                false,
+            )
+            .unwrap()
+            .ring[0]
+            .clone();
+        core.clipboard_push(ClipboardPayload {
+            content: "text".into(),
+            timestamp_ms: 20,
+            ..Default::default()
+        });
+        let result = commands::execute(
+            &core,
+            "clipboard-delete",
+            &serde_json::json!({"id":image.id}),
+        )
+        .unwrap();
+        assert_eq!(result["ring"].as_array().unwrap().len(), 1);
+        assert!(core.sync_status().last_cloud_error.is_some());
+        assert!(core
+            .clipboard_blob_store()
+            .unwrap()
+            .blob_path(&image.media.unwrap().sha256)
+            .is_none());
+        drop(core);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clipboard_promote_keeps_history_id_and_syncs_a_fresh_current_event() {
+        let mock = InProcessWebDavMock::start();
+        let root =
+            std::env::temp_dir().join(format!("vitral-promote-event-{}", std::process::id()));
+        let config = |name: &str| serde_json::json!({"data_dir":root.join(name),"device_id":name,"background_sync":true,"koofr_endpoint":mock.koofr_endpoint(),"sync_key":"promote-key"});
+        let sender = VitralCore::init(&config("aaa-sender").to_string()).unwrap();
+        sender.clipboard_push(ClipboardPayload {
+            id: Some("zzzz-history".into()),
+            content: "original".into(),
+            timestamp_ms: 1,
+            ..Default::default()
+        });
+        sender
+            .clipboard_edit("zzzz-history", "edited".into())
+            .unwrap();
+        let current = sender.clipboard_promote("zzzz-history").unwrap();
+        assert_ne!(current.id, "zzzz-history");
+        assert_eq!(current.content, "edited");
+        assert_eq!(sender.clipboard_state().ring[0].id, "zzzz-history");
+        assert!(current.timestamp_ms > sender.clipboard_state().ring[0].timestamp_ms);
+        sender.clipboard_edit("zzzz-history","not copied".into()).unwrap();
+        assert_eq!(
+            sender.poll_clipboard().unwrap().current_copy,
+            Some(current.clone())
+        );
+        let receiver = VitralCore::init(&config("receiver").to_string()).unwrap();
+        assert_eq!(
+            receiver.poll_clipboard().unwrap().current_copy,
+            Some(current)
+        );
+        assert_eq!(receiver.clipboard_state().ring[0].id, "zzzz-history");
+        assert_eq!(receiver.clipboard_state().ring[0].content,"not copied");
+        drop(sender);
+        drop(receiver);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clipboard_all_state_commands_enrich_media_paths() {
+        fn assert_paths(value: &serde_json::Value) -> usize {
+            match value {
+                serde_json::Value::Object(object) => {
+                    let own = if let Some(media) = object.get("media") {
+                        assert!(media["blob_path"]
+                            .as_str()
+                            .is_some_and(|path| std::path::Path::new(path).is_absolute()));
+                        assert!(media["thumb_path"]
+                            .as_str()
+                            .is_some_and(|path| std::path::Path::new(path).is_absolute()));
+                        1
+                    } else {
+                        0
+                    };
+                    own + object.values().map(assert_paths).sum::<usize>()
+                }
+                serde_json::Value::Array(values) => values.iter().map(assert_paths).sum(),
+                _ => 0,
+            }
+        }
+        let root =
+            std::env::temp_dir().join(format!("vitral-command-media-paths-{}", std::process::id()));
+        let core =
+            VitralCore::init(&serde_json::json!({"data_dir":root,"pure_offline":true}).to_string())
+                .unwrap();
+        let image = core
+            .clipboard_push_image(
+                None,
+                Some(&clipboard_test_png()),
+                None,
+                None,
+                Some(1),
+                false,
+            )
+            .unwrap()
+            .ring[0]
+            .id
+            .clone();
+        let text = core
+            .clipboard_push(ClipboardPayload {
+                content: "edit".into(),
+                timestamp_ms: 2,
+                ..Default::default()
+            })
+            .ring[0]
+            .id
+            .clone();
+        for (command, args) in [
+            ("clipboard-pin", serde_json::json!({"id":image})),
+            (
+                "clipboard-edit",
+                serde_json::json!({"id":text,"content":"edited"}),
+            ),
+            (
+                "clipboard-set-group",
+                serde_json::json!({"id":image,"group":"group"}),
+            ),
+            ("clipboard-unpin", serde_json::json!({"id":image})),
+            ("clipboard-set-paused", serde_json::json!({"paused":true})),
+            ("clipboard-promote", serde_json::json!({"id":image})),
+            ("consume-quick-paste", serde_json::json!({})),
+            ("clipboard-pin", serde_json::json!({"id":image})),
+            ("clipboard-clear-unpinned", serde_json::json!({})),
+        ] {
+            assert!(
+                assert_paths(&commands::execute(&core, command, &args).unwrap()) > 0,
+                "{command}"
+            );
+        }
+        core.clipboard_push_forced(
+            ClipboardPayload {
+                content: "remove".into(),
+                ..Default::default()
+            },
+            true,
+        );
+        let remove = core
+            .clipboard_state()
+            .ring
+            .into_iter()
+            .find(|entry| entry.content == "remove")
+            .unwrap()
+            .id;
+        assert!(
+            assert_paths(
+                &commands::execute(&core, "clipboard-delete", &serde_json::json!({"id":remove}))
+                    .unwrap()
+            ) > 0
+        );
+        drop(core);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clipboard_immutable_cloud_objects_survive_concurrent_gc_and_republication() {
+        let mock = InProcessWebDavMock::start();
+        let root = std::env::temp_dir().join(format!("vitral-immutable-image-{}",std::process::id()));
+        let core = VitralCore::init(&serde_json::json!({"data_dir":root,"background_sync":true,"koofr_endpoint":mock.koofr_endpoint(),"sync_key":"immutable-key"}).to_string()).unwrap();
+        let cfg = core.sync.lock().dav_config.clone().unwrap();
+        let png = clipboard_test_png(); let sha = sha256_hex(&png);
+        let old_name = format!("{sha}_{}","a".repeat(32));
+        dav::upload_clipboard_blob(&core.offline_guard,&cfg,&old_name,&png).unwrap();
+        mock.write_file(&format!("clipboard/blobs/{old_name}.enc"),b"truncated",Utc::now().timestamp()-86401);
+        let text = clip::ClipboardEntry {id:"previous-text".into(),content:"text".into(),timestamp_ms:10,..Default::default()};
+        mock.write_file("clipboard/current.json.enc",&encrypt_envelope(&serde_json::to_vec(&text).unwrap(),cfg.sync_key.as_deref()).unwrap(),Utc::now().timestamp());
+        let (hit,ready) = std::sync::mpsc::channel(); let (release,resume) = std::sync::mpsc::channel();
+        *mock.get_gate.lock() = Some(("PROPFIND /dav/Koofr/Vitral/clipboard/blobs".into(),(hit,resume)));
+        let gc_cfg=cfg.clone(); let gc_guard=core.offline_guard.clone();
+        let gc=std::thread::spawn(move ||dav::gc_clipboard_blobs(&gc_guard,&gc_cfg,&Default::default()));
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let first = core.clipboard_push_image(None,Some(&png),None,None,Some(20),false).unwrap().ring[0].clone();
+        let first_name=first.media.as_ref().unwrap().cloud_blob.clone().unwrap();
+        assert_ne!(first_name,old_name);
+        release.send(()).unwrap(); gc.join().unwrap().unwrap();
+        assert!(!mock.exists(&format!("clipboard/blobs/{old_name}.enc")));
+        assert_eq!(dav::download_clipboard_blob(&core.offline_guard,&cfg,&sha,Some(&first_name), None, clip_media::MAX_CLIPBOARD_IMAGE_BYTES).unwrap(),Some(png.clone()));
+        mock.write_file(&format!("clipboard/blobs/{first_name}.enc"),b"truncated",Utc::now().timestamp()-86401);
+        let second=core.clipboard_push_image(None,Some(&png),None,None,Some(30),false).unwrap().ring[0].clone();
+        let second_name=second.media.as_ref().unwrap().cloud_blob.clone().unwrap();
+        assert_ne!(first_name,second_name);
+        assert_eq!(dav::download_clipboard_blob(&core.offline_guard,&cfg,&sha,Some(&second_name), None, clip_media::MAX_CLIPBOARD_IMAGE_BYTES).unwrap(),Some(png.clone()));
+        mock.nodes.lock().remove(&format!("/dav/Koofr/Vitral/clipboard/blobs/{second_name}.enc"));
+        let current=core.clipboard_promote(&second.id).unwrap();
+        let current_name=current.media.as_ref().unwrap().cloud_blob.clone().unwrap();
+        assert_ne!(current_name,second_name);
+        assert_eq!(dav::download_clipboard_blob(&core.offline_guard,&cfg,&sha,Some(&current_name), None, clip_media::MAX_CLIPBOARD_IMAGE_BYTES).unwrap(),Some(png));
+        let saved:clip::ClipboardCurrent=local::load(&root,"clipboard-current.json").unwrap().unwrap();
+        assert_eq!(saved.current_copy.unwrap().media.unwrap().cloud_blob.as_deref(),Some(current_name.as_str()));
+        mock.clear_log(); core.poll_clipboard().unwrap();
+        let history_name=core.clipboard_state().ring[0].media.as_ref().unwrap().cloud_blob.clone().unwrap();
+        assert_ne!(history_name,current_name);
+        let log=mock.log();
+        let blob_put=log.iter().position(|(method,path)|method=="PUT" && path.ends_with(&format!("{history_name}.enc"))).unwrap();
+        let history_put=log.iter().position(|(method,path)|method=="PUT" && path.ends_with("clipboard/history_ring.jsonl.enc")).unwrap();
+        assert!(blob_put<history_put);
+        let old=Utc::now().timestamp()-86401;
+        for name in [&history_name,&current_name] { mock.nodes.lock().get_mut(&format!("/dav/Koofr/Vitral/clipboard/blobs/{name}.enc")).unwrap().mtime_secs=old; }
+        dav::gc_clipboard_blobs(&core.offline_guard,&cfg,&Default::default()).unwrap();
+        assert!(!mock.exists(&format!("clipboard/blobs/{first_name}.enc")));
+        assert!(mock.exists(&format!("clipboard/blobs/{current_name}.enc")));
+        assert!(mock.exists(&format!("clipboard/blobs/{history_name}.enc")));
+        drop(core); std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clipboard_receiver_zero_cloud_limit_retains_copy_and_metadata_only() {
+        let mock = InProcessWebDavMock::start();
+        let root =
+            std::env::temp_dir().join(format!("vitral-image-zero-limit-{}", std::process::id()));
+        let config = |name: &str, limit| serde_json::json!({"data_dir":root.join(name),"background_sync":true,"koofr_endpoint":mock.koofr_endpoint(),"sync_key":"limit-key","clipboard_cloud_image_max_mb":limit});
+        let sender = VitralCore::init(&config("sender", 10).to_string()).unwrap();
+        let png = clipboard_test_png();
+        let image = sender
+            .clipboard_push_image(None, Some(&png), None, None, Some(100), false)
+            .unwrap()
+            .ring[0]
+            .clone();
+        sender.poll_clipboard_history(Ok(())).unwrap();
+        let receiver = VitralCore::init(&config("receiver", 0).to_string()).unwrap();
+        receiver.clipboard_push(ClipboardPayload {
+            content: "keep text".into(),
+            timestamp_ms: 10,
+            ..Default::default()
+        });
+        let previous = receiver.quick_paste_state().current_copy;
+        let etag = receiver.sync.lock().current_copy_etag.clone();
+        let version = receiver.sync.lock().current_copy_version.clone();
+        mock.clear_log();
+        assert_eq!(
+            receiver.poll_clipboard_current().unwrap().current_copy,
+            previous
+        );
+        assert_eq!(receiver.sync.lock().current_copy_etag, etag);
+        assert_eq!(receiver.sync.lock().current_copy_version, version);
+        assert!(receiver
+            .clipboard_blob_store()
+            .unwrap()
+            .blob_path(&image.media.as_ref().unwrap().sha256)
+            .is_none());
+        assert!(
+            receiver
+                .clipboard_state()
+                .ring
+                .iter()
+                .all(|entry| entry.kind != clip::ClipboardKind::Image),
+            "current track must not populate image history"
+        );
+        receiver.poll_clipboard_history(Ok(())).unwrap();
+        assert!(receiver
+            .clipboard_state()
+            .ring
+            .iter()
+            .any(|entry| entry.id == image.id));
+        assert!(!mock
+            .log()
+            .iter()
+            .any(|(_, path)| path.contains("clipboard/blobs/")));
+        receiver
+            .clipboard_fetch_blob(&image.media.as_ref().unwrap().sha256)
+            .unwrap();
+        mock.clear_log();
+        assert_eq!(receiver.poll_clipboard().unwrap().current_copy, previous);
+        assert_eq!(receiver.sync.lock().current_copy_etag, etag);
+        assert_eq!(receiver.sync.lock().current_copy_version, version);
+        assert!(!mock
+            .log()
+            .iter()
+            .any(|(_, path)| path.contains("clipboard/blobs/")));
+        receiver.clipboard_delete(&image.id).unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                receiver.poll_clipboard_current().unwrap().current_copy,
+                previous
+            );
+            assert!(receiver
+                .clipboard_state()
+                .ring
+                .iter()
+                .all(|entry| entry.id != image.id));
+        }
+        receiver.clipboard_clear_unpinned();
+        receiver.poll_clipboard_current().unwrap();
+        assert!(receiver.clipboard_state().ring.is_empty());
+        drop(sender);
+        drop(receiver);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clipboard_image_push_decodes_once() {
+        let root=std::env::temp_dir().join(format!("vitral-one-image-decode-{}",std::process::id()));
+        let core=VitralCore::init(&serde_json::json!({"data_dir":root,"pure_offline":true}).to_string()).unwrap();
+        let png=clipboard_test_png(); let calls=clip_media::decode_calls();
+        core.clipboard_push_image(None,Some(&png),None,None,None,false).unwrap();
+        assert_eq!(clip_media::decode_calls()-calls,1);
+        let file=root.join("photo.png"); std::fs::write(&file,&png).unwrap();
+        let calls=clip_media::decode_calls();
+        core.clipboard_push_image(Some(&file),None,None,None,None,false).unwrap();
+        assert_eq!(clip_media::decode_calls()-calls,1);
+        drop(core);std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clipboard_image_blob_precedes_current_pointer_and_downloads_locally() {
+        let mock = InProcessWebDavMock::start();
+        let root = std::env::temp_dir().join(format!("vitral-dav-image-{}", std::process::id()));
+        let config = |name: &str| {
+            serde_json::json!({
+                "data_dir":root.join(name), "device_id":name, "background_sync":true,
+                "koofr_endpoint":mock.koofr_endpoint(), "sync_key":"image-dav-key",
+            })
+        };
+        let sender = VitralCore::init(&config("sender").to_string()).unwrap();
+        let png = clipboard_test_png();
+        let sha256 = sha256_hex(&png);
+        mock.write_file(
+            &format!("clipboard/blobs/{sha256}.enc"),
+            b"truncated",
+            Utc::now().timestamp(),
+        );
+        let state = commands::execute(
+            &sender,
+            "clipboard-push-image",
+            &serde_json::json!({
+                "raw_bytes_b64":sync::base64_encode(&png), "timestamp_ms":100,
+            }),
+        )
+        .unwrap();
+        let sha = state["ring"][0]["media"]["sha256"].as_str().unwrap();
+        assert!(
+            std::path::Path::new(state["ring"][0]["media"]["blob_path"].as_str().unwrap())
+                .is_absolute()
+        );
+        assert!(state["ring"][0]["media"]["thumb_path"].is_string());
+        let cloud_blob = state["ring"][0]["media"]["cloud_blob"].as_str().unwrap();
+        let blob_path = format!("clipboard/blobs/{cloud_blob}.enc");
+        let log = mock.log();
+        let blob_put = log
+            .iter()
+            .position(|(method, path)| method == "PUT" && path.ends_with(&blob_path))
+            .unwrap();
+        let pointer_put = log
+            .iter()
+            .position(|(method, path)| {
+                method == "PUT" && path.ends_with("clipboard/current.json.enc")
+            })
+            .unwrap();
+        assert!(blob_put < pointer_put);
+        let stored = mock
+            .nodes
+            .lock()
+            .get(&format!("/dav/Koofr/Vitral/{blob_path}"))
+            .unwrap()
+            .data
+            .clone();
+        assert_eq!(
+            decrypt_envelope(&stored, Some("image-dav-key")).unwrap(),
+            png
+        );
+        assert!(clip_media::is_valid_cloud_blob(cloud_blob));
+        sender.poll_clipboard_current().unwrap();
+        assert!(sender.sync.lock().current_copy_etag.is_some());
+        let mut preferences = sender.input.lock().engine.config.clone();
+        preferences.clipboard_cloud_image_max_mb = 0;
+        sender.apply_preferences(preferences).unwrap();
+        mock.clear_log();
+        let local_blob = sender
+            .clipboard_blob_store()
+            .unwrap()
+            .blob_path(sha)
+            .unwrap();
+        let away = local_blob.with_extension("saved");
+        std::fs::rename(&local_blob, &away).unwrap();
+        // An unchanged current with an ETag must not inspect the local image at all.
+        sender.poll_clipboard_current().unwrap();
+        assert_eq!(
+            mock.log(),
+            [(
+                "GET".into(),
+                "/dav/Koofr/Vitral/clipboard/current.json.enc".into()
+            )]
+        );
+        std::fs::rename(away, local_blob).unwrap();
+        let receiver = VitralCore::init(&config("receiver").to_string()).unwrap();
+        let current = receiver
+            .poll_clipboard_current()
+            .unwrap()
+            .current_copy
+            .unwrap();
+        assert_eq!(current.media.as_ref().unwrap().sha256, sha);
+        assert_eq!(
+            receiver
+                .clipboard_blob_store()
+                .unwrap()
+                .read_blob(sha)
+                .unwrap(),
+            Some(png)
+        );
+        // Wire metadata contains neither the sender's nor the receiver's local path.
+        assert!(serde_json::to_value(current).unwrap()["media"]
+            .get("blob_path")
+            .is_none());
+        drop(sender);
+        drop(receiver);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clipboard_blob_upload_failure_never_publishes_current_pointer() {
+        let mock = InProcessWebDavMock::start();
+        // A file at the collection path prevents both PUT and MKCOL recovery.
+        mock.write_file(
+            "clipboard/blobs",
+            b"not a collection",
+            Utc::now().timestamp(),
+        );
+        let root =
+            std::env::temp_dir().join(format!("vitral-dav-image-failure-{}", std::process::id()));
+        let core = VitralCore::init(
+            &serde_json::json!({
+                "data_dir":root, "background_sync":true, "koofr_endpoint":mock.koofr_endpoint(),
+                "sync_key":"image-dav-key",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        core.clipboard_push_image(
+            None,
+            Some(&clipboard_test_png()),
+            None,
+            None,
+            Some(10),
+            false,
+        )
+        .unwrap();
+        assert!(core.poll_clipboard_current().is_err());
+        assert!(!mock.exists("clipboard/current.json.enc"));
+        assert!(!mock
+            .log()
+            .iter()
+            .any(|(method, path)| method == "PUT" && path.ends_with("clipboard/current.json.enc")));
+        drop(core);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clipboard_media_gc_runs_offline_without_webdav() {
+        let root =
+            std::env::temp_dir().join(format!("vitral-offline-media-gc-{}", std::process::id()));
+        let core =
+            VitralCore::init(&serde_json::json!({"data_dir":root,"pure_offline":true}).to_string())
+                .unwrap();
+        let current = core
+            .clipboard_push_image(
+                None,
+                Some(&clipboard_test_png()),
+                None,
+                None,
+                Some(10),
+                false,
+            )
+            .unwrap()
+            .ring[0]
+            .clone();
+        let mut orphan_png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(10, 10))
+            .write_to(&mut orphan_png, image::ImageFormat::Png)
+            .unwrap();
+        let store = core.clipboard_blob_store().unwrap();
+        let orphan = store.put_png(orphan_png.get_ref(), None, None).unwrap();
+        assert_eq!(store.usage_stats().blob_count, 2);
+        core.poll_services().unwrap();
+        assert!(store.blob_path(&orphan.sha256).is_none());
+        assert!(store
+            .blob_path(&current.media.as_ref().unwrap().sha256)
+            .is_some());
+        drop(core);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clipboard_large_image_metadata_fetch_and_blob_gc() {
+        let mock = InProcessWebDavMock::start();
+        let root =
+            std::env::temp_dir().join(format!("vitral-dav-large-image-{}", std::process::id()));
+        let config = |name: &str| {
+            serde_json::json!({
+                "data_dir":root.join(name), "device_id":name, "background_sync":true,
+                "koofr_endpoint":mock.koofr_endpoint(), "sync_key":"image-dav-key",
+                "clipboard_cloud_image_max_mb":0,
+            })
+        };
+        let sender = VitralCore::init(&config("sender").to_string()).unwrap();
+        let png = clipboard_test_png();
+        let entry = sender
+            .clipboard_push_image(None, Some(&png), None, None, Some(100), false)
+            .unwrap()
+            .ring[0]
+            .clone();
+        let sha = &entry.media.as_ref().unwrap().sha256;
+        sender.poll_clipboard().unwrap();
+        let path = format!("clipboard/blobs/{sha}.enc");
+        assert!(!mock.exists(&path));
+        assert!(!mock.exists("clipboard/current.json.enc"));
+        let cfg = sender.sync.lock().dav_config.clone().unwrap();
+        assert!(
+            dav::download_clipboard_ring(&sender.offline_guard, &cfg)
+                .unwrap()
+                .unwrap_or_default()
+                .is_empty(),
+            "an image without a fresh upload cannot create cloud history"
+        );
+        assert_eq!(sender.clipboard_state().ring, vec![entry.clone()]);
+        // Even after another text copy and local GC, the local-only image remains in local history and on disk.
+        sender.clipboard_push(ClipboardPayload {
+            content: "after-large-image".into(),
+            timestamp_ms: 101,
+            ..Default::default()
+        });
+        sender.poll_services().unwrap();
+        assert!(sender.clipboard_state().ring.iter().any(|e| e.id == entry.id));
+        assert!(sender.clipboard_blob_store().unwrap().blob_path(sha).is_some());
+        // HTML entries cannot carry media metadata to smuggle old cloud_blob references.
+        assert!(commands::execute(
+            &sender,
+            "clipboard-push",
+            &serde_json::json!({
+                "payload": {
+                    "kind": "html",
+                    "content": "hi",
+                    "html_content": "<b>hi</b>",
+                    "mime_type": "text/html",
+                    "media": entry.media.clone(),
+                    "timestamp_ms": 102
+                }
+            })
+        )
+        .is_err());
+        // Legacy saved u64::MAX timestamp in local history is clamped on load so cloud sync succeeds.
+        let legacy_dir = root.join("legacy-max-ts");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        local::save(
+            &legacy_dir,
+            "clipboard-history.json",
+            &vec![clip::ClipboardEntry {
+                id: "legacy-max".into(),
+                content: "old-text".into(),
+                mime_type: "text/plain".into(),
+                source_device: "legacy".into(),
+                timestamp_ms: u64::MAX,
+                pinned: false,
+                shortcut_code: None,
+                kind: clip::ClipboardKind::Text,
+                content_sha256: None,
+                media: None,
+                group: None,
+                html_content: None,
+            }],
+        )
+        .unwrap();
+        let legacy_mock = InProcessWebDavMock::start();
+        let legacy_core = VitralCore::init(
+            &serde_json::json!({
+                "data_dir": legacy_dir,
+                "device_id": "legacy-max-ts",
+                "background_sync": true,
+                "koofr_endpoint": legacy_mock.koofr_endpoint(),
+                "sync_key": "image-dav-key",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(legacy_core.clipboard_state().ring[0].timestamp_ms, 0);
+        legacy_core.clipboard_push(ClipboardPayload {
+            content: "normal".into(),
+            timestamp_ms: 103,
+            ..Default::default()
+        });
+        legacy_core.poll_clipboard().unwrap();
+        assert_eq!(
+            legacy_core
+                .quick_paste_state()
+                .current_copy
+                .as_ref()
+                .map(|e| e.content.as_str()),
+            Some("normal")
+        );
+        let legacy_cfg = legacy_core.sync.lock().dav_config.clone().unwrap();
+        assert_eq!(
+            dav::download_clipboard_ring(&legacy_core.offline_guard, &legacy_cfg)
+                .unwrap()
+                .unwrap()
+                .len(),
+            2
+        );
+        // Existing legacy metadata may still be discovered and fetched manually.
+        dav::upload_clipboard_ring(&sender.offline_guard, &cfg, std::slice::from_ref(&entry)).unwrap();
+        let receiver = VitralCore::init(&config("receiver").to_string()).unwrap();
+        receiver.poll_clipboard().unwrap();
+        assert_eq!(receiver.clipboard_state().ring[0], entry);
+        assert!(receiver
+            .clipboard_blob_store()
+            .unwrap()
+            .blob_path(sha)
+            .is_none());
+        dav::upload_clipboard_blob(&sender.offline_guard, &cfg, sha, &png).unwrap();
+        let fetched = commands::execute(
+            &receiver,
+            "clipboard-fetch-blob",
+            &serde_json::json!({"sha256":sha}),
+        )
+        .unwrap();
+        assert!(fetched["blob_path"].is_string());
+        let export = root.join("export.png");
+        commands::execute(
+            &receiver,
+            "clipboard-export-image",
+            &serde_json::json!({"sha256":sha,"dest_path":export}),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(export).unwrap(), png);
+        let now = Utc::now().timestamp();
+        let old_sha = "a".repeat(64);
+        let fresh_sha = "b".repeat(64);
+        mock.write_file(
+            &format!("clipboard/blobs/{old_sha}.enc"),
+            b"old",
+            now - 86401,
+        );
+        mock.write_file(&format!("clipboard/blobs/{fresh_sha}.enc"), b"fresh", now);
+        // Referenced images remain even if their upload is old.
+        mock.nodes
+            .lock()
+            .get_mut(&format!("/dav/Koofr/Vitral/{path}"))
+            .unwrap()
+            .mtime_secs = now - 86401;
+        dav::gc_clipboard_blobs(
+            &sender.offline_guard,
+            &cfg,
+            &std::collections::HashSet::from([sha.clone()]),
+        )
+        .unwrap();
+        assert!(!mock.exists(&format!("clipboard/blobs/{old_sha}.enc")));
+        assert!(mock.exists(&format!("clipboard/blobs/{fresh_sha}.enc")));
+        assert!(mock.exists(&path));
+        mock.write_file(
+            &path,
+            &encrypt_envelope(b"tampered", cfg.sync_key.as_deref()).unwrap(),
+            now,
+        );
+        assert!(dav::download_clipboard_blob(&sender.offline_guard, &cfg, sha, None, None, clip_media::MAX_CLIPBOARD_IMAGE_BYTES).is_err());
+        drop(sender);
+        drop(receiver);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clipboard_commands_edit_group_promote_delete_pause_and_privacy() {
+        let core = VitralCore::init("{\"pure_offline\":true}").unwrap();
+        let state = commands::execute(
+            &core,
+            "clipboard-push",
+            &serde_json::json!({"payload":"original"}),
+        )
+        .unwrap();
+        let id = state["ring"][0]["id"].as_str().unwrap();
+        commands::execute(
+            &core,
+            "clipboard-edit",
+            &serde_json::json!({"id":id,"content":"edited"}),
+        )
+        .unwrap();
+        commands::execute(
+            &core,
+            "clipboard-set-group",
+            &serde_json::json!({"id":id,"group":"  我的分组  "}),
+        )
+        .unwrap();
+        assert_eq!(
+            core.clipboard_state().ring[0].group.as_deref(),
+            Some("我的分组")
+        );
+        commands::execute(&core, "clipboard-promote", &serde_json::json!({"id":id})).unwrap();
+        assert_eq!(
+            core.quick_paste_state().current_copy.unwrap().content,
+            "edited"
+        );
+        commands::execute(
+            &core,
+            "clipboard-set-paused",
+            &serde_json::json!({"paused":true}),
+        )
+        .unwrap();
+        commands::execute(
+            &core,
+            "clipboard-push",
+            &serde_json::json!({"payload":"ignored"}),
+        )
+        .unwrap();
+        commands::execute(
+            &core,
+            "clipboard-push-image",
+            &serde_json::json!({"file_path":"/missing.png"}),
+        )
+        .unwrap();
+        assert_eq!(core.clipboard_state().ring.len(), 1);
+        assert_eq!(
+            commands::execute(&core, "clipboard-media-stats", &serde_json::json!({})).unwrap()
+                ["paused"],
+            true
+        );
+        commands::execute(
+            &core,
+            "clipboard-push",
+            &serde_json::json!({"payload":{"content":"manual", "force":true}}),
+        )
+        .unwrap();
+        assert_eq!(core.clipboard_state().ring.len(), 2);
+        commands::execute(&core, "clipboard-delete", &serde_json::json!({"id":id})).unwrap();
+        assert_eq!(core.clipboard_state().ring.len(), 1);
+        commands::execute(
+            &core,
+            "clipboard-set-paused",
+            &serde_json::json!({"paused":false}),
+        )
+        .unwrap();
+        let mut cfg = core.input.lock().engine.config.clone();
+        cfg.clipboard_excluded_apps = vec!["excluded.editor".into()];
+        core.apply_preferences(cfg).unwrap();
+        core.input.lock().engine.active_app_id = Some("excluded.editor".into());
+        core.clipboard_push(ClipboardPayload {
+            content: "excluded".into(),
+            ..Default::default()
+        });
+        assert_eq!(core.clipboard_state().ring.len(), 1);
+        let mut cfg = core.input.lock().engine.config.clone();
+        cfg.clipboard_respect_sensitive = true;
+        core.apply_preferences(cfg).unwrap();
+        core.input.lock().engine.active_app_no_learning = true;
+        core.clipboard_push(ClipboardPayload {
+            content: "sensitive".into(),
+            ..Default::default()
+        });
+        assert_eq!(core.clipboard_state().ring.len(), 1);
+    }
+
+    #[test]
     fn koofr_missing_collections_recover_from_put_404() {
         for root_exists in [false, true] {
             for path in [
@@ -6206,6 +9347,7 @@ mod m1c_tests {
                     timestamp_ms: 10,
                     pinned: false,
                     shortcut_code: None,
+                    ..Default::default()
                 };
                 match path {
                     "clipboard/current.json.enc" => {
@@ -6223,7 +9365,7 @@ mod m1c_tests {
                         let mut changes = clip::RingChanges::default();
                         changes.record(&[], &local);
                         assert_eq!(
-                            dav::merge_clipboard_ring(&guard, &cfg, &changes, &local, 20).unwrap(),
+                            dav::merge_clipboard_ring(&guard, &cfg, &changes, &local, 20, &Default::default()).unwrap(),
                             local
                         );
                         assert_eq!(
@@ -6289,6 +9431,7 @@ mod m1c_tests {
                 mime_type: "text/plain".into(),
                 source_device: "test".into(),
                 timestamp_ms: 20,
+                ..Default::default()
             })
             .ring;
         let cloud = clip::ClipboardEntry {
@@ -6314,7 +9457,7 @@ mod m1c_tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            changes.merge(vec![cloud.clone()], &local, 20),
+            changes.merge(vec![cloud.clone()], &local, 20, &Default::default()),
             vec![local[0].clone(), cloud.clone()]
         );
         assert!(
@@ -6389,6 +9532,7 @@ mod m1c_tests {
             mime_type: "text/plain".into(),
             source_device: "test".into(),
             timestamp_ms: 10,
+            ..Default::default()
         });
         core.poll_services().unwrap();
         let dav_cfg = DavConfig::from_engine_config(&cfg).unwrap();
@@ -6418,7 +9562,7 @@ mod m1c_tests {
                 .unwrap()
                 .unwrap();
             assert!(!changes.is_empty(), "{operation} must persist pending changes");
-            assert_eq!(changes.merge(before, &state.ring, state.capacity), state.ring);
+            assert_eq!(changes.merge(before, &state.ring, state.capacity, &Default::default()), state.ring);
 
             let state_after_poll = core.poll_services().unwrap();
             assert_eq!(state_after_poll.current_copy.unwrap().id, "saved-copy");
@@ -6465,6 +9609,7 @@ mod m1c_tests {
                 mime_type: "text/plain".into(),
                 source_device: "sender".into(),
                 timestamp_ms,
+                ..Default::default()
             });
             sender.poll_clipboard_current().unwrap();
         };
@@ -6539,6 +9684,7 @@ mod m1c_tests {
                     mime_type: "text/plain".into(),
                     source_device: "sender".into(),
                     timestamp_ms: 10,
+                    ..Default::default()
                 })
             });
             hit.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -6607,6 +9753,7 @@ mod m1c_tests {
         let copy = |core: &VitralCore, id: &str, timestamp_ms| core.clipboard_push_local(ClipboardPayload {
             id: Some(id.into()), content: id.into(), mime_type: "text/plain".into(),
             source_device: "test".into(), timestamp_ms,
+            ..Default::default()
         });
         let a = device("a");
         let b = device("b");
@@ -6819,6 +9966,7 @@ mod m1c_tests {
             mime_type: "text/plain".into(),
             source_device: "host".into(),
             timestamp_ms: 100,
+            ..Default::default()
         });
         let id = pushed.ring[0].id.clone();
         core.clipboard_pin(&id, Some("ksb")).unwrap();
@@ -7189,6 +10337,7 @@ mod m1c_tests {
             mime_type: "text/plain".into(),
             source_device: "dev-b".into(),
             timestamp_ms: 1,
+            ..Default::default()
         });
         assert!(matches!(
             dev_empty.restore_from_koofr(&cfg_b.to_string()),
@@ -7226,6 +10375,7 @@ mod m1c_tests {
             mime_type: "text/plain".into(),
             source_device: "dev-a".into(),
             timestamp_ms: 100,
+            ..Default::default()
         });
         dev_a
             .clipboard_pin(&p.ring[0].id, Some("crp"))
@@ -7443,6 +10593,7 @@ mod m1c_tests {
             mime_type: "text/plain".into(),
             source_device: "sender-host".into(),
             timestamp_ms: 99,
+            ..Default::default()
         });
         assert!(mock.log().is_empty());
         assert_eq!(peer.received().len(), 2);
@@ -8358,6 +11509,7 @@ mod personalization_tests {
                     mime_type: "text/plain".into(),
                     source_device: "test".into(),
                     timestamp_ms,
+                    ..Default::default()
                 }
             };
             let seq = core.input.lock().retention.crdt_seq;
@@ -8435,6 +11587,7 @@ mod prediction_integration_tests {
             mime_type: "text/plain".into(),
             source_device: "test".into(),
             timestamp_ms: 0,
+            ..Default::default()
         });
         let after_copy = core.predict_request(request);
         assert!(after_copy.cached);
@@ -9712,6 +12865,7 @@ mod p1_privacy_tests {
             mime_type: "text/plain".into(),
             source_device: "test".into(),
             timestamp_ms: 0,
+            ..Default::default()
         });
         assert_eq!(
             core.quick_paste_state().current_copy.unwrap().content,

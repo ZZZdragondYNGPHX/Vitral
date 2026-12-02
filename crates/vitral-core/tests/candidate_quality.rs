@@ -532,6 +532,7 @@ fn copying_text_keeps_typing_candidates_unchanged() {
         mime_type: "text/plain".into(),
         source_device: "quality-test".into(),
         timestamp_ms: 0,
+        ..Default::default()
     });
     assert_eq!(state.ring[0].content, content);
     assert_eq!(core.personalization_stats().phrase_count, 0);

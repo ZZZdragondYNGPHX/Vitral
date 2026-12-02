@@ -20,6 +20,103 @@ struct Settings {
     lock: Mutex<()>,
 }
 
+const DEFAULT_LOCALSEND_PORT: u16 = 53317;
+const MAX_CLIPBOARD_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+
+fn normalize_lan_friend_url(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("直连设备地址不能为空".into());
+    }
+    let value = if raw.contains("://") {
+        raw.to_owned()
+    } else {
+        format!("http://{raw}")
+    };
+    let mut url =
+        url::Url::parse(&value).map_err(|_| "请输入有效的直连地址（如 192.168.1.20:53317）".to_string())?;
+    if url.scheme() != "http"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.path(), "" | "/")
+    {
+        return Err("直连地址格式应为 host:port 或 http://host:port".into());
+    }
+    let authority = raw
+        .split_once("://")
+        .map_or(raw, |(_, rest)| rest)
+        .trim_end_matches('/');
+    let has_port = if authority.starts_with('[') {
+        authority.contains("]:")
+    } else {
+        authority.contains(':')
+    };
+    if has_port
+        && authority
+            .rsplit(':')
+            .next()
+            .is_none_or(|port| port.is_empty())
+    {
+        return Err("直连地址端口格式无效".into());
+    }
+    if !has_port {
+        url.set_port(Some(DEFAULT_LOCALSEND_PORT))
+            .map_err(|_| "直连地址端口格式无效".to_string())?;
+    }
+    let port = url.port().unwrap_or(80);
+    let host = url.host_str().ok_or("直连地址主机名无效")?;
+    Ok(format!("http://{host}:{port}"))
+}
+
+fn is_valid_sha256(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn sanitize_image_filename(default_name: Option<&str>) -> String {
+    let raw = default_name.unwrap_or("").trim();
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let stem = base
+        .strip_suffix(".png")
+        .or_else(|| base.strip_suffix(".PNG"))
+        .unwrap_or(base);
+    let cleaned: String = stem
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+        .take(80)
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.');
+    if cleaned.is_empty() {
+        "vitral-image.png".to_string()
+    } else {
+        format!("{cleaned}.png")
+    }
+}
+
+fn vitral_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(|| app.path().local_data_dir().ok())
+            .ok_or("无法定位本机数据目录")?;
+        Ok(base.join("Vitral"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        app.path()
+            .data_dir()
+            .map(|dir| dir.join("vitral"))
+            .map_err(|e| e.to_string())
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[link(name = "c")]
 extern "C" {
@@ -255,6 +352,30 @@ fn public_settings(mut cfg: Value, token: &str) -> Value {
     if cfg.get("clipboard_ring_capacity").is_none_or(Value::is_null) {
         cfg["clipboard_ring_capacity"] = json!(50u64);
     }
+    if cfg.get("clipboard_media_quota_mb").is_none_or(Value::is_null) {
+        cfg["clipboard_media_quota_mb"] = json!(200u64);
+    }
+    if cfg.get("clipboard_media_ttl_days").is_none_or(Value::is_null) {
+        cfg["clipboard_media_ttl_days"] = json!(14u64);
+    }
+    if cfg.get("clipboard_cloud_image_max_mb").is_none_or(Value::is_null) {
+        cfg["clipboard_cloud_image_max_mb"] = json!(10u64);
+    }
+    if cfg.get("clipboard_lan_friends").is_none_or(Value::is_null) {
+        cfg["clipboard_lan_friends"] = json!([]);
+    }
+    if cfg.get("clipboard_paused").is_none_or(Value::is_null) {
+        cfg["clipboard_paused"] = json!(false);
+    }
+    if cfg.get("clipboard_respect_sensitive").is_none_or(Value::is_null) {
+        cfg["clipboard_respect_sensitive"] = json!(false);
+    }
+    if cfg.get("clipboard_excluded_apps").is_none_or(Value::is_null) {
+        cfg["clipboard_excluded_apps"] = json!([]);
+    }
+    if cfg.get("localsend_port").is_none_or(Value::is_null) {
+        cfg["localsend_port"] = json!(DEFAULT_LOCALSEND_PORT);
+    }
     if cfg.get("candidate_font_px").is_none_or(Value::is_null) {
         cfg["candidate_font_px"] = json!(16u64);
     }
@@ -359,8 +480,16 @@ async fn probe_engine(
     .map_err(|e| e.to_string())?
 }
 
+fn validate_engine_command(command: &str) -> Result<(), String> {
+    if command == "clipboard-export-image" {
+        return Err("请通过原生保存对话框 save_clipboard_image_as 导出图片".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn engine(command: String, payload: Value) -> Result<Value, String> {
+    validate_engine_command(&command)?;
     tauri::async_runtime::spawn_blocking(move || call_engine(&command, &payload))
         .await
         .map_err(|e| e.to_string())?
@@ -381,6 +510,30 @@ fn effective_engine_config(mut cfg: Value) -> Value {
     }
     if cfg.get("clipboard_ring_capacity").is_none_or(Value::is_null) {
         cfg["clipboard_ring_capacity"] = json!(50u64);
+    }
+    if cfg.get("clipboard_media_quota_mb").is_none_or(Value::is_null) {
+        cfg["clipboard_media_quota_mb"] = json!(200u64);
+    }
+    if cfg.get("clipboard_media_ttl_days").is_none_or(Value::is_null) {
+        cfg["clipboard_media_ttl_days"] = json!(14u64);
+    }
+    if cfg.get("clipboard_cloud_image_max_mb").is_none_or(Value::is_null) {
+        cfg["clipboard_cloud_image_max_mb"] = json!(10u64);
+    }
+    if cfg.get("clipboard_lan_friends").is_none_or(Value::is_null) {
+        cfg["clipboard_lan_friends"] = json!([]);
+    }
+    if cfg.get("clipboard_paused").is_none_or(Value::is_null) {
+        cfg["clipboard_paused"] = json!(false);
+    }
+    if cfg.get("clipboard_respect_sensitive").is_none_or(Value::is_null) {
+        cfg["clipboard_respect_sensitive"] = json!(false);
+    }
+    if cfg.get("clipboard_excluded_apps").is_none_or(Value::is_null) {
+        cfg["clipboard_excluded_apps"] = json!([]);
+    }
+    if cfg.get("localsend_port").is_none_or(Value::is_null) {
+        cfg["localsend_port"] = json!(DEFAULT_LOCALSEND_PORT);
     }
     cfg
 }
@@ -476,7 +629,9 @@ async fn save_settings(
                 | "auto_english_for_dev_apps"
                 | "disable_paired_punct_in_ide"
                 | "auto_micro_space"
-                | "undo_commit_on_backspace" => {
+                | "undo_commit_on_backspace"
+                | "clipboard_paused"
+                | "clipboard_respect_sensitive" => {
                     if !value.is_boolean() {
                         return Err("该开关设置应为开启或关闭".into());
                     }
@@ -535,10 +690,68 @@ async fn save_settings(
                     let valid = if expected_token.is_some() {
                         cap >= 1
                     } else {
-                        (20..=200).contains(&cap)
+                        (20..=500).contains(&cap)
                     };
                     if !valid {
-                        return Err("剪贴板容量应在 20–200 条之间".into());
+                        return Err("剪贴板容量应在 20–500 条之间".into());
+                    }
+                }
+                "clipboard_media_quota_mb" => {
+                    if !value.as_u64().is_some_and(|v| (10..=4096).contains(&v)) {
+                        return Err("本地图片配额应在 10–4096 MiB 之间".into());
+                    }
+                }
+                "clipboard_media_ttl_days" => {
+                    if !value.as_u64().is_some_and(|v| (1..=365).contains(&v)) {
+                        return Err("图片保留天数应在 1–365 天之间".into());
+                    }
+                }
+                "clipboard_cloud_image_max_mb" => {
+                    if !value.as_u64().is_some_and(|v| v <= 20) {
+                        return Err("云端同步单图上限应在 0–20 MiB 之间".into());
+                    }
+                }
+                "clipboard_lan_friends" => {
+                    let arr = value
+                        .as_array()
+                        .ok_or_else(|| "直连设备列表应为字符串数组".to_string())?;
+                    let mut normalized = Vec::with_capacity(arr.len());
+                    for entry in arr {
+                        let raw = entry
+                            .as_str()
+                            .ok_or_else(|| "直连设备地址应为字符串".to_string())?;
+                        let url = normalize_lan_friend_url(raw)?;
+                        if !normalized.contains(&url) {
+                            normalized.push(url);
+                        }
+                    }
+                    fields.insert(key.clone(), json!(normalized));
+                    continue;
+                }
+                "clipboard_excluded_apps" => {
+                    let arr = value
+                        .as_array()
+                        .ok_or_else(|| "排除应用列表应为字符串数组".to_string())?;
+                    let mut normalized = Vec::with_capacity(arr.len());
+                    for entry in arr {
+                        let app = entry
+                            .as_str()
+                            .ok_or_else(|| "排除应用名称应为字符串".to_string())?
+                            .trim();
+                        if !app.is_empty() && !normalized.iter().any(|existing: &String| existing == app) {
+                            normalized.push(app.to_string());
+                        }
+                    }
+                    fields.insert(key.clone(), json!(normalized));
+                    continue;
+                }
+                "localsend_port" => {
+                    if value.is_null() {
+                        fields.remove("localsend_port");
+                        continue;
+                    }
+                    if !value.as_u64().is_some_and(|v| (1024..=65535).contains(&v)) {
+                        return Err("局域网监听端口应在 1024–65535 之间".into());
                     }
                 }
                 "model_catalog_url" if !value.is_null() && !value.is_string() => {
@@ -637,6 +850,182 @@ fn choose_file(lexicon: bool) -> Option<String> {
         .then(|| chooser.filename())
         .flatten()
         .and_then(|p| p.into_os_string().into_string().ok())
+}
+
+#[cfg(target_os = "linux")]
+fn choose_save_image_path(default_name: &str) -> Option<String> {
+    use gtk::prelude::*;
+    let chooser = gtk::FileChooserNative::new(
+        Some("另存图片为"),
+        None::<&gtk::Window>,
+        gtk::FileChooserAction::Save,
+        Some("保存"),
+        Some("取消"),
+    );
+    chooser.set_current_name(default_name);
+    chooser.set_do_overwrite_confirmation(true);
+    let filter = gtk::FileFilter::new();
+    filter.set_name(Some("PNG 图片"));
+    filter.add_pattern("*.png");
+    chooser.add_filter(filter);
+    (chooser.run() == gtk::ResponseType::Accept)
+        .then(|| chooser.filename())
+        .flatten()
+        .and_then(|p| p.into_os_string().into_string().ok())
+}
+
+fn open_regular_file_nofollow(path: &Path, allowed_dirs: &[PathBuf]) -> Result<fs::File, String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0o400_000;
+        const O_NONBLOCK: i32 = 0o4_000;
+        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOFOLLOW: i32 = 0o100_000;
+        const O_NONBLOCK: i32 = 0o4_000;
+        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    let file = opts.open(path).map_err(|_| "无法读取图片文件".to_string())?;
+    let fd_meta = file.metadata().map_err(|_| "无法读取图片信息".to_string())?;
+    if !fd_meta.is_file() {
+        return Err("目标路径不是有效图片文件".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let fd_path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .map_err(|_| "无法校验已打开图片路径".to_string())?;
+        if !allowed_dirs
+            .iter()
+            .any(|dir| fd_path != *dir && fd_path.starts_with(dir))
+        {
+            return Err("禁止读取剪贴板媒体目录以外的文件".into());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = allowed_dirs;
+        let path_meta = fs::symlink_metadata(path).map_err(|_| "无法读取图片信息".to_string())?;
+        if path_meta.file_type().is_symlink() || !path_meta.is_file() {
+            return Err("目标路径不是有效图片文件".into());
+        }
+    }
+    Ok(file)
+}
+
+fn read_clipboard_image_in(data_dir: &Path, path: &str) -> Result<String, String> {
+    use base64::prelude::*;
+    let data_root =
+        fs::canonicalize(data_dir).map_err(|_| "无法访问剪贴板媒体根目录".to_string())?;
+    let allowed_dirs: Vec<PathBuf> = ["clipboard-blobs", "clipboard-thumbs"]
+        .into_iter()
+        .filter_map(|sub| {
+            let candidate = data_root.join(sub);
+            let meta = fs::symlink_metadata(&candidate).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return None;
+            }
+            let canon_sub = fs::canonicalize(&candidate).ok()?;
+            (canon_sub != data_root && canon_sub.starts_with(&data_root)).then_some(canon_sub)
+        })
+        .collect();
+    if allowed_dirs.is_empty() {
+        return Err("剪贴板媒体目录不存在或无效".into());
+    }
+
+    let raw_meta = fs::symlink_metadata(Path::new(path)).map_err(|_| "无法访问图片文件".to_string())?;
+    if raw_meta.file_type().is_symlink() || !raw_meta.is_file() {
+        return Err("禁止读取非常规或符号链接文件".into());
+    }
+    let canon = fs::canonicalize(Path::new(path)).map_err(|_| "无法访问图片文件".to_string())?;
+    if !canon
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+    {
+        return Err("仅允许读取 PNG 剪贴板图片".into());
+    }
+    let allowed = allowed_dirs
+        .iter()
+        .any(|dir| canon != *dir && canon.starts_with(dir));
+    if !allowed {
+        return Err("禁止读取剪贴板媒体目录以外的文件".into());
+    }
+
+    let file = open_regular_file_nofollow(&canon, &allowed_dirs)?;
+    let meta = file.metadata().map_err(|_| "无法读取图片信息".to_string())?;
+    if meta.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        return Err("图片大小超过 20 MiB 限制".into());
+    }
+    let mut limited = file.take(MAX_CLIPBOARD_IMAGE_BYTES + 1);
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = limited
+            .read(&mut chunk)
+            .map_err(|_| "读取图片内容失败".to_string())?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+        if bytes.len() as u64 > MAX_CLIPBOARD_IMAGE_BYTES {
+            return Err("图片大小超过 20 MiB 限制".into());
+        }
+    }
+    if bytes.is_empty() {
+        return Err("图片大小无效或为空".into());
+    }
+    Ok(format!(
+        "data:image/png;base64,{}",
+        BASE64_STANDARD.encode(&bytes)
+    ))
+}
+
+#[tauri::command]
+async fn read_clipboard_image(app: tauri::AppHandle, path: String) -> Result<String, String> {
+    let data_dir = vitral_data_dir(&app)?;
+    tauri::async_runtime::spawn_blocking(move || read_clipboard_image_in(&data_dir, &path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn save_clipboard_image_as(
+    app: tauri::AppHandle,
+    sha256: String,
+    default_name: Option<String>,
+) -> Result<Value, String> {
+    if !is_valid_sha256(&sha256) {
+        return Err("无效的图片校验标识".into());
+    }
+    let suggested = sanitize_image_filename(default_name.as_deref());
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    app.run_on_main_thread(move || {
+        let _ = tx.send(choose_save_image_path(&suggested));
+    })
+    .map_err(|e| e.to_string())?;
+    let selected = tauri::async_runtime::spawn_blocking(move || rx.recv().ok().flatten())
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(path) = selected else {
+        return Ok(json!({"saved": false}));
+    };
+    let dest = path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        call_engine(
+            "clipboard-export-image",
+            &json!({"sha256": sha256, "dest_path": dest}),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(json!({"saved": true, "path": path}))
 }
 
 #[cfg(target_os = "linux")]
@@ -771,9 +1160,82 @@ fn main() {
             probe_engine,
             engine,
             choose_file,
+            read_clipboard_image,
+            save_clipboard_image_as,
             start_recording,
             stop_recording
         ])
         .run(tauri::generate_context!())
         .expect("Vitral desktop failed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_blocks_clipboard_export_image() {
+        let err = validate_engine_command("clipboard-export-image").unwrap_err();
+        assert!(err.contains("save_clipboard_image_as"), "unexpected err: {err}");
+        assert!(validate_engine_command("clipboard-state").is_ok());
+        assert!(validate_engine_command("clipboard-promote").is_ok());
+    }
+
+    #[test]
+    fn read_clipboard_image_allows_valid_png_and_rejects_outside_or_non_png() {
+        let root = tempfile::tempdir().unwrap();
+        let blobs = root.path().join("clipboard-blobs/aa");
+        let thumbs = root.path().join("clipboard-thumbs/aa");
+        fs::create_dir_all(&blobs).unwrap();
+        fs::create_dir_all(&thumbs).unwrap();
+
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake";
+        let blob_file = blobs.join("img.png");
+        let thumb_file = thumbs.join("img.png");
+        let txt_file = blobs.join("note.txt");
+        let outside = root.path().join("other.png");
+        fs::write(&blob_file, png_bytes).unwrap();
+        fs::write(&thumb_file, png_bytes).unwrap();
+        fs::write(&txt_file, b"hello").unwrap();
+        fs::write(&outside, png_bytes).unwrap();
+
+        let res_blob = read_clipboard_image_in(root.path(), blob_file.to_str().unwrap()).unwrap();
+        assert!(res_blob.starts_with("data:image/png;base64,"));
+        let res_thumb = read_clipboard_image_in(root.path(), thumb_file.to_str().unwrap()).unwrap();
+        assert!(res_thumb.starts_with("data:image/png;base64,"));
+
+        assert!(read_clipboard_image_in(root.path(), txt_file.to_str().unwrap()).is_err());
+        assert!(read_clipboard_image_in(root.path(), outside.to_str().unwrap()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_clipboard_image_rejects_symlink_subdir_and_file_escape() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().unwrap();
+        let secret_png = outside.path().join("secret.png");
+        fs::write(&secret_png, b"\x89PNG\r\n\x1a\nsecret").unwrap();
+
+        // Case 1: clipboard-blobs subdir itself is a symlink escaping data_root
+        let data_a = tempfile::tempdir().unwrap();
+        symlink(outside.path(), data_a.path().join("clipboard-blobs")).unwrap();
+        let via_symlink_dir = data_a.path().join("clipboard-blobs/secret.png");
+        assert!(read_clipboard_image_in(data_a.path(), via_symlink_dir.to_str().unwrap()).is_err());
+
+        // Case 2: file inside real clipboard-thumbs is a symlink to outside file
+        let data_b = tempfile::tempdir().unwrap();
+        let thumbs = data_b.path().join("clipboard-thumbs");
+        fs::create_dir_all(&thumbs).unwrap();
+        let evil_link = thumbs.join("evil.png");
+        symlink(&secret_png, &evil_link).unwrap();
+        assert!(read_clipboard_image_in(data_b.path(), evil_link.to_str().unwrap()).is_err());
+
+        // Case 3: symlink inside clipboard-thumbs pointing to another file inside clipboard-thumbs
+        let real_png = thumbs.join("real.png");
+        fs::write(&real_png, b"\x89PNG\r\n\x1a\nreal").unwrap();
+        let internal_link = thumbs.join("alias.png");
+        symlink(&real_png, &internal_link).unwrap();
+        assert!(read_clipboard_image_in(data_b.path(), internal_link.to_str().unwrap()).is_err());
+    }
 }

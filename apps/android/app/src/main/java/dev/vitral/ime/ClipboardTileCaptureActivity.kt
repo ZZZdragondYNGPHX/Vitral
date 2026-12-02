@@ -28,18 +28,20 @@ class ClipboardTileCaptureActivity : Activity() {
         val clip = cm?.primaryClip
         val description = clip?.description
         val text = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString().orEmpty()
-        if (text.isEmpty() || description == null) {
+        val imageUri = clip?.let { clipboardImageUri(this, it) }
+        if ((text.isEmpty() && imageUri == null && description?.extras?.getString(CLIPBOARD_COPY_MARKER) == null) || description == null) {
             Toast.makeText(this, "当前系统剪贴板为空", Toast.LENGTH_SHORT).show()
             finish()
             return
         }
-        val ownMarker = description.extras?.getString(COPY_MARKER)
+        val ownMarker = description.extras?.getString(CLIPBOARD_COPY_MARKER)
         val rawStamp = description.timestamp
         val prefs = getSharedPreferences("vitral", 0)
         val alreadyCaptured =
             ownMarker != null ||
                 (rawStamp > 0L && prefs.getLong("clipboard_stamp", -1L) == rawStamp) ||
-                (rawStamp <= 0L && prefs.getString("clipboard_last_text", null) == text)
+                (rawStamp <= 0L && if (imageUri != null) prefs.getString("clipboard_last_image_uri", null) == imageUri.toString()
+                    else prefs.getString("clipboard_last_text", null) == text)
         if (alreadyCaptured) {
             Core.call(this, "clipboard-poll-current", background = true) { result ->
                 val msg =
@@ -53,6 +55,11 @@ class ClipboardTileCaptureActivity : Activity() {
             return
         }
         val effectiveStamp = if (rawStamp > 0L) rawStamp else System.currentTimeMillis()
+        if (imageUri != null) {
+            pushClipboardImageAndFinish(this, imageUri, effectiveStamp, rawStamp,
+                sensitive = description.extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true)
+            return
+        }
         pushClipboardTextAndFinish(
             this,
             text,
@@ -60,11 +67,11 @@ class ClipboardTileCaptureActivity : Activity() {
             timestampMs = effectiveStamp,
             rawClipStamp = rawStamp,
             recordFallbackText = rawStamp <= 0L,
+            sensitive = description.extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true,
         )
     }
 
     companion object {
         const val ACTION_SYNC_CLIPBOARD = "dev.vitral.ime.ACTION_SYNC_CLIPBOARD"
-        private const val COPY_MARKER = "dev.vitral.copy_id"
     }
 }

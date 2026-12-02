@@ -260,6 +260,21 @@ pub struct EngineConfig {
     pub platform: String,
     #[serde(default = "default_ring_capacity", alias = "clipboard_capacity")]
     pub clipboard_ring_capacity: usize,
+    #[serde(default = "default_clipboard_media_quota_mb")]
+    pub clipboard_media_quota_mb: u64,
+    #[serde(default = "default_clipboard_media_ttl_days")]
+    pub clipboard_media_ttl_days: u64,
+    #[serde(default = "default_clipboard_cloud_image_max_mb")]
+    pub clipboard_cloud_image_max_mb: u64,
+    #[serde(default = "default_clipboard_lan_friends")]
+    pub clipboard_lan_friends: Vec<String>,
+    #[serde(default = "default_clipboard_paused")]
+    pub clipboard_paused: bool,
+    #[serde(default = "default_clipboard_respect_sensitive")]
+    pub clipboard_respect_sensitive: bool,
+    #[serde(default = "default_clipboard_excluded_apps")]
+    pub clipboard_excluded_apps: Vec<String>,
+
     #[serde(default)]
     pub frecency_half_life_sec: Option<f64>,
     #[serde(default, alias = "webdav_url")]
@@ -421,6 +436,28 @@ fn default_ring_capacity() -> usize {
     50
 }
 
+fn default_clipboard_media_quota_mb() -> u64 {
+    crate::clip_media::DEFAULT_MEDIA_QUOTA_MB
+}
+fn default_clipboard_media_ttl_days() -> u64 {
+    crate::clip_media::DEFAULT_MEDIA_TTL_DAYS
+}
+fn default_clipboard_cloud_image_max_mb() -> u64 {
+    crate::clip_media::DEFAULT_CLOUD_IMAGE_MAX_MB
+}
+fn default_clipboard_lan_friends() -> Vec<String> {
+    Vec::new()
+}
+fn default_clipboard_paused() -> bool {
+    false
+}
+fn default_clipboard_respect_sensitive() -> bool {
+    false
+}
+fn default_clipboard_excluded_apps() -> Vec<String> {
+    Vec::new()
+}
+
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
@@ -457,6 +494,14 @@ impl Default for EngineConfig {
             device_name: default_device_name(),
             platform: default_platform(),
             clipboard_ring_capacity: default_ring_capacity(),
+            clipboard_media_quota_mb: default_clipboard_media_quota_mb(),
+            clipboard_media_ttl_days: default_clipboard_media_ttl_days(),
+            clipboard_cloud_image_max_mb: default_clipboard_cloud_image_max_mb(),
+            clipboard_lan_friends: default_clipboard_lan_friends(),
+            clipboard_paused: default_clipboard_paused(),
+            clipboard_respect_sensitive: default_clipboard_respect_sensitive(),
+            clipboard_excluded_apps: default_clipboard_excluded_apps(),
+
             frecency_half_life_sec: None,
             koofr_endpoint: None,
             koofr_username: None,
@@ -6682,6 +6727,7 @@ mod personalization_tests {
             mime_type: "text/plain".into(),
             source_device: "test".into(),
             timestamp_ms: 1000,
+            ..Default::default()
         });
         clip.pin(&pushed.ring[0].id, Some("tna")).unwrap();
         type_code(&mut e, "tna", &clip, &imp, &mut ret);
@@ -7349,6 +7395,7 @@ mod personalization_tests {
             mime_type: "text/plain".into(),
             source_device: "test".into(),
             timestamp_ms: 1,
+            ..Default::default()
         });
         clip.pin(&state.ring[0].id, Some("ksb")).unwrap();
 

@@ -1,12 +1,163 @@
 use crate::error::VitralError;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardKind {
+    #[default]
+    Text,
+    Image,
+    Html,
+}
+
+impl ClipboardKind {
+    pub fn is_text(&self) -> bool {
+        *self == Self::Text
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardMedia {
+    pub sha256: String,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    pub byte_len: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_cloud_blob")]
+    pub cloud_blob: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_ocr_text")]
+    pub ocr_text: Option<String>,
+}
+
+pub const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_OCR_BYTES: usize = 16 * 1024;
+
+pub(crate) fn normalize_ocr_text(text: &str) -> Option<String> {
+    let text = text.trim();
+    let mut end = text.len().min(MAX_OCR_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let text = text[..end].trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn deserialize_ocr_text<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?
+        .as_deref()
+        .and_then(normalize_ocr_text))
+}
+
+pub(crate) fn validate_html(
+    kind: ClipboardKind,
+    content: &str,
+    html: Option<&str>,
+) -> Result<(), VitralError> {
+    if kind == ClipboardKind::Html {
+        if content.trim().is_empty()
+            || html.is_none_or(|html| html.trim().is_empty() || html.len() > MAX_HTML_BYTES)
+        {
+            return Err(VitralError::InvalidArgument(
+                "HTML requires plain text and a nonempty fragment within 2 MiB".into(),
+            ));
+        }
+    } else if html.is_some() {
+        return Err(VitralError::InvalidArgument(
+            "only HTML entries may contain html_content".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn deserialize_cloud_blob<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let name = Option::<String>::deserialize(deserializer)?;
+    if name
+        .as_deref()
+        .is_some_and(|name| !crate::clip_media::is_valid_cloud_blob(name))
+    {
+        return Err(serde::de::Error::custom(
+            "invalid clipboard cloud object name",
+        ));
+    }
+    Ok(name)
+}
+
+pub(crate) fn validate_clipboard_shape(
+    kind: ClipboardKind,
+    mime_type: &str,
+    media: Option<&ClipboardMedia>,
+) -> Result<(), VitralError> {
+    if kind != ClipboardKind::Image
+        && (mime_type.trim().to_ascii_lowercase().starts_with("image/") || media.is_some())
+    {
+        return Err(VitralError::InvalidArgument(
+            "non-image clipboard entries cannot contain image MIME or media".into(),
+        ));
+    }
+    if kind == ClipboardKind::Image {
+        media
+            .ok_or_else(|| VitralError::InvalidArgument("image metadata missing".into()))?
+            .cloud_object_name()?;
+    }
+    Ok(())
+}
+
+impl ClipboardMedia {
+    pub fn cloud_object_name(&self) -> Result<&str, VitralError> {
+        let name = self.cloud_blob.as_deref().unwrap_or(&self.sha256);
+        if !crate::clip_media::is_valid_sha256(&self.sha256)
+            || !crate::clip_media::is_valid_cloud_blob(name)
+            || name.split('_').next() != Some(self.sha256.as_str())
+        {
+            return Err(VitralError::InvalidArgument(
+                "invalid clipboard cloud object name or SHA-256".into(),
+            ));
+        }
+        Ok(name)
+    }
+
+    pub(crate) fn sanitize_sources(&mut self) {
+        self.ocr_text = self.ocr_text.as_deref().and_then(normalize_ocr_text);
+        self.source_name = self.source_name.take().and_then(|name| {
+            name.rsplit(['/', '\\'])
+                .next()
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+        });
+        self.source_url = self.source_url.take().filter(|url| {
+            reqwest::Url::parse(url).is_ok_and(|url| {
+                url.scheme() != "file"
+                    && !(url.scheme().len() == 1 && url.path().starts_with(['/', '\\']))
+            })
+        });
+    }
+}
 
 static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClipboardPayload {
+    #[serde(default, skip_serializing_if = "ClipboardKind::is_text")]
+    pub kind: ClipboardKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<ClipboardMedia>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html_content: Option<String>,
+
     #[serde(default)]
     pub id: Option<String>,
     pub content: String,
@@ -22,8 +173,28 @@ fn default_mime() -> String {
     "text/plain".to_string()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) fn validate_timestamp(timestamp_ms: u64) -> Result<(), VitralError> {
+    if timestamp_ms == u64::MAX {
+        return Err(VitralError::InvalidArgument(
+            "clipboard timestamp overflow".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardEntry {
+    #[serde(default, skip_serializing_if = "ClipboardKind::is_text")]
+    pub kind: ClipboardKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<ClipboardMedia>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html_content: Option<String>,
+
     pub id: String,
     pub content: String,
     pub mime_type: String,
@@ -32,6 +203,30 @@ pub struct ClipboardEntry {
     pub pinned: bool,
     #[serde(default, deserialize_with = "deserialize_shortcut")]
     pub shortcut_code: Option<String>,
+}
+
+impl ClipboardEntry {
+    pub(crate) fn validate_shape(&self) -> Result<(), VitralError> {
+        validate_timestamp(self.timestamp_ms)?;
+        validate_html(self.kind, &self.content, self.html_content.as_deref())?;
+        validate_clipboard_shape(self.kind, &self.mime_type, self.media.as_ref())
+    }
+
+    pub(crate) fn is_legacy_text(&self) -> bool {
+        self.kind == ClipboardKind::Text && !self.content.is_empty() && self.validate_shape().is_ok()
+    }
+
+    pub(crate) fn same_content_as(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && if self.kind == ClipboardKind::Image {
+                self.media
+                    .as_ref()
+                    .zip(other.media.as_ref())
+                    .is_some_and(|(a, b)| a.sha256 == b.sha256)
+            } else {
+                self.content == other.content && self.html_content == other.html_content
+            }
+    }
 }
 
 /// Persistent clipboard history, independent of the current system clipboard value.
@@ -47,6 +242,8 @@ pub struct ClipboardState {
 pub(crate) struct RingChanges {
     changed: std::collections::BTreeSet<String>,
     removed: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    fresh_images: std::collections::BTreeSet<String>,
 }
 
 impl RingChanges {
@@ -54,15 +251,33 @@ impl RingChanges {
         for previous in before {
             if !after.iter().any(|e| e.id == previous.id) {
                 self.changed.remove(&previous.id);
+                self.fresh_images.remove(&previous.id);
                 self.removed.insert(previous.id.clone());
             }
         }
         for current in after {
+            if current.kind == ClipboardKind::Image
+                && !before.iter().any(|entry| entry.id == current.id)
+            {
+                self.fresh_images.insert(current.id.clone());
+            }
             if !before.contains(current) {
                 self.removed.remove(&current.id);
                 self.changed.insert(current.id.clone());
             }
         }
+    }
+
+    pub(crate) fn is_changed(&self, id: &str) -> bool {
+        self.changed.contains(id)
+    }
+
+    pub(crate) fn is_fresh_image(&self, id: &str) -> bool {
+        self.fresh_images.contains(id)
+    }
+
+    pub(crate) fn mark_image_published(&mut self, id: &str) -> bool {
+        self.fresh_images.remove(id)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -74,17 +289,51 @@ impl RingChanges {
         cloud: Vec<ClipboardEntry>,
         local: &[ClipboardEntry],
         capacity: usize,
+        fresh_image_ids: &std::collections::BTreeSet<String>,
     ) -> Vec<ClipboardEntry> {
         let mut result: Vec<_> = local
             .iter()
             .filter(|e| self.changed.contains(&e.id))
-            .cloned()
+            .filter_map(|entry| {
+                if entry.kind != ClipboardKind::Image || fresh_image_ids.contains(&entry.id) {
+                    return Some(entry.clone());
+                }
+                let mut remote = cloud.iter().find(|remote| remote.id == entry.id)?.clone();
+                if remote.kind != ClipboardKind::Image
+                    || !remote
+                        .media
+                        .as_ref()
+                        .zip(entry.media.as_ref())
+                        .is_some_and(|(remote, local)| remote.sha256 == local.sha256)
+                {
+                    return Some(remote);
+                }
+                remote.timestamp_ms = remote.timestamp_ms.max(entry.timestamp_ms);
+                remote.pinned = entry.pinned;
+                remote.shortcut_code.clone_from(&entry.shortcut_code);
+                remote.group.clone_from(&entry.group);
+                Some(remote)
+            })
             .collect();
         result.extend(
             cloud
                 .into_iter()
                 .filter(|e| !self.removed.contains(&e.id) && !self.changed.contains(&e.id)),
         );
+        // OCR is portable metadata keyed by image content. Overlay only onto
+        // objects still present remotely; a metadata edit cannot revive a deletion.
+        for remote in &mut result {
+            if remote.kind != ClipboardKind::Image { continue; }
+            if let Some(media) = remote.media.as_mut() {
+                if let Some(text) = local.iter().filter(|entry| self.changed.contains(&entry.id))
+                    .filter(|entry| entry.kind == ClipboardKind::Image)
+                    .filter_map(|entry| entry.media.as_ref())
+                    .find(|local| local.sha256 == media.sha256 && local.ocr_text.is_some())
+                    .and_then(|local| local.ocr_text.as_deref()) {
+                    media.ocr_text = normalize_ocr_text(text);
+                }
+            }
+        }
         result.sort_by_key(|e| std::cmp::Reverse(e.timestamp_ms));
         while result.len() > capacity {
             let Some(oldest) = result.iter().rposition(|e| !e.pinned) else {
@@ -94,6 +343,7 @@ impl RingChanges {
         }
         result
     }
+
 }
 
 /// Current system clipboard value and independently dismissible mobile suggestion.
@@ -189,7 +439,34 @@ impl ClipboardManager {
         }
     }
 
-    fn alloc_entry(&mut self, payload: ClipboardPayload) -> ClipboardEntry {
+    fn alloc_id(&mut self, timestamp_ms: u64) -> String {
+        loop {
+            let seq = self.next_id;
+            self.next_id += 1;
+            let id = format!(
+                "{}-p{}i{}-{}-{}",
+                self.device_id,
+                std::process::id(),
+                self.instance_seq,
+                timestamp_ms,
+                seq
+            );
+            if self.ring.iter().all(|entry| entry.id != id)
+                && self
+                    .current
+                    .current_copy
+                    .as_ref()
+                    .is_none_or(|entry| entry.id != id)
+            {
+                return id;
+            }
+        }
+    }
+
+    pub(crate) fn alloc_entry(&mut self, mut payload: ClipboardPayload) -> ClipboardEntry {
+        if let Some(media) = &mut payload.media {
+            media.sanitize_sources();
+        }
         let explicit_id = payload.id.and_then(|raw| {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
@@ -198,18 +475,7 @@ impl ClipboardManager {
                 Some(trimmed.to_string())
             }
         });
-        let id = explicit_id.unwrap_or_else(|| {
-            let seq = self.next_id;
-            self.next_id += 1;
-            format!(
-                "{}-p{}i{}-{}-{}",
-                self.device_id,
-                std::process::id(),
-                self.instance_seq,
-                payload.timestamp_ms,
-                seq
-            )
-        });
+        let id = explicit_id.unwrap_or_else(|| self.alloc_id(payload.timestamp_ms));
         ClipboardEntry {
             id,
             content: payload.content,
@@ -218,10 +484,16 @@ impl ClipboardManager {
             timestamp_ms: payload.timestamp_ms,
             pinned: false,
             shortcut_code: None,
+            kind: payload.kind,
+            content_sha256: payload.content_sha256,
+            media: payload.media,
+            group: payload.group,
+            html_content: payload.html_content,
         }
     }
 
-    fn push_ring_entry(&mut self, mut entry: ClipboardEntry) {
+    pub(crate) fn push_ring_entry(&mut self, mut entry: ClipboardEntry) {
+        if let Some(media) = &mut entry.media { media.sanitize_sources(); }
         entry.shortcut_code = normalize_shortcut(entry.shortcut_code.as_deref()).ok().flatten();
         if self.ring.iter().any(|e| e.id == entry.id) {
             return;
@@ -252,6 +524,7 @@ impl ClipboardManager {
     }
 
     pub fn observe_current(&mut self, mut entry: ClipboardEntry) -> bool {
+        if let Some(media) = &mut entry.media { media.sanitize_sources(); }
         entry.shortcut_code = normalize_shortcut(entry.shortcut_code.as_deref()).ok().flatten();
         if self.current.current_copy.as_ref().is_none_or(|old| copy_order(&entry) > copy_order(old)) {
             self.current.current_copy = Some(entry);
@@ -264,9 +537,25 @@ impl ClipboardManager {
 
     pub fn push(&mut self, payload: ClipboardPayload) -> ClipboardState {
         let entry = self.alloc_entry(payload);
-        self.observe_current(entry.clone());
-        self.push_ring_entry(entry);
+        let entry = self.push_deduplicated_entry(entry);
+        self.observe_current(entry);
         self.state()
+    }
+
+    pub(crate) fn push_deduplicated_entry(&mut self, mut entry: ClipboardEntry) -> ClipboardEntry {
+        if let Some(pos) = self.ring.iter().position(|old| old.same_content_as(&entry)) {
+            let old = self.ring.remove(pos).expect("matching clipboard entry");
+            entry.pinned = old.pinned;
+            entry.shortcut_code = old.shortcut_code;
+            entry.group = old.group;
+            if let Some(media) = entry.media.as_mut() {
+                if media.ocr_text.is_none() {
+                    media.ocr_text = old.media.and_then(|media| media.ocr_text);
+                }
+            }
+        }
+        self.push_ring_entry(entry.clone());
+        entry
     }
 
     pub fn ingest_remote(&mut self, payload: ClipboardPayload, _is_cold_boot: bool) -> QuickPasteState {
@@ -280,7 +569,11 @@ impl ClipboardManager {
         QuickPasteState {
             current_copy: self.current.current_copy.clone(),
             candidate_visible: self.visible_quick_paste().is_some(),
-            quick_paste: self.quick_paste.clone(),
+            quick_paste: self
+                .quick_paste
+                .as_ref()
+                .filter(|entry| entry.kind != ClipboardKind::Image && !entry.content.is_empty())
+                .cloned(),
             seen_while_ime_open: self.seen_while_ime_open,
             ime_open: self.ime_open,
             last_seen_copy_id: self.last_seen_copy_id.clone(),
@@ -288,7 +581,12 @@ impl ClipboardManager {
     }
 
     pub(crate) fn visible_quick_paste(&self) -> Option<&ClipboardEntry> {
-        self.quick_paste.as_ref().filter(|_| self.ime_open && !self.hidden_for_session)
+        self.quick_paste.as_ref().filter(|entry| {
+            self.ime_open
+                && !self.hidden_for_session
+                && entry.kind != ClipboardKind::Image
+                && !entry.content.is_empty()
+        })
     }
 
     pub(crate) fn quick_paste_id(&self) -> Option<&str> {
@@ -296,9 +594,12 @@ impl ClipboardManager {
     }
 
     pub fn consume_quick_paste(&mut self) -> QuickPasteConsumeResult {
-        let consumed = self.quick_paste.clone();
+        let consumed = self.quick_paste_state().quick_paste;
         self.dismiss_quick_paste();
-        QuickPasteConsumeResult { consumed, state: self.quick_paste_state() }
+        QuickPasteConsumeResult {
+            consumed,
+            state: self.quick_paste_state(),
+        }
     }
 
     pub fn hide_for_input(&mut self) { self.hidden_for_session = true; }
@@ -355,15 +656,201 @@ impl ClipboardManager {
         Ok(self.state())
     }
 
+    pub fn entry_by_id(&self, item_id: &str) -> Option<&ClipboardEntry> {
+        self.ring.iter().find(|e| e.id == item_id)
+    }
+
+    fn entry_mut(&mut self, item_id: &str) -> Result<&mut ClipboardEntry, VitralError> {
+        self.ring
+            .iter_mut()
+            .find(|e| e.id == item_id)
+            .ok_or_else(|| VitralError::NotFound(format!("clipboard item '{item_id}' not found")))
+    }
+
+    pub fn delete(&mut self, item_id: &str) -> Result<ClipboardState, VitralError> {
+        self.entry_mut(item_id)?;
+        self.ring.retain(|e| e.id != item_id);
+        Ok(self.state())
+    }
+
+    pub fn edit_text(
+        &mut self,
+        item_id: &str,
+        content: String,
+    ) -> Result<ClipboardState, VitralError> {
+        let entry = self.entry_mut(item_id)?;
+        if entry.kind != ClipboardKind::Text {
+            return Err(VitralError::InvalidArgument(
+                "only text entries can be edited".into(),
+            ));
+        }
+        entry.content_sha256 = Some(crate::sync::sha256_hex(content.as_bytes()));
+        entry.content = content;
+        Ok(self.state())
+    }
+
+    pub fn set_group(
+        &mut self,
+        item_id: &str,
+        group: Option<&str>,
+    ) -> Result<ClipboardState, VitralError> {
+        let group = group.map(str::trim).filter(|g| !g.is_empty());
+        if group.is_some_and(|g| g.chars().count() > 32) {
+            return Err(VitralError::InvalidArgument(
+                "group exceeds 32 characters".into(),
+            ));
+        }
+        self.entry_mut(item_id)?.group = group.map(str::to_owned);
+        Ok(self.state())
+    }
+
+    pub fn promote(
+        &mut self,
+        item_id: &str,
+        timestamp_ms: u64,
+    ) -> Result<ClipboardEntry, VitralError> {
+        self.promote_with_plain_text(item_id, timestamp_ms, false)
+    }
+
+    pub fn promote_with_plain_text(
+        &mut self,
+        item_id: &str,
+        timestamp_ms: u64,
+        as_plain_text: bool,
+    ) -> Result<ClipboardEntry, VitralError> {
+        self.entry_mut(item_id)?;
+        let pos = self
+            .ring
+            .iter()
+            .position(|e| e.id == item_id)
+            .expect("existing clipboard entry");
+        let ring_ts = timestamp_ms.max(self.ring[pos].timestamp_ms);
+        let previous_ts = self
+            .current
+            .current_copy
+            .as_ref()
+            .map_or(0, |entry| entry.timestamp_ms);
+        let event_base = ring_ts.max(previous_ts);
+        validate_timestamp(event_base)?;
+        let event_ts = event_base + 1;
+        validate_timestamp(event_ts)?;
+        let mut entry = self.ring.remove(pos).expect("existing clipboard entry");
+        entry.timestamp_ms = ring_ts;
+        self.ring.push_front(entry.clone());
+        entry.id = self.alloc_id(event_ts);
+        entry.timestamp_ms = event_ts;
+        if as_plain_text && entry.kind == ClipboardKind::Html {
+            entry.kind = ClipboardKind::Text;
+            entry.mime_type = "text/plain".into();
+            entry.html_content = None;
+            entry.content_sha256 = Some(crate::sync::sha256_hex(entry.content.as_bytes()));
+        }
+        assert!(
+            self.observe_current(entry.clone()),
+            "promoted copy must advance current"
+        );
+        Ok(entry)
+    }
+
+    pub(crate) fn receive_ring_entry(&mut self, mut entry: ClipboardEntry) {
+        if let Some(pos) = self.ring.iter().position(|old| old.same_content_as(&entry)) {
+            let old = self.ring.remove(pos).expect("matching history entry");
+            // A reused history ID precedes the new copy event, even after later text edits.
+            if old.id != entry.id { entry.timestamp_ms = entry.timestamp_ms.saturating_sub(1); }
+            entry.id = old.id;
+            entry.pinned = old.pinned;
+            entry.shortcut_code = old.shortcut_code;
+            entry.group = old.group;
+            if let Some(media) = entry.media.as_mut() {
+                if media.ocr_text.is_none() {
+                    media.ocr_text = old.media.and_then(|media| media.ocr_text);
+                }
+            }
+        }
+        self.push_ring_entry(entry);
+    }
+
+    pub(crate) fn set_ocr_text(&mut self, sha256: &str, text: &str) {
+        let text = normalize_ocr_text(text);
+        for entry in self
+            .ring
+            .iter_mut()
+            .chain(self.current.current_copy.iter_mut())
+        {
+            if entry.kind == ClipboardKind::Image {
+                if let Some(media) = entry.media.as_mut().filter(|media| media.sha256 == sha256) {
+                    media.ocr_text.clone_from(&text);
+                }
+            }
+        }
+        self.refresh_quick_paste();
+    }
+
+    /// Only attach a published object's reference; never change the copy event or history identity.
+    pub(crate) fn apply_cloud_reference(&mut self, published: &ClipboardEntry) -> bool {
+        if published.kind != ClipboardKind::Image { return false; }
+        let Some(media) = published.media.as_ref().filter(|media| media.cloud_blob.is_some()) else { return false; };
+        let mut changed = false;
+        if let Some(current) = self.current.current_copy.as_mut().filter(|entry| entry.id == published.id && entry.timestamp_ms == published.timestamp_ms && entry.same_content_as(published)) {
+            if current.media.as_ref().and_then(|media|media.cloud_blob.as_ref()) != media.cloud_blob.as_ref() {
+                current.media.as_mut().expect("matching image").cloud_blob.clone_from(&media.cloud_blob);
+                changed = true;
+            }
+        }
+        if let Some(entry) = self.ring.iter_mut().find(|entry| entry.same_content_as(published) && entry.timestamp_ms <= published.timestamp_ms) {
+            if entry.media.as_ref().and_then(|media|media.cloud_blob.as_ref()) != media.cloud_blob.as_ref() {
+                entry.media.as_mut().expect("matching image").cloud_blob.clone_from(&media.cloud_blob);
+                changed = true;
+            }
+        }
+        if changed { self.refresh_quick_paste(); }
+        changed
+    }
+
+    pub(crate) fn referenced_cloud_blobs(&self) -> Result<HashSet<String>, VitralError> {
+        let mut names = HashSet::new();
+        for media in self.ring.iter().chain(self.current.current_copy.iter()).filter_map(|entry|entry.media.as_ref()) {
+            names.insert(media.sha256.clone());
+            names.insert(media.cloud_object_name()?.to_owned());
+        }
+        Ok(names)
+    }
+
+    pub fn referenced_media_shas(&self) -> (HashSet<String>, HashSet<String>) {
+        let mut all = HashSet::new();
+        let mut protected = HashSet::new();
+        for entry in &self.ring {
+            if let Some(media) = &entry.media {
+                all.insert(media.sha256.clone());
+                if entry.pinned {
+                    protected.insert(media.sha256.clone());
+                }
+            }
+        }
+        if let Some(media) = self
+            .current
+            .current_copy
+            .as_ref()
+            .and_then(|e| e.media.as_ref())
+        {
+            all.insert(media.sha256.clone());
+            protected.insert(media.sha256.clone());
+        }
+        (all, protected)
+    }
+
     pub fn clear_unpinned(&mut self) -> ClipboardState {
         self.ring.retain(|e| e.pinned);
         self.state()
     }
 
     pub fn find_shortcut(&self, code: &str) -> Option<&ClipboardEntry> {
-        self.ring
-            .iter()
-            .find(|e| e.pinned && e.shortcut_code.as_deref() == Some(code))
+        self.ring.iter().find(|e| {
+            e.pinned
+                && e.kind != ClipboardKind::Image
+                && !e.content.is_empty()
+                && e.shortcut_code.as_deref() == Some(code)
+        })
     }
 
     pub fn state(&self) -> ClipboardState {
@@ -427,6 +914,288 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn clipboard_promoted_synced_image_keeps_order_without_reviving_deletions() {
+        let media: ClipboardMedia = serde_json::from_value(json!({
+            "sha256":"a".repeat(64),"mime":"image/png","width":1,"height":1,"byte_len":10
+        }))
+        .unwrap();
+        let image = ClipboardEntry {
+            id: "image".into(),
+            kind: ClipboardKind::Image,
+            media: Some(media),
+            timestamp_ms: 10,
+            ..Default::default()
+        };
+        let text = ClipboardEntry {
+            id: "text".into(),
+            content: "newer text".into(),
+            timestamp_ms: 30,
+            ..Default::default()
+        };
+        let before = vec![text.clone(), image.clone()];
+        let mut manager = ClipboardManager::new(10);
+        manager.replace_ring(before.clone());
+        manager.promote("image", 40).unwrap();
+        let after = manager.export_ring();
+        let mut changes = RingChanges::default();
+        changes.record(&before, &after);
+        assert!(!changes.is_fresh_image("image"));
+        let merged = changes.merge(before, &after, 10, &Default::default());
+        assert_eq!(merged[0].id, "image");
+        assert_eq!(merged[0].timestamp_ms, 40);
+        assert_eq!(
+            changes.merge(vec![text.clone()], &after, 10, &Default::default()),
+            vec![text]
+        );
+        changes.record(&[], std::slice::from_ref(&image));
+        assert!(changes.mark_image_published("image"));
+        assert!(!changes.mark_image_published("image"));
+        assert!(changes.is_changed("image"));
+        assert!(!changes.is_fresh_image("image"));
+    }
+
+    #[test]
+    fn clipboard_fresh_images_only_track_new_local_image_ids() {
+        let image = ClipboardEntry {
+            id: "image".into(),
+            kind: ClipboardKind::Image,
+            ..Default::default()
+        };
+        let mut metadata = image.clone();
+        metadata.group = Some("group".into());
+        let mut changes = RingChanges::default();
+        changes.record(
+            std::slice::from_ref(&image),
+            std::slice::from_ref(&metadata),
+        );
+        assert!(changes.is_changed(&image.id));
+        assert!(!changes.is_fresh_image(&image.id));
+        changes.record(&[], std::slice::from_ref(&image));
+        assert!(changes.is_fresh_image(&image.id));
+        changes.record(
+            std::slice::from_ref(&image),
+            std::slice::from_ref(&metadata),
+        );
+        assert!(changes.is_fresh_image(&image.id));
+        let persisted = serde_json::to_value(&changes).unwrap();
+        assert!(serde_json::from_value::<RingChanges>(persisted)
+            .unwrap()
+            .is_fresh_image(&image.id));
+        let legacy: RingChanges =
+            serde_json::from_value(json!({"changed":["image"],"removed":[]})).unwrap();
+        assert!(!legacy.is_fresh_image(&image.id));
+        changes.record(&[metadata], &[]);
+        assert!(!changes.is_fresh_image(&image.id));
+    }
+
+    #[test]
+    fn clipboard_html_shape_and_plain_promote_preserve_original() {
+        let mut entry = ClipboardEntry {
+            kind: ClipboardKind::Html,
+            content: "hello".into(),
+            html_content: Some("<b>hello</b>".into()),
+            mime_type: "text/html".into(),
+            ..Default::default()
+        };
+        assert!(entry.validate_shape().is_ok());
+        let original = entry.clone();
+        entry.content.clear();
+        assert!(entry.validate_shape().is_err());
+        entry = original.clone();
+        entry.html_content = None;
+        assert!(entry.validate_shape().is_err());
+        entry = original.clone();
+        entry.html_content = Some(" ".into());
+        assert!(entry.validate_shape().is_err());
+        entry = original.clone();
+        entry.html_content = Some("x".repeat(MAX_HTML_BYTES + 1));
+        assert!(entry.validate_shape().is_err());
+        entry = original.clone();
+        entry.mime_type = "image/png".into();
+        assert!(entry.validate_shape().is_err());
+        entry = original.clone();
+        entry.kind = ClipboardKind::Text;
+        assert!(entry.validate_shape().is_err());
+        entry = original.clone();
+        entry.html_content = Some("<i>hello</i>".into());
+        assert!(!entry.same_content_as(&original));
+        let mut manager = ClipboardManager::new(10);
+        manager.push_ring_entry(ClipboardEntry {
+            id: "html".into(),
+            ..original.clone()
+        });
+        let event = manager.promote_with_plain_text("html", 10, true).unwrap();
+        assert_eq!(event.kind, ClipboardKind::Text);
+        assert_eq!(event.mime_type, "text/plain");
+        assert!(event.html_content.is_none());
+        assert_eq!(
+            manager.entry_by_id("html").unwrap().html_content,
+            original.html_content
+        );
+        assert_eq!(
+            manager.promote("html", 20).unwrap().html_content,
+            original.html_content
+        );
+    }
+
+    #[test]
+    fn clipboard_ocr_metadata_merge_keeps_remote_objects_and_normalizes_text() {
+        let media = ClipboardMedia {
+            sha256: "a".repeat(64),
+            mime: "image/png".into(),
+            width: 1,
+            height: 1,
+            byte_len: 10,
+            cloud_blob: None,
+            source_name: None,
+            source_url: None,
+            ocr_text: None,
+        };
+        let original = ClipboardEntry {
+            id: "local".into(),
+            kind: ClipboardKind::Image,
+            media: Some(media),
+            ..Default::default()
+        };
+        let mut local = original.clone();
+        local.media.as_mut().unwrap().ocr_text = Some("recognized".into());
+        let mut changes = RingChanges::default();
+        changes.record(&[original.clone()], &[local.clone()]);
+        assert!(changes
+            .merge(vec![], &[local.clone()], 10, &Default::default())
+            .is_empty());
+        let mut cloud = original.clone();
+        cloud.id = "remote".into();
+        cloud.media.as_mut().unwrap().cloud_blob =
+            Some(format!("{}_{}", "a".repeat(64), "1".repeat(32)));
+        let merged = changes.merge(
+            vec![cloud.clone()],
+            &[local.clone()],
+            10,
+            &Default::default(),
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].id, cloud.id);
+        assert_eq!(
+            merged[0].media.as_ref().unwrap().cloud_blob,
+            cloud.media.as_ref().unwrap().cloud_blob
+        );
+        assert_eq!(
+            merged[0].media.as_ref().unwrap().ocr_text.as_deref(),
+            Some("recognized")
+        );
+        assert_eq!(
+            changes.merge(vec![original], &[local], 10, &Default::default())[0]
+                .media
+                .as_ref()
+                .unwrap()
+                .ocr_text
+                .as_deref(),
+            Some("recognized")
+        );
+        let mut value = serde_json::to_value(cloud.media.unwrap()).unwrap();
+        assert!(value.get("ocr_text").is_none());
+        value["ocr_text"] = json!(" ");
+        assert!(serde_json::from_value::<ClipboardMedia>(value.clone())
+            .unwrap()
+            .ocr_text
+            .is_none());
+        value["ocr_text"] = json!(format!("  {}  ", "中".repeat(MAX_OCR_BYTES)));
+        let text = serde_json::from_value::<ClipboardMedia>(value)
+            .unwrap()
+            .ocr_text
+            .unwrap();
+        assert!(text.len() <= MAX_OCR_BYTES);
+        assert!(text.ends_with('中'));
+    }
+
+    #[test]
+    fn clipboard_metadata_changes_cannot_resurrect_unfresh_image_objects() {
+        let media = ClipboardMedia {
+            sha256: "a".repeat(64),
+            mime: "image/png".into(),
+            width: 1,
+            height: 1,
+            byte_len: 100,
+            cloud_blob: Some(format!("{}_{}", "a".repeat(64), "1".repeat(32))),
+            source_name: None,
+            source_url: None,
+            ocr_text: None,
+        };
+        let original = ClipboardEntry {
+            id: "image".into(),
+            kind: ClipboardKind::Image,
+            media: Some(media),
+            timestamp_ms: 10,
+            ..Default::default()
+        };
+        let mut local = original.clone();
+        local.pinned = true;
+        local.shortcut_code = Some("img".into());
+        local.group = Some("local group".into());
+        local.timestamp_ms = 99;
+        let mut changes = RingChanges::default();
+        changes.record(&[original.clone()], &[local.clone()]);
+        assert!(changes
+            .merge(vec![], &[local.clone()], 10, &Default::default())
+            .is_empty());
+        let mut cloud = original;
+        cloud.media.as_mut().unwrap().cloud_blob =
+            Some(format!("{}_{}", "a".repeat(64), "2".repeat(32)));
+        let merged = changes.merge(
+            vec![cloud.clone()],
+            &[local.clone()],
+            10,
+            &Default::default(),
+        );
+        assert_eq!(merged[0].media, cloud.media);
+        assert_eq!(merged[0].timestamp_ms, cloud.timestamp_ms.max(local.timestamp_ms));
+        assert!(merged[0].pinned);
+        assert_eq!(merged[0].shortcut_code, local.shortcut_code);
+        assert_eq!(merged[0].group, local.group);
+        assert_eq!(
+            changes.merge(
+                vec![],
+                &[local.clone()],
+                10,
+                &std::collections::BTreeSet::from([local.id.clone()])
+            ),
+            vec![local]
+        );
+    }
+
+    #[test]
+    fn clipboard_promote_rejects_timestamp_overflow_without_mutating_history() {
+        let mut manager = ClipboardManager::new(10);
+        manager.push(ClipboardPayload {
+            id: Some("history".into()),
+            content: "text".into(),
+            timestamp_ms: 10,
+            ..Default::default()
+        });
+        let before = manager.export_ring();
+        let current = manager.current().clone();
+        for timestamp in [u64::MAX, u64::MAX - 1] {
+            assert!(matches!(
+                manager.promote("history", timestamp),
+                Err(VitralError::InvalidArgument(_))
+            ));
+            assert_eq!(manager.export_ring(), before);
+            assert_eq!(manager.current(), &current);
+        }
+        manager.current.current_copy.as_mut().unwrap().timestamp_ms = u64::MAX;
+        assert!(manager
+            .promote("history", 20)
+            .unwrap_err()
+            .to_string()
+            .contains("timestamp overflow"));
+        assert_eq!(manager.export_ring(), before);
+        let mut entry = before[0].clone();
+        entry.timestamp_ms = u64::MAX;
+        assert!(entry.validate_shape().is_err());
+    }
+
+    #[test]
     fn legacy_clipboard_json_preserves_copy_data() {
         let expected = json!({
             "id": "old-copy",
@@ -450,5 +1219,85 @@ mod tests {
         let payload: ClipboardPayload = serde_json::from_value(legacy).unwrap();
         assert_eq!(payload.content, history[0].content);
         assert_eq!(payload.source_device, history[0].source_device);
+    }
+    #[test]
+    fn dedup_and_history_operations_keep_current_independent() {
+        let mut manager = ClipboardManager::with_device(10, "test");
+        let payload = |content: &str, timestamp_ms| ClipboardPayload {
+            content: content.into(),
+            mime_type: "text/plain".into(),
+            timestamp_ms,
+            ..Default::default()
+        };
+        let first = manager.push(payload("one", 1)).ring[0].id.clone();
+        manager.pin(&first, Some("keep")).unwrap();
+        manager.set_group(&first, Some("  分组  ")).unwrap();
+        let next = manager.push(payload("one", 2));
+        assert_eq!(next.ring.len(), 1);
+        assert!(next.ring[0].pinned);
+        assert_eq!(next.ring[0].shortcut_code.as_deref(), Some("keep"));
+        assert_eq!(next.ring[0].group.as_deref(), Some("分组"));
+        let id = next.ring[0].id.clone();
+        manager.edit_text(&id, "edited".into()).unwrap();
+        assert_eq!(
+            manager.entry_by_id(&id).unwrap().content_sha256.as_deref(),
+            Some(crate::sync::sha256_hex(b"edited").as_str())
+        );
+        assert_eq!(
+            manager.current().current_copy.as_ref().unwrap().content,
+            "one"
+        );
+        manager.push(payload("two", 3));
+        let promoted = manager.promote(&id, 4).unwrap();
+        assert_eq!(promoted.content, "edited");
+        assert_ne!(promoted.id, id);
+        assert_ne!(manager.promote(&id,5).unwrap().id, promoted.id);
+        let promoted = manager.current().current_copy.clone().unwrap();
+        assert_eq!(manager.export_ring()[0].id, id);
+        assert_eq!(manager.export_ring().len(), 2);
+        manager.set_group(&id, Some(" ")).unwrap();
+        assert!(manager.entry_by_id(&id).unwrap().group.is_none());
+        assert!(manager.set_group(&id, Some(&"界".repeat(33))).is_err());
+        manager.delete(&id).unwrap();
+        assert_eq!(manager.current().current_copy.as_ref(), Some(&promoted));
+        assert!(manager.delete("missing").is_err());
+    }
+
+    #[test]
+    fn image_dedup_and_media_references_protect_current_and_pins() {
+        let mut manager = ClipboardManager::new(10);
+        let media = ClipboardMedia {
+            sha256: "a".repeat(64),
+            mime: "image/png".into(),
+            width: 1,
+            height: 1,
+            byte_len: 10,
+            cloud_blob: None,
+            source_name: None,
+            source_url: None,
+            ocr_text: None,
+        };
+        let payload = |timestamp_ms| ClipboardPayload {
+            kind: ClipboardKind::Image,
+            media: Some(media.clone()),
+            timestamp_ms,
+            ..Default::default()
+        };
+        let first = manager.push(payload(1)).ring[0].id.clone();
+        manager.pin(&first, None).unwrap();
+        manager.push(payload(2));
+        manager.on_ime_open();
+        assert!(manager.visible_quick_paste().is_none());
+        assert!(manager.quick_paste_state().quick_paste.is_none());
+        assert!(manager.consume_quick_paste().consumed.is_none());
+        assert_eq!(manager.export_ring().len(), 1);
+        assert!(manager
+            .edit_text(&manager.export_ring()[0].id, "bad".into())
+            .is_err());
+        let (all, protected) = manager.referenced_media_shas();
+        assert!(all.contains(&media.sha256));
+        assert!(protected.contains(&media.sha256));
+        manager.clear_unpinned();
+        assert_eq!(manager.export_ring().len(), 1);
     }
 }

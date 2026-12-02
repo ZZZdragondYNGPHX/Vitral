@@ -35,6 +35,28 @@ pub(super) fn choose_file(lexicon: bool) -> Option<String> {
     }
     String::from_utf16(&file[..file.iter().position(|&c| c == 0)?]).ok()
 }
+
+pub(super) fn choose_save_image_path(default_name: &str) -> Option<String> {
+    let filter: Vec<u16> = "PNG 图片\0*.png\0所有文件\0*.*\0\0".encode_utf16().collect();
+    let def_ext: Vec<u16> = "png\0".encode_utf16().collect();
+    let mut file = vec![0u16; 32768];
+    let initial: Vec<u16> = default_name.encode_utf16().collect();
+    let copy_len = initial.len().min(file.len().saturating_sub(1));
+    file[..copy_len].copy_from_slice(&initial[..copy_len]);
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as _,
+        lpstrFilter: filter.as_ptr(),
+        lpstrFile: file.as_mut_ptr(),
+        nMaxFile: file.len() as _,
+        lpstrDefExt: def_ext.as_ptr(),
+        Flags: OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+    if unsafe { GetSaveFileNameW(&mut dialog) } == 0 {
+        return None;
+    }
+    String::from_utf16(&file[..file.iter().position(|&c| c == 0)?]).ok()
+}
 fn mci(command: &str) -> Result<(), String> {
     let cmd: Vec<u16> = command.encode_utf16().chain(Some(0)).collect();
     let rc = unsafe { mciSendStringW(cmd.as_ptr(), null_mut(), 0, null_mut()) };

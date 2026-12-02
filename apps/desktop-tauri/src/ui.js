@@ -15,8 +15,10 @@ const ACTION_DESCRIPTIONS = {
 const read = input =>
   input.type === "checkbox"
     ? input.checked
-    : input.type === "range" || input.name === "frecency_half_life_sec"
-      ? Number(input.value)
+    : input.type === "range" || input.type === "number" || input.name === "frecency_half_life_sec"
+      ? String(input.value || "").trim() === ""
+        ? null
+        : Number(input.value)
       : input.value;
 
 let saved = {};
@@ -38,6 +40,15 @@ let recordingShortcut = null;
 let clipboardEntries = [];
 let clipboardCapacity = 50;
 let clipboardLoaded = false;
+let clipboardPaused = false;
+let clipboardMediaStats = null;
+let clipFilter = "all";
+let clipGroupFilter = "";
+const clipImageCache = new Map();
+const clipImageInFlight = new Map();
+let lightboxItem = null;
+let selectedClipIds = [];
+let lanFriends = [];
 let confirmClearTimer = null;
 let confirmHabitsTimer = null;
 let recorderActive = false;
@@ -66,6 +77,12 @@ function readFieldCurrent(field) {
   if (field === "privacy_apps") {
     return JSON.stringify(splitTags($("#privacy-apps-input")?.value || ""));
   }
+  if (field === "clipboard_excluded_apps") {
+    return JSON.stringify(splitExcludedApps($("#clip-excluded-apps-input")?.value || ""));
+  }
+  if (field === "clipboard_lan_friends") {
+    return JSON.stringify(lanFriends);
+  }
   if (field === "shortcuts") {
     return JSON.stringify(readShortcuts());
   }
@@ -84,6 +101,16 @@ function readSavedComparable(settings, field) {
   }
   if (field === "privacy_apps") {
     return JSON.stringify(Array.isArray(settings.privacy_apps) ? settings.privacy_apps : []);
+  }
+  if (field === "clipboard_excluded_apps") {
+    return JSON.stringify(
+      Array.isArray(settings.clipboard_excluded_apps) ? settings.clipboard_excluded_apps : []
+    );
+  }
+  if (field === "clipboard_lan_friends") {
+    return JSON.stringify(
+      Array.isArray(settings.clipboard_lan_friends) ? settings.clipboard_lan_friends : []
+    );
   }
   if (field === "shortcuts") {
     const list = Array.isArray(settings.shortcuts) ? settings.shortcuts : [];
@@ -116,7 +143,7 @@ function readSavedComparable(settings, field) {
       settings[field] != null ? Boolean(settings[field]) : Boolean(el.defaultChecked)
     );
   }
-  if (el.type === "range" || field === "frecency_half_life_sec") {
+  if (el.type === "range" || el.type === "number" || field === "frecency_half_life_sec") {
     const fallback =
       el.tagName === "SELECT"
         ? Array.from(el.options || []).find(o => o.defaultSelected)?.value ??
@@ -374,6 +401,35 @@ function applyFields(settings, skipFields = null) {
       : "";
   }
 
+  const clipExcludedInput = $("#clip-excluded-apps-input");
+  if (clipExcludedInput && !skipFields?.has("clipboard_excluded_apps")) {
+    clipExcludedInput.value = Array.isArray(settings.clipboard_excluded_apps)
+      ? settings.clipboard_excluded_apps.join(", ")
+      : "";
+  }
+
+  if (!skipFields?.has("clipboard_lan_friends")) {
+    lanFriends = Array.isArray(settings.clipboard_lan_friends)
+      ? [...settings.clipboard_lan_friends]
+      : [];
+    renderLanFriends();
+  }
+
+  let clipboardUiDirty = false;
+  if (typeof settings.clipboard_paused === "boolean") {
+    clipboardPaused = settings.clipboard_paused;
+    if (clipboardMediaStats) clipboardMediaStats.paused = clipboardPaused;
+    syncClipPauseUi();
+    clipboardUiDirty = true;
+  }
+  if (clipboardMediaStats && settings.clipboard_media_quota_mb != null) {
+    clipboardMediaStats.quota_bytes = Number(settings.clipboard_media_quota_mb) * 1024 * 1024;
+    clipboardUiDirty = true;
+  }
+  if (clipboardUiDirty && clipboardLoaded) {
+    renderClipboard();
+  }
+
   if (!skipFields?.has("shortcuts") && !recordingShortcut) {
     renderShortcuts(settings);
   }
@@ -579,6 +635,13 @@ async function saveAll(onlyFields = null) {
           if (fieldsToSave.has("privacy_apps") && privacyAppsInput) {
             patch.privacy_apps = splitTags(privacyAppsInput.value);
           }
+          const clipExcludedInput = $("#clip-excluded-apps-input");
+          if (fieldsToSave.has("clipboard_excluded_apps") && clipExcludedInput) {
+            patch.clipboard_excluded_apps = splitExcludedApps(clipExcludedInput.value);
+          }
+          if (fieldsToSave.has("clipboard_lan_friends")) {
+            patch.clipboard_lan_friends = [...lanFriends];
+          }
           if (fieldsToSave.has("shortcuts")) {
             patch.shortcuts = readShortcuts();
           }
@@ -647,8 +710,13 @@ async function prepareCloudAction() {
   if (!health.cloud_configured) throw new Error("云端同步尚未配置，请填写 WebDAV 地址");
 }
 
-// Ctrl+S / Cmd+S shortcut
+// Ctrl+S / Cmd+S shortcut & Esc closes lightbox
 window.addEventListener("keydown", e => {
+  if (e.key === "Escape" && lightboxItem && !recordingShortcut) {
+    e.preventDefault();
+    closeImageLightbox();
+    return;
+  }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && !recordingShortcut) {
     e.preventDefault();
     saveAll();
@@ -656,19 +724,505 @@ window.addEventListener("keydown", e => {
 });
 
 // ================= CLIPBOARD =================
+function splitExcludedApps(raw) {
+  const seen = new Set();
+  const out = [];
+  for (const part of String(raw || "").split(/[,，、;；\r\n]+/)) {
+    const name = part.trim();
+    if (name && !seen.has(name)) {
+      seen.add(name);
+      out.push(name);
+    }
+  }
+  return out;
+}
+
+function normalizeLanFriendInput(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) throw new Error("请输入固定直连设备地址");
+  const withScheme = trimmed.includes("://") ? trimmed : `http://${trimmed}`;
+  let parsed;
+  try {
+    parsed = new URL(withScheme);
+  } catch {
+    throw new Error("直连地址格式无效，请输入如 192.168.1.20:53317");
+  }
+  if (
+    parsed.protocol !== "http:" ||
+    !parsed.hostname ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash ||
+    (parsed.pathname !== "" && parsed.pathname !== "/")
+  ) {
+    throw new Error("直连地址仅支持 host:port 或 http://host:port");
+  }
+  const authority = (
+    trimmed.includes("://") ? trimmed.split("://", 2)[1] : trimmed
+  ).replace(/\/+$/, "");
+  const hasPort = authority.startsWith("[")
+    ? authority.includes("]:")
+    : authority.includes(":");
+  if (hasPort && !authority.slice(authority.lastIndexOf(":") + 1)) {
+    throw new Error("直连地址端口格式无效");
+  }
+  const port = hasPort ? Number(parsed.port || 80) : 53317;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("直连地址端口应在 1–65535 之间");
+  }
+  return `http://${parsed.hostname}:${port}`;
+}
+
+function renderLanFriends() {
+  const list = $("#lan-friends-list");
+  const empty = $("#lan-friends-empty");
+  if (!list) return;
+  list.replaceChildren();
+  if (empty) empty.hidden = lanFriends.length > 0;
+  for (const addr of lanFriends) {
+    const li = document.createElement("li");
+    li.className = "friend-item";
+    const span = document.createElement("span");
+    span.className = "friend-url";
+    span.textContent = addr;
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "btn-mini is-danger";
+    removeBtn.textContent = "移除";
+    removeBtn.setAttribute("aria-label", `移除直连设备 ${addr}`);
+    removeBtn.onclick = () => {
+      lanFriends = lanFriends.filter(item => item !== addr);
+      renderLanFriends();
+      markDirty("clipboard_lan_friends");
+    };
+    li.append(span, removeBtn);
+    list.append(li);
+  }
+}
+
+function addLanFriendFromInput() {
+  const input = $("#lan-friend-input");
+  if (!input) return;
+  try {
+    const normalized = normalizeLanFriendInput(input.value);
+    if (lanFriends.includes(normalized)) {
+      setNotice("该直连地址已在列表中", "idle");
+      input.focus();
+      return;
+    }
+    lanFriends = [...lanFriends, normalized];
+    input.value = "";
+    renderLanFriends();
+    markDirty("clipboard_lan_friends");
+  } catch (err) {
+    setNotice(err.message || String(err), "error");
+    input.focus();
+  }
+}
+
+$("#btn-lan-friend-add")?.addEventListener("click", addLanFriendFromInput);
+$("#lan-friend-input")?.addEventListener("keydown", e => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    addLanFriendFromInput();
+  }
+});
+
+function syncClipPauseUi() {
+  const btn = $("#btn-clip-pause");
+  const badge = $("#clip-paused-badge");
+  if (btn) {
+    btn.textContent = clipboardPaused ? "恢复同步" : "暂停同步";
+    btn.classList.toggle("is-paused", clipboardPaused);
+    btn.setAttribute("aria-pressed", String(clipboardPaused));
+  }
+  if (badge) {
+    badge.hidden = !clipboardPaused;
+  }
+}
+
+function formatMib(bytes) {
+  const n = Number(bytes) || 0;
+  return (n / (1024 * 1024)).toFixed(1);
+}
+
+async function loadClipboardMediaStats() {
+  if (!invoke) return null;
+  try {
+    const stats = await api("clipboard-media-stats");
+    clipboardMediaStats = stats;
+    if (typeof stats?.paused === "boolean") {
+      clipboardPaused = stats.paused;
+      syncClipPauseUi();
+    }
+    renderClipboard();
+    return stats;
+  } catch {
+    return null;
+  }
+}
+
 async function loadClipboard(silent = false) {
   await run(
     async () => {
       const data = await api("clipboard-state");
+      let stats = null;
+      try {
+        stats = await api("clipboard-media-stats");
+      } catch {
+        stats = null;
+      }
       clipboardLoaded = true;
       clipboardCapacity = data.capacity || clipboardCapacity;
       clipboardEntries = data.ring || [];
+      if (stats) {
+        clipboardMediaStats = stats;
+        if (typeof stats.paused === "boolean") {
+          clipboardPaused = stats.paused;
+        }
+      }
+      syncClipPauseUi();
       renderClipboard();
       if (!silent) {
         setNotice(clipboardEntries.length ? "已刷新剪贴板历史" : "剪贴板为空", "ok");
       }
     },
     { silent }
+  );
+}
+
+$("#btn-clip-pause")?.addEventListener("click", () =>
+  run(async () => {
+    const nextPaused = !clipboardPaused;
+    const data = await api("clipboard-set-paused", { paused: nextPaused });
+    clipboardPaused = nextPaused;
+    if (clipboardMediaStats) clipboardMediaStats.paused = nextPaused;
+    if (data?.ring) clipboardEntries = data.ring;
+    syncClipPauseUi();
+    renderClipboard();
+    setNotice(nextPaused ? "已暂停剪贴板采集与同步" : "已恢复剪贴板同步", "ok");
+  })
+);
+
+const CLIP_THUMB_CACHE_MAX_ITEMS = 120;
+const CLIP_THUMB_CACHE_MAX_BYTES = 12 * 1024 * 1024;
+const CLIP_THUMB_CACHE_MAX_ENTRY_CHARS = 512 * 1024;
+const CLIP_MERGE_MAX_ITEMS = 64;
+let clipImageCacheBytes = 0;
+const clipOcrInFlight = new Set();
+const clipEditDrafts = new Map();
+let pendingEditFocus = null;
+let restoredEditArea = null;
+
+async function copyClipboardPlainText(text, okMessage) {
+  if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+    setNotice("当前环境无法写入系统剪贴板", "error");
+    return false;
+  }
+  try {
+    await navigator.clipboard.writeText(String(text));
+    setNotice(okMessage, "ok");
+    return true;
+  } catch (err) {
+    setNotice(err?.message || String(err) || "无法写入系统剪贴板", "error");
+    return false;
+  }
+}
+
+function pruneSelectedClipIds() {
+  const validIds = new Set(clipboardEntries.map(e => e.id));
+  selectedClipIds = selectedClipIds.filter(id => validIds.has(id));
+  for (const id of [...clipEditDrafts.keys()]) {
+    if (!validIds.has(id)) clipEditDrafts.delete(id);
+  }
+}
+
+function syncClipMergeBar() {
+  const bar = $("#clip-merge-bar");
+  const countEl = $("#clip-merge-count");
+  const count = selectedClipIds.length;
+  if (countEl) countEl.textContent = `已选 ${count} 项`;
+  if (bar) bar.hidden = count < 2;
+}
+
+function syncLightboxOcr(item) {
+  const ocrBtn = $("#lightbox-ocr");
+  const ocrBox = $("#lightbox-ocr-box");
+  const ocrTextEl = $("#lightbox-ocr-text");
+  const ocrCopyBtn = $("#lightbox-ocr-copy");
+  const media = item?.media || {};
+  const hasLocalBlob = Boolean(media.blob_path);
+  const ocrText = typeof media.ocr_text === "string" ? media.ocr_text : "";
+  const hasOcrText = ocrText.trim().length > 0;
+  const running = Boolean(item?.id && clipOcrInFlight.has(item.id));
+
+  if (ocrBtn) {
+    ocrBtn.hidden = !hasLocalBlob;
+    ocrBtn.disabled = running;
+    ocrBtn.textContent = running ? "识字中…" : "OCR 识字";
+  }
+  if (ocrBox) {
+    ocrBox.hidden = !hasOcrText;
+  }
+  if (ocrTextEl) {
+    ocrTextEl.textContent = hasOcrText ? ocrText : "";
+  }
+  if (ocrCopyBtn) {
+    ocrCopyBtn.hidden = !hasOcrText;
+  }
+}
+
+function syncOcrButtonsForId(id, triggerBtn = null) {
+  const running = clipOcrInFlight.has(id);
+  const label = running ? "识字中…" : "OCR 识字";
+  if (triggerBtn && triggerBtn !== $("#lightbox-ocr")) {
+    triggerBtn.disabled = running;
+    triggerBtn.textContent = label;
+  }
+  if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+    for (const btn of document.querySelectorAll("[data-clip-ocr-id]")) {
+      if (btn.dataset.clipOcrId === id) {
+        btn.disabled = running;
+        btn.textContent = label;
+      }
+    }
+  }
+  if (lightboxItem?.id === id) {
+    syncLightboxOcr(lightboxItem);
+  }
+}
+
+async function runClipboardOcr(item, triggerBtn = null) {
+  const targetId = item?.id;
+  if (!targetId || clipOcrInFlight.has(targetId)) return;
+  if (!invoke) {
+    setNotice("请在 Vitral 桌面应用中执行此操作", "error");
+    return;
+  }
+  clipOcrInFlight.add(targetId);
+  syncOcrButtonsForId(targetId, triggerBtn);
+  setNotice("正在识别图片文字…", "busy");
+  try {
+    const r = await api("clipboard-ocr-image", { id: targetId });
+    clipOcrInFlight.delete(targetId);
+    if (Array.isArray(r?.state?.ring)) {
+      clipboardEntries = r.state.ring;
+    }
+    if (r?.state?.capacity) {
+      clipboardCapacity = r.state.capacity;
+    }
+    const updated = clipboardEntries.find(e => e.id === targetId) || null;
+    renderClipboard();
+    if (lightboxItem?.id === targetId) {
+      if (updated) lightboxItem = updated;
+      syncLightboxOcr(lightboxItem);
+    }
+    setNotice("已识别图片文字", "ok");
+  } catch (err) {
+    clipOcrInFlight.delete(targetId);
+    syncOcrButtonsForId(targetId, triggerBtn);
+    if (triggerBtn?.isConnected === false) {
+      renderClipboard();
+    }
+    setNotice(err?.message || String(err), "error");
+  }
+}
+
+function loadClipboardImageDataUrl(path, { cache = true } = {}) {
+  if (!path) return Promise.resolve(null);
+  if (!invoke) return Promise.resolve(null);
+  if (!cache) {
+    return Promise.resolve(invoke("read_clipboard_image", { path }))
+      .then(dataUrl =>
+        typeof dataUrl === "string" && dataUrl.startsWith("data:image/") ? dataUrl : null
+      )
+      .catch(() => null);
+  }
+  if (clipImageCache.has(path)) {
+    return Promise.resolve(clipImageCache.get(path));
+  }
+  if (clipImageInFlight.has(path)) {
+    return clipImageInFlight.get(path);
+  }
+  const pending = Promise.resolve(invoke("read_clipboard_image", { path }))
+    .then(dataUrl => {
+      if (typeof dataUrl === "string" && dataUrl.startsWith("data:image/")) {
+        if (dataUrl.length <= CLIP_THUMB_CACHE_MAX_ENTRY_CHARS) {
+          while (
+            clipImageCache.size > 0 &&
+            (clipImageCache.size >= CLIP_THUMB_CACHE_MAX_ITEMS ||
+              clipImageCacheBytes + dataUrl.length > CLIP_THUMB_CACHE_MAX_BYTES)
+          ) {
+            const oldestKey = clipImageCache.keys().next().value;
+            if (oldestKey === undefined) break;
+            const oldestVal = clipImageCache.get(oldestKey);
+            clipImageCache.delete(oldestKey);
+            clipImageCacheBytes = Math.max(0, clipImageCacheBytes - (oldestVal?.length || 0));
+          }
+          clipImageCache.set(path, dataUrl);
+          clipImageCacheBytes += dataUrl.length;
+        }
+        return dataUrl;
+      }
+      return null;
+    })
+    .catch(() => null)
+    .finally(() => {
+      clipImageInFlight.delete(path);
+    });
+  clipImageInFlight.set(path, pending);
+  return pending;
+}
+
+function closeImageLightbox() {
+  lightboxItem = null;
+  const modal = $("#clip-lightbox");
+  if (modal) modal.hidden = true;
+  const imgEl = $("#lightbox-img");
+  if (imgEl) {
+    imgEl.hidden = true;
+    imgEl.removeAttribute("src");
+  }
+  const placeholderEl = $("#lightbox-placeholder");
+  if (placeholderEl) {
+    placeholderEl.hidden = true;
+    placeholderEl.textContent = "";
+  }
+  syncLightboxOcr(null);
+}
+
+function openImageLightbox(item) {
+  const modal = $("#clip-lightbox");
+  if (!modal || !item || item.kind !== "image") return;
+  lightboxItem = item;
+  const media = item.media || {};
+  const titleEl = $("#lightbox-title");
+  const imgEl = $("#lightbox-img");
+  const placeholderEl = $("#lightbox-placeholder");
+  const metaEl = $("#lightbox-meta");
+  const copyBtn = $("#lightbox-copy");
+  const saveBtn = $("#lightbox-save");
+  const fetchBtn = $("#lightbox-fetch");
+
+  if (titleEl) titleEl.textContent = media.source_name || "剪贴板图片预览";
+  const metaParts = [];
+  if (media.width && media.height) metaParts.push(`${media.width}×${media.height}`);
+  if (media.byte_len != null) metaParts.push(formatBytes(media.byte_len));
+  if (media.source_name) metaParts.push(`文件：${media.source_name}`);
+  if (media.source_url) metaParts.push(`来源：${media.source_url}`);
+  if (item.source_device) metaParts.push(item.source_device);
+  const ts = formatTime(item.timestamp_ms);
+  if (ts) metaParts.push(ts);
+  if (metaEl) metaEl.textContent = metaParts.join(" · ");
+
+  const hasLocalBlob = Boolean(media.blob_path);
+  if (copyBtn) copyBtn.hidden = !hasLocalBlob;
+  if (saveBtn) saveBtn.hidden = !hasLocalBlob;
+  if (fetchBtn) fetchBtn.hidden = hasLocalBlob;
+  syncLightboxOcr(item);
+
+  const targetPath = media.blob_path || media.thumb_path || "";
+  if (imgEl) {
+    imgEl.hidden = true;
+    imgEl.removeAttribute("src");
+  }
+  if (placeholderEl) {
+    placeholderEl.hidden = false;
+    placeholderEl.textContent = targetPath
+      ? "正在加载高清原图…"
+      : "仅同步了云端图片元数据，点击下方「下载原图」后即可预览高清大图";
+  }
+  modal.hidden = false;
+
+  if (targetPath) {
+    const activeId = item.id;
+    loadClipboardImageDataUrl(targetPath, { cache: false }).then(dataUrl => {
+      if (lightboxItem?.id !== activeId) return;
+      if (dataUrl && imgEl) {
+        imgEl.src = dataUrl;
+        imgEl.hidden = false;
+        if (placeholderEl) placeholderEl.hidden = true;
+      } else if (placeholderEl) {
+        placeholderEl.textContent = "无法加载本地图片文件";
+      }
+    });
+  }
+}
+
+all("[data-lightbox-close]").forEach(el => {
+  el.addEventListener("click", closeImageLightbox);
+});
+
+$("#lightbox-ocr")?.addEventListener("click", () => {
+  if (!lightboxItem) return;
+  return runClipboardOcr(lightboxItem, $("#lightbox-ocr"));
+});
+
+$("#lightbox-ocr-copy")?.addEventListener("click", () => {
+  const text = lightboxItem?.media?.ocr_text;
+  if (!text || !String(text).trim()) return;
+  return copyClipboardPlainText(text, "已复制识字文本");
+});
+
+$("#lightbox-copy")?.addEventListener("click", () => {
+  if (!lightboxItem) return;
+  const target = lightboxItem;
+  run(async () => {
+    await api("clipboard-promote", { id: target.id });
+    setNotice("已复制图片到系统剪贴板", "ok");
+  });
+});
+
+$("#lightbox-save")?.addEventListener("click", () => {
+  if (!lightboxItem?.media?.sha256) return;
+  const media = lightboxItem.media;
+  run(async () => {
+    const res = await invoke("save_clipboard_image_as", {
+      sha256: media.sha256,
+      defaultName: media.source_name || null,
+    });
+    if (res?.saved) setNotice(`已保存图片至 ${res.path}`, "ok");
+    else setNotice("");
+  });
+});
+
+$("#lightbox-fetch")?.addEventListener("click", () => {
+  if (!lightboxItem?.media?.sha256) return;
+  const target = lightboxItem;
+  run(async () => {
+    const r = await api("clipboard-fetch-blob", { sha256: target.media.sha256 });
+    target.media = {
+      ...target.media,
+      blob_path: r?.blob_path || target.media.blob_path,
+      thumb_path: r?.thumb_path || target.media.thumb_path,
+    };
+    await loadClipboardMediaStats();
+    renderClipboard();
+    if (lightboxItem?.id === target.id) openImageLightbox(target);
+    setNotice("已下载原图到本地", "ok");
+  });
+});
+
+function matchesClipFilters(item, query, filter, groupFilter) {
+  const isImage = item.kind === "image";
+  if (filter === "pinned" && !item.pinned) return false;
+  if (filter === "image" && !isImage) return false;
+  if (filter === "text" && isImage) return false;
+  if (filter === "link" && (isImage || !/https?:\/\/\S+/i.test(item.content || ""))) {
+    return false;
+  }
+  if (groupFilter && (item.group || "") !== groupFilter) return false;
+  const q = String(query || "").trim().toLowerCase();
+  if (!q) return true;
+  return (
+    String(item.content || "").toLowerCase().includes(q) ||
+    String(item.shortcut_code || "").toLowerCase().includes(q) ||
+    String(item.source_device || "").toLowerCase().includes(q) ||
+    String(item.group || "").toLowerCase().includes(q) ||
+    String(item.media?.source_name || "").toLowerCase().includes(q) ||
+    String(item.media?.source_url || "").toLowerCase().includes(q) ||
+    String(item.media?.ocr_text || "").toLowerCase().includes(q)
   );
 }
 
@@ -696,58 +1250,160 @@ function tokenizeClipboardText(text) {
 }
 
 function createClipRow(item) {
+  const isImage = item.kind === "image";
+  const isHtml = item.kind === "html";
+  const media = isImage ? item.media || {} : null;
+  const ocrText = isImage && typeof media.ocr_text === "string" ? media.ocr_text : "";
+  const hasOcrText = ocrText.trim().length > 0;
+  const isSelected = selectedClipIds.includes(item.id);
   const row = document.createElement("li");
-  row.className = `clip-item${item.pinned ? " is-pinned" : ""}`;
+  row.className = `clip-item${item.pinned ? " is-pinned" : ""}${isImage ? " is-image" : ""}${isSelected ? " is-selected" : ""}`;
+  row.classList.toggle("is-selected", isSelected);
 
   const body = document.createElement("div");
   body.className = "clip-body";
 
-  const text = document.createElement("div");
-  text.className = "clip-text";
-  text.textContent = item.content.length > 420 ? `${item.content.slice(0, 420)}…` : item.content;
-  text.title = item.content.length > 420 ? `${item.content.slice(0, 420)}…（共 ${item.content.length} 字符）` : item.content;
-
   const meta = document.createElement("div");
   meta.className = "clip-meta";
+  if (isHtml) {
+    const htmlTag = document.createElement("span");
+    htmlTag.className = "clip-kind-pill";
+    htmlTag.textContent = "HTML";
+    meta.append(htmlTag);
+  }
   if (item.pinned && item.shortcut_code) {
     const codeTag = document.createElement("span");
     codeTag.className = "clip-code-pill";
     codeTag.textContent = item.shortcut_code;
     meta.append(codeTag);
   }
-  const bits = [];
-  if (item.source_device) bits.push(item.source_device);
-  const ts = formatTime(item.timestamp_ms);
-  if (ts) bits.push(ts);
-  bits.push(`${item.content.length} 字符`);
-  const metaText = document.createElement("span");
-  metaText.textContent = bits.join(" · ");
-  meta.append(metaText);
-  body.append(text, meta);
+  if (item.group) {
+    const groupTag = document.createElement("span");
+    groupTag.className = "clip-group-pill";
+    groupTag.textContent = item.group;
+    meta.append(groupTag);
+  }
+
+  if (isImage) {
+    const wrap = document.createElement("div");
+    wrap.className = "clip-image-wrap";
+
+    const thumbBtn = document.createElement("button");
+    thumbBtn.type = "button";
+    thumbBtn.className = "clip-thumb-btn";
+    thumbBtn.setAttribute("aria-label", "查看高清大图");
+    const placeholder = document.createElement("span");
+    placeholder.className = "clip-thumb-placeholder";
+    const previewPath = media.thumb_path || media.blob_path || "";
+    placeholder.textContent = previewPath ? "加载中…" : "云端图片";
+    thumbBtn.append(placeholder);
+    thumbBtn.onclick = () => {
+      if (typeof openImageLightbox === "function") openImageLightbox(item);
+    };
+
+    if (previewPath && typeof loadClipboardImageDataUrl === "function") {
+      loadClipboardImageDataUrl(previewPath, { cache: Boolean(media.thumb_path) }).then(dataUrl => {
+        if (!dataUrl || thumbBtn.isConnected === false) return;
+        const img = document.createElement("img");
+        img.className = "clip-thumb-img";
+        img.src = dataUrl;
+        img.alt = media.source_name || "剪贴板图片";
+        if (typeof thumbBtn.replaceChildren === "function") {
+          thumbBtn.replaceChildren(img);
+        } else {
+          thumbBtn.append(img);
+        }
+      });
+    }
+
+    const info = document.createElement("div");
+    info.className = "clip-image-info";
+    const title = document.createElement("div");
+    title.className = "clip-text";
+    title.textContent = media.source_name || item.content || "剪贴板图片";
+    title.title = media.source_url || title.textContent;
+
+    const bits = [];
+    if (media.width && media.height) bits.push(`${media.width}×${media.height}`);
+    if (media.byte_len != null && typeof formatBytes === "function") {
+      bits.push(formatBytes(media.byte_len));
+    }
+    bits.push(media.blob_path ? "本地可用" : "仅云端");
+    if (item.source_device) bits.push(item.source_device);
+    const ts = formatTime(item.timestamp_ms);
+    if (ts) bits.push(ts);
+    const metaText = document.createElement("span");
+    metaText.textContent = bits.join(" · ");
+    meta.append(metaText);
+
+    info.append(title, meta);
+    if (hasOcrText) {
+      const ocrPreview = document.createElement("div");
+      ocrPreview.className = "clip-ocr-text";
+      ocrPreview.textContent = ocrText;
+      ocrPreview.title = ocrText;
+      info.append(ocrPreview);
+    }
+    wrap.append(thumbBtn, info);
+    body.append(wrap);
+  } else {
+    const content = String(item.content || "");
+    const text = document.createElement("div");
+    text.className = "clip-text";
+    text.textContent = content.length > 420 ? `${content.slice(0, 420)}…` : content;
+    text.title = content.length > 420 ? `${content.slice(0, 420)}…（共 ${content.length} 字符）` : content;
+
+    const bits = [];
+    if (item.source_device) bits.push(item.source_device);
+    const ts = formatTime(item.timestamp_ms);
+    if (ts) bits.push(ts);
+    bits.push(`${content.length} 字符`);
+    const metaText = document.createElement("span");
+    metaText.textContent = bits.join(" · ");
+    meta.append(metaText);
+    body.append(text, meta);
+  }
 
   const actions = document.createElement("div");
   actions.className = "clip-actions";
 
-  const copyBtn = document.createElement("button");
-  copyBtn.type = "button";
-  copyBtn.className = "btn-mini";
-  copyBtn.textContent = "复制";
-  copyBtn.onclick = async () => {
-    try {
-      await navigator.clipboard.writeText(item.content);
-      copyBtn.textContent = "已复制";
-      setTimeout(() => (copyBtn.textContent = "复制"), 1200);
-    } catch {
-      setNotice("无法写入系统剪贴板", "error");
-    }
-  };
-
+  // Keep shortcut code input as the first <input> in createClipRow for DOM/test consistency
   const code = document.createElement("input");
   code.className = "clip-code-input";
   code.placeholder = "简码";
   code.setAttribute("aria-label", "置顶简码");
   code.value = item.shortcut_code || "";
   code.spellcheck = false;
+
+  const selectBox = document.createElement("input");
+  selectBox.type = "checkbox";
+  selectBox.className = "clip-select-box";
+  selectBox.checked = isSelected;
+  const selectPreview = isImage
+    ? media.source_name || "图片"
+    : String(item.content || "").trim().slice(0, 24) || "剪贴板条目";
+  selectBox.setAttribute("aria-label", `选择剪贴板条目：${selectPreview}`);
+  selectBox.onclick = e => {
+    e?.stopPropagation?.();
+  };
+  selectBox.onchange = e => {
+    e?.stopPropagation?.();
+    if (selectBox.checked) {
+      if (!selectedClipIds.includes(item.id)) {
+        if (selectedClipIds.length >= CLIP_MERGE_MAX_ITEMS) {
+          selectBox.checked = false;
+          row.classList.toggle("is-selected", false);
+          setNotice(`最多同时选择 ${CLIP_MERGE_MAX_ITEMS} 项进行合并复制`, "error");
+          return;
+        }
+        selectedClipIds.push(item.id);
+      }
+    } else {
+      selectedClipIds = selectedClipIds.filter(id => id !== item.id);
+    }
+    row.classList.toggle("is-selected", selectBox.checked);
+    syncClipMergeBar();
+  };
 
   const pinBtn = document.createElement("button");
   pinBtn.type = "button";
@@ -772,64 +1428,353 @@ function createClipRow(item) {
       setNotice(item.pinned ? "已更新简码" : "已置顶收藏", "ok");
     });
 
-  const splitBtn = document.createElement("button");
-  splitBtn.type = "button";
-  splitBtn.className = "btn-mini";
-  splitBtn.textContent = "分词";
-  let tokenDrawer = null;
-  splitBtn.onclick = () => {
-    if (tokenDrawer) {
-      tokenDrawer.remove();
-      tokenDrawer = null;
-      splitBtn.textContent = "分词";
+  let groupEditor = null;
+  const groupBtn = document.createElement("button");
+  groupBtn.type = "button";
+  groupBtn.className = "btn-mini";
+  groupBtn.textContent = "分组";
+  groupBtn.onclick = () => {
+    if (groupEditor) {
+      if (typeof groupEditor.remove === "function") groupEditor.remove();
+      groupEditor = null;
       return;
     }
-    const tokens = tokenizeClipboardText(item.content);
-    if (!tokens.length) return;
-    tokenDrawer = document.createElement("div");
-    tokenDrawer.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;align-items:center;";
-    const picked = new Set();
-    const copyPickedBtn = document.createElement("button");
-    copyPickedBtn.type = "button";
-    copyPickedBtn.className = "btn-mini";
-    copyPickedBtn.textContent = "复制选中 (0)";
-    copyPickedBtn.disabled = true;
-    copyPickedBtn.onclick = async () => {
-      const joined = tokens.filter((_, i) => picked.has(i)).join("");
-      if (!joined) return;
+    groupEditor = document.createElement("div");
+    groupEditor.className = "clip-group-editor";
+    const rowEl = document.createElement("div");
+    rowEl.className = "clip-group-row";
+    const groupInput = document.createElement("input");
+    groupInput.className = "clip-group-input";
+    groupInput.placeholder = "输入分组名（留空清除）";
+    groupInput.setAttribute("aria-label", "剪贴板分组名称");
+    groupInput.value = item.group || "";
+
+    const saveGroupBtn = document.createElement("button");
+    saveGroupBtn.type = "button";
+    saveGroupBtn.className = "btn-mini";
+    saveGroupBtn.textContent = "保存分组";
+    saveGroupBtn.onclick = () =>
+      run(async () => {
+        const nextGroup = groupInput.value.trim();
+        if ([...nextGroup].length > 32) {
+          setNotice("分组名称不能超过 32 个字符", "error");
+          groupInput.focus();
+          return;
+        }
+        const r = await api("clipboard-set-group", {
+          id: item.id,
+          group: nextGroup || null,
+        });
+        clipboardEntries = r.ring || [];
+        renderClipboard();
+        setNotice(nextGroup ? `已归入分组「${nextGroup}」` : "已清除分组", "ok");
+      });
+
+    const cancelGroupBtn = document.createElement("button");
+    cancelGroupBtn.type = "button";
+    cancelGroupBtn.className = "btn-mini";
+    cancelGroupBtn.textContent = "取消";
+    cancelGroupBtn.onclick = () => {
+      if (groupEditor && typeof groupEditor.remove === "function") groupEditor.remove();
+      groupEditor = null;
+    };
+
+    rowEl.append(groupInput, saveGroupBtn, cancelGroupBtn);
+    groupEditor.append(rowEl);
+    body.append(groupEditor);
+    groupInput.focus();
+  };
+
+  if (isImage) {
+    if (media.blob_path) {
+      const copyImgBtn = document.createElement("button");
+      copyImgBtn.type = "button";
+      copyImgBtn.className = "btn-mini";
+      copyImgBtn.textContent = "复制到剪贴板";
+      copyImgBtn.onclick = () =>
+        run(async () => {
+          await api("clipboard-promote", { id: item.id });
+          setNotice("已复制图片到系统剪贴板", "ok");
+        });
+
+      const ocrBtn = document.createElement("button");
+      ocrBtn.type = "button";
+      ocrBtn.className = "btn-mini";
+      ocrBtn.dataset.clipOcrId = item.id;
+      const ocrRunning = clipOcrInFlight.has(item.id);
+      ocrBtn.textContent = ocrRunning ? "识字中…" : "OCR 识字";
+      ocrBtn.disabled = ocrRunning;
+      ocrBtn.onclick = () => runClipboardOcr(item, ocrBtn);
+
+      const saveAsBtn = document.createElement("button");
+      saveAsBtn.type = "button";
+      saveAsBtn.className = "btn-mini";
+      saveAsBtn.textContent = "另存为";
+      saveAsBtn.onclick = () =>
+        run(async () => {
+          const res = await invoke("save_clipboard_image_as", {
+            sha256: media.sha256,
+            defaultName: media.source_name || null,
+          });
+          if (res?.saved) setNotice(`已保存图片至 ${res.path}`, "ok");
+          else setNotice("");
+        });
+      actions.append(copyImgBtn, ocrBtn, saveAsBtn);
+    } else {
+      const fetchBtn = document.createElement("button");
+      fetchBtn.type = "button";
+      fetchBtn.className = "btn-mini";
+      fetchBtn.textContent = "下载原图";
+      fetchBtn.onclick = () =>
+        run(async () => {
+          const r = await api("clipboard-fetch-blob", { sha256: media.sha256 });
+          item.media = {
+            ...media,
+            blob_path: r?.blob_path || media.blob_path,
+            thumb_path: r?.thumb_path || media.thumb_path,
+          };
+          if (typeof loadClipboardMediaStats === "function") {
+            await loadClipboardMediaStats();
+          }
+          renderClipboard();
+          setNotice("已下载原图到本地", "ok");
+        });
+      actions.append(fetchBtn);
+    }
+    if (hasOcrText) {
+      const copyOcrBtn = document.createElement("button");
+      copyOcrBtn.type = "button";
+      copyOcrBtn.className = "btn-mini";
+      copyOcrBtn.textContent = "复制识字";
+      copyOcrBtn.onclick = () => copyClipboardPlainText(ocrText, "已复制识字文本");
+      actions.append(copyOcrBtn);
+    }
+    actions.append(groupBtn, code, pinBtn);
+  } else {
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "btn-mini";
+    copyBtn.textContent = "复制";
+    copyBtn.onclick = async () => {
+      let promoted = false;
       try {
-        await navigator.clipboard.writeText(joined);
-        setNotice(`已复制 ${joined.length} 字符片段`, "ok");
+        await api("clipboard-promote", { id: item.id });
+        promoted = true;
       } catch {
+        // Fallback to browser clipboard below
+      }
+      let copied = promoted && !(isHtml && clipboardPaused);
+      if (isHtml) {
+        if (clipboardPaused || !promoted) {
+          let browserWritten = false;
+          const htmlText = typeof item.html_content === "string" ? item.html_content : "";
+          const plainText = String(item.content || "");
+          if (
+            htmlText &&
+            typeof ClipboardItem === "function" &&
+            typeof Blob === "function" &&
+            typeof navigator !== "undefined" &&
+            typeof navigator.clipboard?.write === "function"
+          ) {
+            try {
+              await navigator.clipboard.write([
+                new ClipboardItem({
+                  "text/html": new Blob([htmlText], { type: "text/html" }),
+                  "text/plain": new Blob([plainText], { type: "text/plain" }),
+                }),
+              ]);
+              browserWritten = true;
+            } catch {
+              // Fall back to plain-text writeText below
+            }
+          }
+          if (
+            !browserWritten &&
+            typeof navigator !== "undefined" &&
+            typeof navigator.clipboard?.writeText === "function"
+          ) {
+            try {
+              await navigator.clipboard.writeText(plainText);
+              browserWritten = true;
+            } catch {
+              // Handled below
+            }
+          }
+          copied = browserWritten;
+        }
+      } else {
+        try {
+          if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(item.content);
+            copied = true;
+          }
+        } catch {
+          // Ignore if promote already succeeded
+        }
+      }
+      if (copied) {
+        copyBtn.textContent = "已复制";
+        setTimeout(() => (copyBtn.textContent = "复制"), 1200);
+      } else {
         setNotice("无法写入系统剪贴板", "error");
       }
     };
-    tokens.forEach((tok, idx) => {
-      const chip = document.createElement("button");
-      chip.type = "button";
-      chip.className = "btn-mini";
-      chip.textContent = tok;
-      chip.onclick = () => {
-        if (picked.has(idx)) {
-          picked.delete(idx);
-          chip.style.fontWeight = "";
-          chip.style.outline = "";
-        } else {
-          picked.add(idx);
-          chip.style.fontWeight = "600";
-          chip.style.outline = "1.5px solid var(--accent, #0ea5e9)";
-        }
-        copyPickedBtn.textContent = `复制选中 (${picked.size})`;
-        copyPickedBtn.disabled = picked.size === 0;
-      };
-      tokenDrawer.append(chip);
-    });
-    tokenDrawer.append(copyPickedBtn);
-    body.append(tokenDrawer);
-    splitBtn.textContent = "收起";
-  };
 
-  actions.append(copyBtn, splitBtn, code, pinBtn);
+    let copyPlainBtn = null;
+    if (isHtml) {
+      copyPlainBtn = document.createElement("button");
+      copyPlainBtn.type = "button";
+      copyPlainBtn.className = "btn-mini";
+      copyPlainBtn.textContent = "复制纯文本";
+      copyPlainBtn.onclick = async () => {
+        try {
+          await api("clipboard-promote", { id: item.id, as_plain_text: true });
+          if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(String(item.content || ""));
+          }
+          setNotice("已复制纯文本", "ok");
+        } catch (err) {
+          setNotice(err?.message || String(err) || "无法写入系统剪贴板", "error");
+        }
+      };
+    }
+
+    const splitBtn = document.createElement("button");
+    splitBtn.type = "button";
+    splitBtn.className = "btn-mini";
+    splitBtn.textContent = "分词";
+    let tokenDrawer = null;
+    splitBtn.onclick = () => {
+      if (tokenDrawer) {
+        tokenDrawer.remove();
+        tokenDrawer = null;
+        splitBtn.textContent = "分词";
+        return;
+      }
+      const tokens = tokenizeClipboardText(item.content);
+      if (!tokens.length) return;
+      tokenDrawer = document.createElement("div");
+      tokenDrawer.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;align-items:center;";
+      const picked = new Set();
+      const copyPickedBtn = document.createElement("button");
+      copyPickedBtn.type = "button";
+      copyPickedBtn.className = "btn-mini";
+      copyPickedBtn.textContent = "复制选中 (0)";
+      copyPickedBtn.disabled = true;
+      copyPickedBtn.onclick = async () => {
+        const joined = tokens.filter((_, i) => picked.has(i)).join("");
+        if (!joined) return;
+        try {
+          await navigator.clipboard.writeText(joined);
+          setNotice(`已复制 ${joined.length} 字符片段`, "ok");
+        } catch {
+          setNotice("无法写入系统剪贴板", "error");
+        }
+      };
+      tokens.forEach((tok, idx) => {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "btn-mini";
+        chip.textContent = tok;
+        chip.onclick = () => {
+          if (picked.has(idx)) {
+            picked.delete(idx);
+            chip.style.fontWeight = "";
+            chip.style.outline = "";
+          } else {
+            picked.add(idx);
+            chip.style.fontWeight = "600";
+            chip.style.outline = "1.5px solid var(--accent, #0ea5e9)";
+          }
+          copyPickedBtn.textContent = `复制选中 (${picked.size})`;
+          copyPickedBtn.disabled = picked.size === 0;
+        };
+        tokenDrawer.append(chip);
+      });
+      tokenDrawer.append(copyPickedBtn);
+      body.append(tokenDrawer);
+      splitBtn.textContent = "收起";
+    };
+
+    let editBox = null;
+    const openEditBox = (draftText, { focus = true } = {}) => {
+      editBox = document.createElement("div");
+      editBox.className = "clip-inline-editor";
+      const area = document.createElement("textarea");
+      area.className = "clip-edit-area";
+      area.dataset.clipEditId = item.id;
+      area.setAttribute("aria-label", "编辑剪贴板文本");
+      area.value = draftText;
+      area.oninput = () => {
+        clipEditDrafts.set(item.id, area.value);
+      };
+      const bar = document.createElement("div");
+      bar.className = "btn-cluster";
+      const saveEditBtn = document.createElement("button");
+      saveEditBtn.type = "button";
+      saveEditBtn.className = "btn-mini";
+      saveEditBtn.textContent = "保存编辑";
+      saveEditBtn.onclick = () =>
+        run(async () => {
+          if (!String(area.value || "").trim()) {
+            setNotice("剪贴板文本不能为空", "error");
+            area.focus();
+            return;
+          }
+          const r = await api("clipboard-edit", {
+            id: item.id,
+            content: area.value,
+          });
+          clipEditDrafts.delete(item.id);
+          clipboardEntries = r.ring || [];
+          renderClipboard();
+          setNotice("已保存剪贴板编辑", "ok");
+        });
+      const cancelEditBtn = document.createElement("button");
+      cancelEditBtn.type = "button";
+      cancelEditBtn.className = "btn-mini";
+      cancelEditBtn.textContent = "取消";
+      cancelEditBtn.onclick = () => {
+        clipEditDrafts.delete(item.id);
+        if (editBox && typeof editBox.remove === "function") editBox.remove();
+        editBox = null;
+      };
+      bar.append(saveEditBtn, cancelEditBtn);
+      editBox.append(area, bar);
+      body.append(editBox);
+      if (pendingEditFocus?.id === item.id) {
+        restoredEditArea = area;
+      } else if (focus) {
+        area.focus();
+      }
+    };
+
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "btn-mini";
+    editBtn.textContent = "编辑";
+    editBtn.onclick = () => {
+      if (editBox) {
+        clipEditDrafts.delete(item.id);
+        if (typeof editBox.remove === "function") editBox.remove();
+        editBox = null;
+        return;
+      }
+      const initial = clipEditDrafts.has(item.id) ? clipEditDrafts.get(item.id) : item.content || "";
+      clipEditDrafts.set(item.id, initial);
+      openEditBox(initial, { focus: true });
+    };
+
+    if (clipEditDrafts.has(item.id)) {
+      openEditBox(clipEditDrafts.get(item.id), { focus: false });
+    }
+
+    if (copyPlainBtn) {
+      actions.append(copyBtn, copyPlainBtn, splitBtn, editBtn, groupBtn, code, pinBtn);
+    } else {
+      actions.append(copyBtn, splitBtn, editBtn, groupBtn, code, pinBtn);
+    }
+  }
 
   if (item.pinned) {
     const unpinBtn = document.createElement("button");
@@ -846,28 +1791,138 @@ function createClipRow(item) {
     actions.append(unpinBtn);
   }
 
-  row.append(body, actions);
+  const deleteBtn = document.createElement("button");
+  deleteBtn.type = "button";
+  deleteBtn.className = "btn-mini is-danger";
+  deleteBtn.textContent = "删除";
+  deleteBtn.onclick = () =>
+    run(async () => {
+      const r = await api("clipboard-delete", { id: item.id });
+      clipEditDrafts.delete(item.id);
+      clipboardEntries = r.ring || [];
+      if (typeof lightboxItem !== "undefined" && lightboxItem?.id === item.id && typeof closeImageLightbox === "function") {
+        closeImageLightbox();
+      }
+      if (isImage && typeof loadClipboardMediaStats === "function") {
+        await loadClipboardMediaStats();
+      }
+      renderClipboard();
+      setNotice("已删除该条剪贴板记录", "ok");
+    });
+  actions.append(deleteBtn);
+
+  row.append(selectBox, body, actions);
   return row;
 }
 
 function renderClipboard() {
-  const q = ($("#clip-search").value || "").trim().toLowerCase();
-  const filtered = clipboardEntries.filter(
-    item =>
-      !q ||
-      item.content.toLowerCase().includes(q) ||
-      (item.shortcut_code || "").toLowerCase().includes(q)
+  const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+  const activeEditId = activeEl?.dataset?.clipEditId;
+  if (activeEditId && clipEditDrafts.has(activeEditId)) {
+    if (typeof activeEl.value === "string") {
+      clipEditDrafts.set(activeEditId, activeEl.value);
+    }
+    pendingEditFocus = {
+      id: activeEditId,
+      start: typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null,
+      end: typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null,
+      direction: typeof activeEl.selectionDirection === "string" ? activeEl.selectionDirection : undefined,
+    };
+  } else {
+    pendingEditFocus = null;
+  }
+  restoredEditArea = null;
+
+  pruneSelectedClipIds();
+  syncClipMergeBar();
+  const q = ($("#clip-search")?.value || "").trim();
+  const groups = [...new Set(clipboardEntries.map(e => (e.group || "").trim()).filter(Boolean))].sort();
+  if (clipGroupFilter && !groups.includes(clipGroupFilter)) {
+    clipGroupFilter = "";
+  }
+
+  all("[data-clip-filter]").forEach(btn => {
+    const active = btn.dataset.clipFilter === clipFilter;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-pressed", String(active));
+  });
+
+  const groupBar = $("#clip-group-filters");
+  if (groupBar) {
+    groupBar.hidden = groups.length === 0;
+    groupBar.replaceChildren();
+    if (groups.length > 0) {
+      const allGroupBtn = document.createElement("button");
+      allGroupBtn.type = "button";
+      allGroupBtn.className = `chip-btn${clipGroupFilter === "" ? " is-active" : ""}`;
+      allGroupBtn.dataset.clipGroup = "";
+      allGroupBtn.textContent = "全部分组";
+      allGroupBtn.setAttribute("aria-pressed", String(clipGroupFilter === ""));
+      allGroupBtn.onclick = () => {
+        clipGroupFilter = "";
+        renderClipboard();
+      };
+      groupBar.append(allGroupBtn);
+      for (const g of groups) {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        const active = clipGroupFilter === g;
+        chip.className = `chip-btn${active ? " is-active" : ""}`;
+        chip.dataset.clipGroup = g;
+        chip.textContent = g;
+        chip.setAttribute("aria-pressed", String(active));
+        chip.onclick = () => {
+          clipGroupFilter = active ? "" : g;
+          renderClipboard();
+        };
+        groupBar.append(chip);
+      }
+    }
+  }
+
+  const filtered = clipboardEntries.filter(item =>
+    matchesClipFilters(item, q, clipFilter, clipGroupFilter)
   );
   const pinned = filtered.filter(e => e.pinned);
   const recent = filtered.filter(e => !e.pinned);
   const totalPinned = clipboardEntries.filter(e => e.pinned).length;
+  const textCount = clipboardEntries.filter(e => e.kind !== "image").length;
 
-  $("#clip-summary").textContent = `当前 ${clipboardEntries.length} / ${clipboardCapacity} 条 · ${totalPinned} 条置顶收藏（免淘汰）`;
+  const summaryParts = [
+    `文本 ${textCount} 条 · 共 ${clipboardEntries.length} / ${clipboardCapacity} 条（${totalPinned} 条置顶）`,
+  ];
+  if (clipboardMediaStats) {
+    const quotaMb = Math.round((Number(clipboardMediaStats.quota_bytes) || 0) / (1024 * 1024));
+    summaryParts.push(
+      `图片占用 ${formatMib(clipboardMediaStats.total_bytes)} / ${quotaMb} MiB · ${clipboardMediaStats.blob_count || 0} 张`
+    );
+  }
+  if (clipboardPaused) {
+    summaryParts.push("已暂停同步");
+  }
+  $("#clip-summary").textContent = summaryParts.join(" · ");
 
   const pinnedList = $("#entries-pinned");
   const recentList = $("#entries");
   pinnedList.replaceChildren(...pinned.map(createClipRow));
   recentList.replaceChildren(...recent.map(createClipRow));
+
+  if (restoredEditArea && pendingEditFocus) {
+    restoredEditArea.focus();
+    if (
+      pendingEditFocus.start !== null &&
+      pendingEditFocus.end !== null &&
+      typeof restoredEditArea.setSelectionRange === "function"
+    ) {
+      restoredEditArea.setSelectionRange(
+        pendingEditFocus.start,
+        pendingEditFocus.end,
+        pendingEditFocus.direction
+      );
+    }
+  }
+  pendingEditFocus = null;
+  restoredEditArea = null;
 
   $("#pinned-count").textContent = String(pinned.length);
   $("#recent-count").textContent = String(recent.length);
@@ -876,11 +1931,50 @@ function renderClipboard() {
   $("#entries-empty").hidden = filtered.length > 0;
   $("#entries-empty").textContent =
     clipboardEntries.length === 0
-      ? "暂无剪贴板记录，复制文本后将自动出现在这里"
+      ? "暂无剪贴板记录，复制文本或图片后将自动出现在这里"
       : "没有匹配的剪贴板记录";
 }
 
+all("[data-clip-filter]").forEach(btn => {
+  btn.onclick = () => {
+    clipFilter = btn.dataset.clipFilter || "all";
+    renderClipboard();
+  };
+});
+
 $("#clip-search").oninput = renderClipboard;
+
+$("#btn-clip-merge-clear")?.addEventListener("click", () => {
+  selectedClipIds = [];
+  renderClipboard();
+});
+
+$("#btn-clip-merge-copy")?.addEventListener("click", () =>
+  run(async () => {
+    pruneSelectedClipIds();
+    if (selectedClipIds.length < 2) {
+      syncClipMergeBar();
+      return;
+    }
+    const ids = [...selectedClipIds];
+    try {
+      const r = await api("clipboard-merge-paste", { ids, separator: "\n" });
+      const mergedText = typeof r?.text === "string" ? r.text : "";
+      if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+        setNotice("当前环境无法写入系统剪贴板", "error");
+        return;
+      }
+      await navigator.clipboard.writeText(mergedText);
+      const count = Number(r?.count ?? ids.length);
+      const submitted = new Set(ids);
+      selectedClipIds = selectedClipIds.filter(id => !submitted.has(id));
+      renderClipboard();
+      setNotice(`已合并复制 ${count} 项`, "ok");
+    } catch (err) {
+      setNotice(err?.message || String(err), "error");
+    }
+  })
+);
 
 // ================= ACTIONS =================
 function renderHabitStats(stats) {
@@ -1154,6 +2248,9 @@ all("[data-action]").forEach(b => {
           setNotice(`已从云端恢复 ${data.snapshots_applied} 项数据`, "ok");
         }
       } else if (cmd === "clipboard-clear-unpinned") {
+        if (typeof loadClipboardMediaStats === "function") {
+          await loadClipboardMediaStats();
+        }
         setNotice("已清空未置顶剪贴板记录", "ok");
       } else if (cmd === "relay-discover") {
         setNotice(data.length ? `已发现 ${data.length} 台设备` : "已开启接收，尚未发现周边设备", "ok");
@@ -1278,6 +2375,7 @@ updateCount();
 syncWorkbenchActions();
 
 $("#privacy-apps-input")?.addEventListener("input", () => markDirty("privacy_apps"));
+$("#clip-excluded-apps-input")?.addEventListener("input", () => markDirty("clipboard_excluded_apps"));
 
 function tokenizeForDiff(text) {
   return String(text || "").match(/[A-Za-z0-9_]+|\s+|[\u3400-\u9fff]|./gu) || [];
@@ -2515,6 +3613,14 @@ if (invoke) {
     candidate_font_px: 16,
     theme: "system",
     clipboard_ring_capacity: 50,
+    clipboard_media_quota_mb: 200,
+    clipboard_media_ttl_days: 14,
+    clipboard_cloud_image_max_mb: 10,
+    clipboard_lan_friends: [],
+    clipboard_paused: false,
+    clipboard_respect_sensitive: false,
+    clipboard_excluded_apps: [],
+    localsend_port: 53317,
     pure_offline: false,
     shortcut_actions: [
       { id: "toggle_language", label: "切换中英文" },

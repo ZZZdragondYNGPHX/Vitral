@@ -539,6 +539,58 @@ impl KoofrDavClient {
         }
     }
 
+    fn read_bytes_opt_bounded(
+        &self,
+        rel_path: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, VitralError> {
+        let rel = validate_rel_path(rel_path, false)?;
+        let mut url = reqwest::Url::parse(self.cfg.endpoint.trim())
+            .map_err(|e| VitralError::InvalidArgument(e.to_string()))?;
+        url.path_segments_mut()
+            .map_err(|_| VitralError::InvalidArgument("invalid WebDAV endpoint".into()))?
+            .pop_if_empty()
+            .extend(self.clean_root.split('/'))
+            .extend(rel.split('/'));
+        let client = dav_http_client(true)?;
+        let mut request = client.get(url);
+        if let Some(user) = self.cfg.username.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            request = request.basic_auth(user, self.cfg.password.as_deref()
+                .map(|s| s.trim_matches(['\r', '\n'])).filter(|s| !s.is_empty()));
+        }
+        run_on_blocking_network_thread(|| {
+            network_runtime()?.block_on(send_http(
+                &self.guard,
+                "read bounded clipboard blob",
+                async {
+                    let response = request.send().await.map_err(dav_http_error)?;
+                    if response.status() == reqwest::StatusCode::NOT_FOUND {
+                        return Ok(None);
+                    }
+                    let mut response = response.error_for_status().map_err(dav_http_error)?;
+                    if response
+                        .content_length()
+                        .is_some_and(|len| len > max_bytes as u64)
+                    {
+                        return Err(VitralError::InvalidArgument(
+                            "clipboard blob ciphertext exceeds size limit".into(),
+                        ));
+                    }
+                    let mut data = Vec::with_capacity(max_bytes);
+                    while let Some(chunk) = response.chunk().await.map_err(dav_http_error)? {
+                        if chunk.len() > max_bytes - data.len() {
+                            return Err(VitralError::InvalidArgument(
+                                "clipboard blob ciphertext exceeds size limit".into(),
+                            ));
+                        }
+                        data.extend_from_slice(&chunk);
+                    }
+                    Ok(Some(data))
+                },
+            ))
+        })
+    }
+
     pub fn read_bytes(&self, rel_path: &str) -> Result<Vec<u8>, VitralError> {
         self.guard.require_online("dav_read")?;
         let rel = validate_rel_path(rel_path, false)?;
@@ -698,15 +750,32 @@ pub fn upload_profile_config(
     client.write_bytes("profile/config.json.enc", &encrypted)
 }
 
-fn read_clipboard_ring(client: &KoofrDavClient, key: Option<&str>) -> Result<Option<Vec<ClipboardEntry>>, VitralError> {
-    client.read_bytes_opt("clipboard/history_ring.jsonl.enc")?.map(|enc| {
-        decode_clipboard_ring_jsonl(&decrypt_envelope(&enc,key)?)
-    }).transpose()
+fn decode_valid_clipboard_ring(data: &[u8]) -> Result<Vec<ClipboardEntry>, VitralError> {
+    let entries = decode_clipboard_ring_jsonl(data)?;
+    for entry in &entries {
+        entry.validate_shape().map_err(|error| {
+            VitralError::Integrity(format!("invalid cloud clipboard entry: {error}"))
+        })?;
+    }
+    Ok(entries)
 }
 
-pub fn download_clipboard_ring(guard:&OfflineGuard,cfg:&DavConfig)->Result<Option<Vec<ClipboardEntry>>,VitralError>{
-    let client=KoofrDavClient::connect(guard,cfg)?;
-    read_clipboard_ring(&client,cfg.sync_key.as_deref())
+fn read_clipboard_ring(
+    client: &KoofrDavClient,
+    key: Option<&str>,
+) -> Result<Option<Vec<ClipboardEntry>>, VitralError> {
+    client
+        .read_bytes_opt("clipboard/history_ring.jsonl.enc")?
+        .map(|enc| decode_valid_clipboard_ring(&decrypt_envelope(&enc, key)?))
+        .transpose()
+}
+
+pub fn download_clipboard_ring(
+    guard: &OfflineGuard,
+    cfg: &DavConfig,
+) -> Result<Option<Vec<ClipboardEntry>>, VitralError> {
+    let client = KoofrDavClient::connect(guard, cfg)?;
+    read_clipboard_ring(&client, cfg.sync_key.as_deref())
 }
 
 /// OpenDAL's WebDAV writer doesn't expose If-Match. Use the same HTTP/TLS
@@ -717,6 +786,7 @@ pub(crate) fn merge_clipboard_ring(
     changes: &crate::clip::RingChanges,
     local: &[ClipboardEntry],
     capacity: usize,
+    fresh_image_ids: &std::collections::BTreeSet<String>,
 ) -> Result<Vec<ClipboardEntry>, VitralError> {
     let dav = KoofrDavClient::connect(guard, cfg)?;
     let mut url = reqwest::Url::parse(&cfg.endpoint)
@@ -758,13 +828,20 @@ pub(crate) fn merge_clipboard_ring(
                 .await?;
                 let missing = enc.is_none();
                 let cloud = match enc {
-                    Some(enc) => decode_clipboard_ring_jsonl(&decrypt_envelope(
+                    Some(enc) => decode_valid_clipboard_ring(&decrypt_envelope(
                         &enc,
                         cfg.sync_key.as_deref(),
                     )?)?,
-                    None => local.to_vec(),
+                    None => local
+                        .iter()
+                        .filter(|entry| entry.kind != crate::clip::ClipboardKind::Image)
+                        .cloned()
+                        .collect(),
                 };
-                let merged = changes.merge(cloud, local, capacity);
+                let merged = changes.merge(cloud, local, capacity, fresh_image_ids);
+                for entry in &merged {
+                    entry.validate_shape()?;
+                }
                 let data = encrypt_envelope(
                     &encode_clipboard_ring_jsonl(&merged)?,
                     cfg.sync_key.as_deref(),
@@ -772,8 +849,15 @@ pub(crate) fn merge_clipboard_ring(
                 let mut put = request(reqwest::Method::PUT);
                 if missing {
                     put = put.header(reqwest::header::IF_NONE_MATCH, "*");
-                } else if let Some(tag) = tag {
-                    put = put.header(reqwest::header::IF_MATCH, tag);
+                } else {
+                    put = put.header(
+                        reqwest::header::IF_MATCH,
+                        tag.ok_or_else(|| {
+                            VitralError::Io(
+                                "WebDAV clipboard history response is missing ETag".into(),
+                            )
+                        })?,
+                    );
                 }
                 let result = send_http(guard, "write clipboard revision", async {
                     put.body(data).send().await.map_err(dav_http_error)
@@ -805,11 +889,22 @@ pub(crate) fn merge_clipboard_ring(
 }
 
 /// The latest copy survives history trimming and device-local suggestion dismissal.
+#[cfg(test)]
 pub(crate) fn sync_current_copy(
     guard: &OfflineGuard,
     cfg: &DavConfig,
     local: Option<&ClipboardEntry>,
     known_etag: Option<&str>,
+) -> Result<CurrentCopySync, VitralError> {
+    sync_current_copy_with_upload(guard, cfg, local, known_etag, |_| Ok(()))
+}
+
+pub(crate) fn sync_current_copy_with_upload(
+    guard: &OfflineGuard,
+    cfg: &DavConfig,
+    local: Option<&ClipboardEntry>,
+    known_etag: Option<&str>,
+    before_publish: impl Fn(&mut ClipboardEntry) -> Result<(), VitralError> + Sync,
 ) -> Result<CurrentCopySync, VitralError> {
     guard.require_online("synchronize current clipboard")?;
     let root = validate_clean_root(cfg.root.as_deref())?;
@@ -839,7 +934,7 @@ pub(crate) fn sync_current_copy(
         for attempt in 0..4 {
             let outcome = network_runtime()?.block_on(async {
                 let mut get = request(reqwest::Method::GET);
-                let conditional = known_etag.filter(|_| attempt == 0 && local.is_some());
+                let conditional = known_etag.filter(|_| attempt == 0);
                 if let Some(tag) = conditional {
                     get = get.header(reqwest::header::IF_NONE_MATCH, tag);
                 }
@@ -862,10 +957,10 @@ pub(crate) fn sync_current_copy(
                     let tag = conditional.ok_or_else(|| {
                         VitralError::Io("unexpected WebDAV 304 without a clipboard ETag".into())
                     })?;
-                    return Ok(CurrentCopyOutcome::Synced(CurrentCopySync {
+                    return Ok(CurrentCopyOutcome::Synced(Box::new(CurrentCopySync {
                         entry: None,
                         etag: Some(tag.to_owned()),
-                    }));
+                    })));
                 }
                 let missing = status == reqwest::StatusCode::NOT_FOUND;
                 let cloud = data
@@ -886,12 +981,14 @@ pub(crate) fn sync_current_copy(
                         local
                     }
                     _ => {
-                        return Ok(CurrentCopyOutcome::Synced(CurrentCopySync {
+                        return Ok(CurrentCopyOutcome::Synced(Box::new(CurrentCopySync {
                             entry: cloud,
                             etag: tag.and_then(|tag| tag.to_str().ok().map(str::to_owned)),
-                        }))
+                        })))
                     }
                 };
+                let mut local = local.clone();
+                before_publish(&mut local)?;
                 let mut put = request(reqwest::Method::PUT);
                 if missing {
                     put = put.header(reqwest::header::IF_NONE_MATCH, "*");
@@ -906,7 +1003,7 @@ pub(crate) fn sync_current_copy(
                     );
                 }
                 let data =
-                    serde_json::to_vec(local).map_err(|e| VitralError::Parse(e.to_string()))?;
+                    serde_json::to_vec(&local).map_err(|e| VitralError::Parse(e.to_string()))?;
                 let put = put.body(encrypt_envelope(&data, cfg.sync_key.as_deref())?);
                 send_http(guard, "write current clipboard", async {
                     let response = put.send().await.map_err(dav_http_error)?;
@@ -926,17 +1023,19 @@ pub(crate) fn sync_current_copy(
                                 .map(str::to_owned);
                             // Finish reading the reply so the connection can return to the pool.
                             let _ = response.bytes().await;
-                            Ok::<_, VitralError>(CurrentCopyOutcome::Synced(CurrentCopySync {
-                                entry: Some(local.clone()),
-                                etag,
-                            }))
+                            Ok::<_, VitralError>(CurrentCopyOutcome::Synced(Box::new(
+                                CurrentCopySync {
+                                    entry: Some(local.clone()),
+                                    etag,
+                                },
+                            )))
                         }
                     }
                 })
                 .await
             })?;
             match outcome {
-                CurrentCopyOutcome::Synced(state) => return Ok(state),
+                CurrentCopyOutcome::Synced(state) => return Ok(*state),
                 CurrentCopyOutcome::Retry => {}
                 CurrentCopyOutcome::CreateCollection => {
                     KoofrDavClient::connect(guard, cfg)?.ensure_collections("clipboard")?;
@@ -955,9 +1054,135 @@ pub(crate) struct CurrentCopySync {
 }
 
 enum CurrentCopyOutcome {
-    Synced(CurrentCopySync),
+    Synced(Box<CurrentCopySync>),
     Retry,
     CreateCollection,
+}
+
+fn clipboard_blob_path(cloud_blob: &str) -> Result<String, VitralError> {
+    if !crate::clip_media::is_valid_cloud_blob(cloud_blob) {
+        return Err(VitralError::InvalidArgument("invalid image SHA-256".into()));
+    }
+    Ok(format!("clipboard/blobs/{cloud_blob}.enc"))
+}
+
+pub fn upload_clipboard_blob(
+    guard: &OfflineGuard,
+    cfg: &DavConfig,
+    cloud_blob: &str,
+    png_bytes: &[u8],
+) -> Result<(), VitralError> {
+    let path = clipboard_blob_path(cloud_blob)?;
+    if png_bytes.len() > crate::clip_media::MAX_CLIPBOARD_IMAGE_BYTES
+        || Some(sha256_hex(png_bytes).as_str()) != cloud_blob.split('_').next()
+    {
+        return Err(VitralError::Integrity(
+            "clipboard blob SHA-256 mismatch or oversized blob".into(),
+        ));
+    }
+    let client = KoofrDavClient::connect(guard, cfg)?;
+    client.write_bytes(
+        &path,
+        &encrypt_envelope(png_bytes, cfg.sync_key.as_deref())?,
+    )
+}
+
+pub fn download_clipboard_blob(
+    guard: &OfflineGuard,
+    cfg: &DavConfig,
+    sha256: &str,
+    cloud_blob: Option<&str>,
+    expected_byte_len: Option<u64>,
+    max_plain_bytes: usize,
+) -> Result<Option<Vec<u8>>, VitralError> {
+    if !crate::clip_media::is_valid_sha256(sha256) {
+        return Err(VitralError::InvalidArgument("invalid image SHA-256".into()));
+    }
+    let name = cloud_blob.unwrap_or(sha256);
+    let path = clipboard_blob_path(name)?;
+    if name.split('_').next() != Some(sha256) {
+        return Err(VitralError::InvalidArgument(
+            "cloud object does not match image SHA-256".into(),
+        ));
+    }
+    let max_plain_bytes = max_plain_bytes.min(crate::clip_media::MAX_CLIPBOARD_IMAGE_BYTES);
+    if max_plain_bytes == 0 || expected_byte_len.is_some_and(|len| len > max_plain_bytes as u64) {
+        return Err(VitralError::InvalidArgument(
+            "clipboard image exceeds receive limit".into(),
+        ));
+    }
+    let client = KoofrDavClient::connect(guard, cfg)?;
+    client
+        .read_bytes_opt_bounded(&path, max_plain_bytes + 5 + 24 + 16)?
+        .map(|bytes| {
+            let png = decrypt_envelope(&bytes, cfg.sync_key.as_deref())?;
+            if png.len() > max_plain_bytes
+                || expected_byte_len.is_some_and(|len| png.len() as u64 != len)
+                || sha256_hex(&png) != sha256
+            {
+                return Err(VitralError::Integrity(
+                    "clipboard blob SHA-256 mismatch or oversized blob".into(),
+                ));
+            }
+            Ok(png)
+        })
+        .transpose()
+}
+
+pub fn gc_clipboard_blobs(
+    guard: &OfflineGuard,
+    cfg: &DavConfig,
+    referenced: &std::collections::HashSet<String>,
+) -> Result<(), VitralError> {
+    let client = KoofrDavClient::connect(guard, cfg)?;
+    // Any read/decrypt/parse failure aborts before the first deletion.
+    let cloud_ring = read_clipboard_ring(&client, cfg.sync_key.as_deref())?.unwrap_or_default();
+    let cloud_current = client
+        .read_bytes_opt("clipboard/current.json.enc")?
+        .map(|enc| {
+            serde_json::from_slice::<ClipboardEntry>(&decrypt_envelope(
+                &enc,
+                cfg.sync_key.as_deref(),
+            )?)
+            .map_err(|e| VitralError::Parse(e.to_string()))
+        })
+        .transpose()?;
+    for entry in cloud_ring.iter().chain(cloud_current.iter()) {
+        entry.validate_shape().map_err(|error| {
+            VitralError::Integrity(format!("invalid cloud clipboard entry: {error}"))
+        })?;
+    }
+    let mut referenced = referenced.clone();
+    for media in cloud_ring
+        .iter()
+        .chain(cloud_current.iter())
+        .filter_map(|entry| entry.media.as_ref())
+    {
+        referenced.insert(media.sha256.clone());
+        referenced.insert(media.cloud_object_name()?.to_owned());
+    }
+    for entry in client.list_dir("clipboard/blobs/")? {
+        let path = entry.path().trim_start_matches('/');
+        let Some(sha) = path
+            .strip_prefix("clipboard/blobs/")
+            .and_then(|s| s.strip_suffix(".enc"))
+        else {
+            continue;
+        };
+        if !crate::clip_media::is_valid_cloud_blob(sha)
+            || referenced.contains(sha)
+            || entry.metadata().is_dir()
+        {
+            continue;
+        }
+        let modified = entry.metadata().last_modified().map(SystemTime::from);
+        if let Some(modified) = modified {
+            if modified.elapsed().unwrap_or_default() > Duration::from_secs(86400) {
+                client.delete_file(path)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn upload_clipboard_ring(
@@ -1493,6 +1718,126 @@ mod http_device_tests {
             timestamp_ms: 10,
             pinned: false,
             shortcut_code: None,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn clipboard_history_missing_etag_never_sends_unconditional_put() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let cfg = DavConfig {
+            endpoint: format!("http://{}", server.server_addr()),
+            ..Default::default()
+        };
+        let entry = current_clipboard_entry();
+        let body = encrypt_envelope(
+            &encode_clipboard_ring_jsonl(std::slice::from_ref(&entry)).unwrap(),
+            None,
+        )
+        .unwrap();
+        let worker = std::thread::spawn(move || {
+            let request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.method().as_str(), "GET");
+            request
+                .respond(tiny_http::Response::from_data(body))
+                .unwrap();
+            assert!(
+                server
+                    .recv_timeout(Duration::from_millis(200))
+                    .unwrap()
+                    .is_none(),
+                "must not PUT without ETag"
+            );
+        });
+        let mut changes = crate::clip::RingChanges::default();
+        changes.record(&[], std::slice::from_ref(&entry));
+        let error = merge_clipboard_ring(
+            &OfflineGuard::new(false),
+            &cfg,
+            &changes,
+            &[entry],
+            10,
+            &Default::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, VitralError::Io(ref message) if message == "WebDAV clipboard history response is missing ETag")
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn clipboard_blob_download_bounds_declared_and_streamed_bodies() {
+        use std::io::Read;
+        let limit = crate::clip_media::MAX_CLIPBOARD_IMAGE_BYTES + 4096;
+        for declared_length in [true, false] {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let cfg = DavConfig {
+                endpoint: format!("http://{}", server.server_addr()),
+                username: Some(" user ".into()), password: Some("secret\r\n".into()),
+                ..Default::default()
+            };
+            let worker = std::thread::spawn(move || {
+                let request = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                assert!(request.url().contains("clipboard/blobs/"));
+                assert_eq!(request.headers().iter().find(|header| header.field.equiv("Authorization")).unwrap().value.as_str(),format!("Basic {}",base64_encode(b"user:secret")));
+                let body = std::io::repeat(0).take(limit as u64 + 1024);
+                let response = tiny_http::Response::new(
+                    tiny_http::StatusCode(200),
+                    Vec::new(),
+                    body,
+                    declared_length.then_some(limit + 1024),
+                    None,
+                );
+                let _ = request.respond(response);
+            });
+            let error = download_clipboard_blob(&OfflineGuard::new(false), &cfg, &"a".repeat(64), None, None, crate::clip_media::MAX_CLIPBOARD_IMAGE_BYTES)
+                .unwrap_err();
+            assert!(error.to_string().contains("size limit"), "{error}");
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn clipboard_cloud_gc_aborts_on_metadata_read_error() {
+        for fail_history in [true, false] {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let cfg = DavConfig {
+                endpoint: format!("http://{}", server.server_addr()),
+                ..Default::default()
+            };
+            let worker = std::thread::spawn(move || {
+                let request = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                assert!(request.url().ends_with("clipboard/history_ring.jsonl.enc"));
+                if fail_history {
+                    request.respond(tiny_http::Response::empty(403)).unwrap();
+                } else {
+                    request.respond(tiny_http::Response::empty(404)).unwrap();
+                    let request = server
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap()
+                        .unwrap();
+                    assert!(request.url().ends_with("clipboard/current.json.enc"));
+                    request.respond(tiny_http::Response::empty(403)).unwrap();
+                }
+                assert!(server
+                    .recv_timeout(Duration::from_millis(100))
+                    .unwrap()
+                    .is_none());
+            });
+            assert!(
+                gc_clipboard_blobs(&OfflineGuard::new(false), &cfg, &Default::default()).is_err()
+            );
+            worker.join().unwrap();
         }
     }
 

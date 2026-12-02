@@ -9,6 +9,11 @@
         android:label="@string/app_name"
         android:theme="@style/Theme.Vitral.NoActionBar"
         android:usesCleartextTraffic="true">
+        <provider
+            android:name=".ClipboardFileProvider"
+            android:authorities="${applicationId}.clipboard"
+            android:exported="false"
+            android:grantUriPermissions="true" />
         <activity
             android:name=".SettingsActivity"
             android:exported="true"
@@ -31,6 +36,11 @@
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
             </intent-filter>
         </activity>
         <activity

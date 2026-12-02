@@ -1811,9 +1811,16 @@ impl ITfEditSession_Impl for Edit_Impl {
                 let _ = std::process::Command::new(&ed.host).spawn();
             }
             "clipboard" => {
-                let _ = std::process::Command::new(&ed.host)
-                    .arg("--clipboard")
-                    .spawn();
+                let caret = ed.view.borrow().caret;
+                let shown = ed.pipe.borrow_mut().request_with_timeout(
+                    &ed.host, &ed.id, "show-quick-paste",
+                    &json!({"x": caret.left, "y": caret.bottom}), INTERACTIVE_IPC_TIMEOUT,
+                ).is_ok_and(|reply| reply["ok"] == true);
+                if !shown {
+                    let _ = std::process::Command::new(&ed.host)
+                        .arg("--clipboard")
+                        .spawn();
+                }
             }
             "lookup" | "handwriting" => {
                 ed.call("hw-begin", json!({"mode":if function == "lookup" {"PhoneticLookup"} else {"ContinuousLattice"}}))?;

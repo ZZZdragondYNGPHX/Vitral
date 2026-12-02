@@ -59,9 +59,14 @@ private:
           command == "models-download" || command == "models-refresh-catalog" ||
           command == "ai-inline" || command == "profile-distill" ||
           command == "voice-preview" || command == "voice-stop" ||
-          command == "import-lexicon";
+          command == "import-lexicon" || command == "clipboard-ocr-image";
       if (fullSync || asyncNetworkOrHeavy ||
           command == "clipboard-poll-current" || command == "clipboard-push" ||
+          command == "clipboard-push-image" || command == "clipboard-delete" ||
+          command == "clipboard-edit" || command == "clipboard-set-group" ||
+          command == "clipboard-set-ocr-text" || command == "clipboard-merge-paste" ||
+          command == "clipboard-promote" || command == "clipboard-fetch-blob" ||
+          command == "clipboard-export-image" || command == "clipboard-set-paused" ||
           command == "clipboard-pin" || command == "clipboard-unpin" ||
           command == "clipboard-clear-unpinned" ||
           command == "models-cancel" || command == "models-delete") {
@@ -78,6 +83,7 @@ private:
       }
       if (command == "translate-selection" || command == "polish-selection" ||
           command == "toggle-language" || command == "commit-text" ||
+          command == "forward-paste" ||
           command == "set-preedit") {
         self.present_(command, args);
         return sd_bus_reply_method_return(msg, "s", "{}");
@@ -200,7 +206,7 @@ private:
         runServices(stop, fd, asyncQueue_);
       });
       using Clock = std::chrono::steady_clock;
-      constexpr auto clipboardInterval = std::chrono::milliseconds(40);
+      constexpr auto clipboardInterval = std::chrono::milliseconds(25);
       auto nextClipboardCheck = Clock::now();
       uint64_t clipboardRevision = 0;
       while (rc >= 0 && !stop.stop_requested()) {

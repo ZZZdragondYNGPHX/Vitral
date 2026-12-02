@@ -1,7 +1,7 @@
 {
   "name": "@vitral/desktop-tauri",
   "private": true,
-  "version": "0.4.23",
+  "version": "0.4.24",
   "type": "module",
   "scripts": {
     "dev": "../../scripts/locked-run.sh cargo tauri dev",

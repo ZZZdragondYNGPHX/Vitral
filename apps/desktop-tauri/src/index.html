@@ -444,31 +444,44 @@
         <article class="card">
           <div class="card-head row-head">
             <div>
-              <h2>剪贴板历史与收藏简码</h2>
+              <div class="title-with-badge">
+                <h2>剪贴板历史与收藏简码</h2>
+                <span class="badge is-warn" id="clip-paused-badge" hidden>已暂停同步</span>
+              </div>
               <span class="card-sub" id="clip-summary">打开此页时自动读取最近记录 · 置顶项不受容量上限淘汰</span>
             </div>
             <div class="btn-cluster">
+              <button type="button" class="btn-ghost" id="btn-clip-pause" aria-pressed="false">暂停同步</button>
               <button type="button" class="btn-ghost" data-action="clipboard-state">刷新</button>
               <button type="button" class="btn-danger-ghost" data-action="clipboard-clear-unpinned" id="btn-clear-unpinned">清空未置顶</button>
             </div>
           </div>
 
-          <div class="row compact">
-            <div class="row-copy">
-              <label for="cap-range">历史保留上限</label>
+          <div class="clip-filter-bar" role="toolbar" aria-label="剪贴板分类筛选">
+            <div class="clip-filter-chips" id="clip-type-filters">
+              <button type="button" class="chip-btn is-active" data-clip-filter="all" aria-pressed="true">全部</button>
+              <button type="button" class="chip-btn" data-clip-filter="pinned" aria-pressed="false">置顶</button>
+              <button type="button" class="chip-btn" data-clip-filter="image" aria-pressed="false">图片</button>
+              <button type="button" class="chip-btn" data-clip-filter="link" aria-pressed="false">链接</button>
+              <button type="button" class="chip-btn" data-clip-filter="text" aria-pressed="false">文本</button>
             </div>
-            <div class="row-ctrl range-group">
-              <input id="cap-range" name="clipboard_ring_capacity" type="range" min="20" max="200" step="5" value="50">
-              <output class="range-val">50 条</output>
-            </div>
+            <div class="clip-filter-chips clip-group-chips" id="clip-group-filters" hidden></div>
           </div>
 
           <div class="search-bar">
             <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-            <input id="clip-search" type="search" placeholder="筛选剪贴板正文或简码…" aria-label="筛选剪贴板记录">
+            <input id="clip-search" type="search" placeholder="搜索剪贴板正文、图片识字、简码、分组、文件名或设备…" aria-label="筛选剪贴板记录">
           </div>
 
-          <div id="entries-empty" class="empty-state" hidden>暂无剪贴板记录，复制文本后将自动出现在这里</div>
+          <div id="clip-merge-bar" class="clip-merge-bar" hidden role="region" aria-label="多选合并操作">
+            <span class="clip-merge-count" id="clip-merge-count">已选 0 项</span>
+            <div class="btn-cluster">
+              <button type="button" class="btn-accent-soft" id="btn-clip-merge-copy">合并复制</button>
+              <button type="button" class="btn-ghost" id="btn-clip-merge-clear">清空选择</button>
+            </div>
+          </div>
+
+          <div id="entries-empty" class="empty-state" hidden>暂无剪贴板记录，复制文本或图片后将自动出现在这里</div>
           <div id="entries-groups">
             <div id="pinned-group" hidden>
               <div class="group-title">置顶收藏 <span class="badge" id="pinned-count">0</span></div>
@@ -477,6 +490,83 @@
             <div id="recent-group" hidden>
               <div class="group-title">最近复制 <span class="badge" id="recent-count">0</span></div>
               <ul id="entries" class="clip-list"></ul>
+            </div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <div class="title-with-badge">
+              <h2>剪贴板策略与隐私控制</h2>
+              <span class="badge">默认全同步</span>
+            </div>
+            <span class="card-sub">调整历史保留容量、本机图片存储配额与可选隐私排除规则，保存后即时生效</span>
+          </div>
+
+          <div class="row">
+            <div class="row-copy">
+              <label for="cap-range">历史记录容量上限</label>
+              <p class="help">支持 20–500 条；置顶项不受容量上限淘汰</p>
+            </div>
+            <div class="row-ctrl range-group">
+              <input id="cap-range" name="clipboard_ring_capacity" type="range" min="20" max="500" step="5" value="50">
+              <output class="range-val">50 条</output>
+            </div>
+          </div>
+
+          <div class="row">
+            <div class="row-copy">
+              <label for="media-quota-input">本地图片配额</label>
+              <p class="help">范围 10–4096 MiB，默认 200 MiB；超出配额时按时间淘汰未置顶图片</p>
+            </div>
+            <div class="row-ctrl number-unit">
+              <input id="media-quota-input" name="clipboard_media_quota_mb" type="number" min="10" max="4096" step="10" value="200">
+              <span class="unit-tag">MiB</span>
+            </div>
+          </div>
+
+          <div class="row">
+            <div class="row-copy">
+              <label for="media-ttl-input">本地图片保留天数</label>
+              <p class="help">范围 1–365 天，默认 14 天；置顶图片不受过期清理影响</p>
+            </div>
+            <div class="row-ctrl number-unit">
+              <input id="media-ttl-input" name="clipboard_media_ttl_days" type="number" min="1" max="365" step="1" value="14">
+              <span class="unit-tag">天</span>
+            </div>
+          </div>
+
+          <div class="row">
+            <div class="row-copy">
+              <label for="cloud-image-max-input">云端自动同步单图上限</label>
+              <p class="help">范围 0–20 MiB，默认 10 MiB；设为 0 表示仅本机与局域网同步，不上传大图上云</p>
+            </div>
+            <div class="row-ctrl number-unit">
+              <input id="cloud-image-max-input" name="clipboard_cloud_image_max_mb" type="number" min="0" max="20" step="1" value="10">
+              <span class="unit-tag">MiB</span>
+            </div>
+          </div>
+
+          <div class="row">
+            <div class="row-copy">
+              <div class="title-with-badge">
+                <label for="clip-respect-sensitive-toggle">跳过系统敏感标记（如密码管理器）</label>
+                <span class="badge">默认关闭</span>
+              </div>
+              <p class="help">默认全同步；开启后自动跳过密码管理器或系统标记为敏感的剪贴板内容</p>
+            </div>
+            <div class="row-ctrl">
+              <input id="clip-respect-sensitive-toggle" class="switch" name="clipboard_respect_sensitive" type="checkbox">
+            </div>
+          </div>
+
+          <div class="row">
+            <div class="row-copy">
+              <label for="clip-excluded-apps-input">排除应用列表（逗号或换行分隔）</label>
+              <p class="help">默认全同步；填入应用名后，这些应用内复制的文本与图片将不进入剪贴板历史</p>
+            </div>
+            <div class="row-ctrl clip-excluded-ctrl">
+              <textarea id="clip-excluded-apps-input" rows="2" placeholder="例如：keepassxc, 1password, bitwarden"></textarea>
             </div>
           </div>
         </article>
@@ -544,6 +634,37 @@
           </div>
           <dl id="sync-health" class="usage-grid" hidden></dl>
           <dl id="usage" class="usage-grid" hidden></dl>
+        </article>
+
+        <article class="card online-card">
+          <div class="card-head">
+            <h2>局域网直连（固定设备 / Friends）</h2>
+            <span class="card-sub">无 mDNS 或跨子网（如 Tailscale）时，通过固定监听端口与对端地址稳定直连同步剪贴板与图片</span>
+          </div>
+
+          <div class="row">
+            <div class="row-copy">
+              <label for="localsend-port-input">固定局域网监听端口</label>
+              <p class="help">默认 53317，固定端口便于双机防火墙放行（范围 1024–65535）</p>
+            </div>
+            <div class="row-ctrl number-unit">
+              <input id="localsend-port-input" name="localsend_port" type="number" min="1024" max="65535" step="1" value="53317" placeholder="53317">
+              <span class="unit-tag">TCP</span>
+            </div>
+          </div>
+
+          <div class="row lan-friends-row">
+            <div class="row-copy">
+              <label for="lan-friend-input">固定直连对端地址</label>
+              <p class="help">支持局域网 IP 或 Tailscale IP（如 192.168.1.20:53317、http://100.64.0.2:53317），随设置保存实时生效</p>
+              <div class="friend-add-bar">
+                <input id="lan-friend-input" type="text" placeholder="例如：192.168.1.20:53317" aria-label="新增固定直连设备地址">
+                <button type="button" id="btn-lan-friend-add" class="btn-accent-soft">添加对端</button>
+              </div>
+              <ul id="lan-friends-list" class="friend-list" aria-label="固定直连对端地址列表"></ul>
+              <p id="lan-friends-empty" class="help">尚未添加固定直连设备，局域网内仍会自动尝试 mDNS 发现</p>
+            </div>
+          </div>
         </article>
 
         <article class="card online-card">
@@ -747,6 +868,36 @@
       </div>
     </footer>
   </main>
+
+  <div id="clip-lightbox" class="lightbox" hidden role="dialog" aria-modal="true" aria-labelledby="lightbox-title">
+    <div class="lightbox-backdrop" data-lightbox-close></div>
+    <div class="lightbox-panel">
+      <div class="lightbox-head">
+        <strong id="lightbox-title">图片预览</strong>
+        <button type="button" class="btn-mini" id="lightbox-close" data-lightbox-close aria-label="关闭预览">关闭</button>
+      </div>
+      <div class="lightbox-stage">
+        <img id="lightbox-img" alt="剪贴板高清图片预览" hidden>
+        <div id="lightbox-placeholder" class="empty-state compact" hidden></div>
+      </div>
+      <div class="lightbox-ocr" id="lightbox-ocr-box" hidden>
+        <div class="lightbox-ocr-head">
+          <span class="lightbox-ocr-label">识别文字</span>
+          <button type="button" class="btn-mini" id="lightbox-ocr-copy">复制识字</button>
+        </div>
+        <div class="lightbox-ocr-text" id="lightbox-ocr-text"></div>
+      </div>
+      <div class="lightbox-foot">
+        <div class="lightbox-meta" id="lightbox-meta"></div>
+        <div class="btn-cluster">
+          <button type="button" class="btn-ghost" id="lightbox-ocr" hidden>OCR 识字</button>
+          <button type="button" class="btn-accent-soft" id="lightbox-copy">复制图片</button>
+          <button type="button" class="btn-ghost" id="lightbox-save">另存为</button>
+          <button type="button" class="btn-accent-soft" id="lightbox-fetch" hidden>下载原图</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <script type="module" src="ui.js"></script>
 </body>

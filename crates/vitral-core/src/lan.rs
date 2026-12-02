@@ -1,6 +1,7 @@
 mod http;
 
-use crate::clip::ClipboardEntry;
+use crate::clip::{ClipboardEntry, ClipboardKind};
+use crate::clip_media::{is_valid_sha256, MAX_CLIPBOARD_IMAGE_BYTES};
 use crate::dav::{
     network_runtime, read_http_metadata, run_on_blocking_network_thread, upload_koofr_relay,
     DavConfig,
@@ -33,8 +34,77 @@ pub const MAX_LOCALSEND_CONTROL_BODY_BYTES: usize = 1024 * 1024;
 pub const MAX_LOCALSEND_UPLOAD_BODY_BYTES: usize = 64 * 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const SESSION_TTL: Duration = Duration::from_secs(300);
-const MAX_CLIPBOARD_BODY_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_CLIPBOARD_BODY_BYTES: usize = 256 * 1024;
 const MAX_PENDING_CLIPBOARD_ENTRIES: usize = 32;
+pub const MAX_CLIPBOARD_ITEM_BODY_BYTES: usize = 24 * 1024 * 1024;
+const MAX_CLIPBOARD_INBOX_BYTES: usize = 64 * 1024 * 1024;
+
+pub fn normalize_friend_url(raw: &str) -> Result<String, VitralError> {
+    let raw = raw.trim();
+    let value = if raw.contains("://") {
+        raw.to_owned()
+    } else {
+        format!("http://{raw}")
+    };
+    let mut url =
+        reqwest::Url::parse(&value).map_err(|e| VitralError::InvalidArgument(e.to_string()))?;
+    if url.scheme() != "http"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.path(), "" | "/")
+    {
+        return Err(VitralError::InvalidArgument(
+            "expected LAN friend http://host:port".into(),
+        ));
+    }
+    // Url normalizes explicit :80 away; preserve it rather than selecting the discovery port.
+    let authority = raw
+        .split_once("://")
+        .map_or(raw, |(_, rest)| rest)
+        .trim_end_matches('/');
+    let has_port = if authority.starts_with('[') {
+        authority.contains("]:")
+    } else {
+        authority.contains(':')
+    };
+    if has_port && authority.rsplit(':').next().is_none_or(|port| port.is_empty()) {
+        return Err(VitralError::InvalidArgument("invalid LAN friend port".into()));
+    }
+    if !has_port {
+        url.set_port(Some(LOCALSEND_DEFAULT_PORT))
+            .map_err(|_| VitralError::InvalidArgument("invalid LAN friend port".into()))?;
+    }
+    let port = url.port().unwrap_or(80);
+    Ok(format!(
+        "http://{}:{port}",
+        url.host_str().expect("validated host")
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingClipboardItem {
+    pub entry: ClipboardEntry,
+    pub png_bytes: Option<Vec<u8>>,
+}
+
+impl IncomingClipboardItem {
+    fn memory_bytes(&self) -> usize {
+        self.png_bytes.as_ref().map_or(0, Vec::len)
+            + self.entry.content.len()
+            + self.entry.html_content.as_ref().map_or(0, String::len)
+            + serde_json::to_vec(&self.entry).map_or(0, |v| v.len())
+    }
+}
+
+#[cfg(test)]
+impl PartialEq<ClipboardEntry> for IncomingClipboardItem {
+    fn eq(&self, other: &ClipboardEntry) -> bool {
+        self.png_bytes.is_none() && self.entry == *other
+    }
+}
 
 static RELAY_TX_SEQ: AtomicU64 = AtomicU64::new(1);
 static CLIPBOARD_RX_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -131,7 +201,7 @@ struct ServerSession {
 #[derive(Default)]
 struct ClipboardInbox {
     sync_key: Option<String>,
-    entries: Vec<ClipboardEntry>,
+    entries: Vec<IncomingClipboardItem>,
     revision: u64,
 }
 
@@ -154,22 +224,79 @@ impl ClipboardInbox {
         let Ok(data) = decrypt_envelope(body, Some(key)) else {
             return 403;
         };
-        let Ok(entry) = serde_json::from_slice::<ClipboardEntry>(&data) else {
-            return 400;
+        let item = if data.starts_with(b"VCIP1") {
+            if data.len() < 9 {
+                return 400;
+            }
+            let meta_len = u32::from_be_bytes(data[5..9].try_into().expect("four bytes")) as usize;
+            if meta_len > MAX_CLIPBOARD_ITEM_BODY_BYTES || meta_len > data.len() - 9 {
+                return 400;
+            }
+            let Ok(entry) = serde_json::from_slice::<ClipboardEntry>(&data[9..9 + meta_len]) else {
+                return 400;
+            };
+            let png = &data[9 + meta_len..];
+            if entry.kind == ClipboardKind::Image {
+                let Some(media) = entry.media.as_ref() else {
+                    return 422;
+                };
+                if png.is_empty()
+                    || png.len() > MAX_CLIPBOARD_IMAGE_BYTES
+                    || !is_valid_sha256(&media.sha256)
+                    || sha256_hex(png) != media.sha256
+                    || media.byte_len != png.len() as u64
+                {
+                    return 422;
+                }
+                IncomingClipboardItem {
+                    entry,
+                    png_bytes: Some(png.to_vec()),
+                }
+            } else {
+                if !png.is_empty() {
+                    return 422;
+                }
+                IncomingClipboardItem {
+                    entry,
+                    png_bytes: None,
+                }
+            }
+        } else {
+            let Ok(entry) = serde_json::from_slice::<ClipboardEntry>(&data) else {
+                return 400;
+            };
+            if !entry.is_legacy_text() { return 400; }
+            IncomingClipboardItem {
+                entry,
+                png_bytes: None,
+            }
         };
-        if self.entries.len() >= MAX_PENDING_CLIPBOARD_ENTRIES {
+        if item.entry.validate_shape().is_err() { return 400; }
+        let item_bytes = item.memory_bytes();
+        if item_bytes > MAX_CLIPBOARD_INBOX_BYTES {
+            return 413;
+        }
+        while self.entries.len() >= MAX_PENDING_CLIPBOARD_ENTRIES
+            || self
+                .entries
+                .iter()
+                .map(IncomingClipboardItem::memory_bytes)
+                .sum::<usize>()
+                + item_bytes
+                > MAX_CLIPBOARD_INBOX_BYTES
+        {
             let (index, oldest) = self
                 .entries
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, entry)| crate::clip::copy_order(entry))
-                .expect("full clipboard inbox");
-            if crate::clip::copy_order(&entry) <= crate::clip::copy_order(oldest) {
+                .min_by_key(|(_, item)| crate::clip::copy_order(&item.entry))
+                .expect("nonempty full clipboard inbox");
+            if crate::clip::copy_order(&item.entry) <= crate::clip::copy_order(&oldest.entry) {
                 return 204;
             }
             self.entries.swap_remove(index);
         }
-        self.entries.push(entry);
+        self.entries.push(item);
         self.revision = CLIPBOARD_RX_SEQ.fetch_add(1, Ordering::Relaxed);
         204
     }
@@ -223,19 +350,40 @@ impl DiscoverySession {
         name: &str,
         sync_key: Option<String>,
     ) -> Result<Self, VitralError> {
+        Self::start_on_port(guard, id, name, sync_key, None)
+    }
+
+    pub fn start_on_port(
+        guard: &OfflineGuard,
+        id: &str,
+        name: &str,
+        sync_key: Option<String>,
+        port: Option<u16>,
+    ) -> Result<Self, VitralError> {
         let mut info = LocalSendDeviceInfo::new(id, name, 0);
-        let receiver = LocalSendTransport::start_receiver(guard, "0.0.0.0:0", info.clone())?;
+        let bind = format!("0.0.0.0:{}", port.unwrap_or(LOCALSEND_DEFAULT_PORT));
+        let receiver = LocalSendTransport::start_receiver_bound(
+            guard,
+            &bind,
+            info.clone(),
+            http::IDLE_TIMEOUT,
+            SESSION_TTL,
+            true,
+        )?;
         receiver.clipboard.lock().sync_key = sync_key;
         info.port = receiver.port();
         let mdns = LocalSendTransport::register_mdns(guard, &info)?;
-        Ok(Self { receiver, _mdns: mdns })
+        Ok(Self {
+            receiver,
+            _mdns: mdns,
+        })
     }
 
     pub fn take_received(&self) -> Vec<ReceivedLocalSendTransfer> {
         std::mem::take(&mut *self.receiver.received.lock())
     }
 
-    pub fn take_received_clipboard(&self) -> Vec<ClipboardEntry> {
+    pub fn take_received_clipboard(&self) -> Vec<IncomingClipboardItem> {
         std::mem::take(&mut self.receiver.clipboard.lock().entries)
     }
 
@@ -315,6 +463,8 @@ impl ReceiverState<'_> {
         let prefix = "/api/localsend/v2/";
         let endpoint = if path == "/api/vitral/v1/clipboard" {
             "vitral-clipboard"
+        } else if path == "/api/vitral/v1/clipboard-item" {
+            "vitral-clipboard-item"
         } else if let Some(endpoint) = path.strip_prefix(prefix) {
             endpoint.trim_matches('/')
         } else {
@@ -336,12 +486,13 @@ impl ReceiverState<'_> {
                 let json = serde_json::to_string(&self.info).unwrap_or_else(|_| "{}".to_string());
                 let _ = req.json(200, &json);
             }
-            ("POST", "vitral-clipboard") => {
+            ("POST", "vitral-clipboard" | "vitral-clipboard-item") => {
                 if self.guard.is_pure_offline() || !self.clipboard.lock().has_key() {
                     let _ = req.empty(403);
                     return;
                 }
-                let body = match req.body(MAX_CLIPBOARD_BODY_BYTES) {
+                let limit = if endpoint == "vitral-clipboard-item" { MAX_CLIPBOARD_ITEM_BODY_BYTES } else { MAX_CLIPBOARD_BODY_BYTES };
+                let body = match req.body(limit) {
                     Ok(body) => body,
                     Err(code) => {
                         let _ = req.empty(code);
@@ -351,7 +502,17 @@ impl ReceiverState<'_> {
                 let status = if self.guard.is_pure_offline() {
                     403
                 } else {
-                    self.clipboard.lock().receive(&body)
+                    let mut inbox = self.clipboard.lock();
+                    if endpoint == "vitral-clipboard" {
+                        let legacy = decrypt_envelope(&body, inbox.sync_key.as_deref());
+                        match legacy {
+                            Ok(data) => match serde_json::from_slice::<ClipboardEntry>(&data) {
+                                Ok(entry) if entry.is_legacy_text() => inbox.receive(&body),
+                                _ => 400,
+                            },
+                            Err(_) => 403,
+                        }
+                    } else { inbox.receive(&body) }
                 };
                 let _ = req.empty(status);
             }
@@ -524,9 +685,16 @@ impl LocalSendTransport {
     fn start_receiver_with_timeouts(
         guard: &OfflineGuard,
         bind_addr: &str,
-        mut info: LocalSendDeviceInfo,
+        info: LocalSendDeviceInfo,
         idle_timeout: Duration,
         session_ttl: Duration,
+    ) -> Result<LocalSendReceiverHandle, VitralError> {
+        Self::start_receiver_bound(guard, bind_addr, info, idle_timeout, session_ttl, false)
+    }
+
+    fn start_receiver_bound(
+        guard: &OfflineGuard, bind_addr: &str, mut info: LocalSendDeviceInfo,
+        idle_timeout: Duration, session_ttl: Duration, fallback_ephemeral: bool,
     ) -> Result<LocalSendReceiverHandle, VitralError> {
         let bind_addr = bind_addr.to_owned();
         let (ready, started) = mpsc::sync_channel(1);
@@ -540,9 +708,12 @@ impl LocalSendTransport {
         let join = std::thread::spawn(move || {
             let run = || -> Result<(), VitralError> {
                 let _online = guard.enter_online("localsend_start_receiver")?;
-                let server = TcpListener::bind(&bind_addr).map_err(|e| {
-                    VitralError::Io(format!("LocalSend bind {bind_addr} failed: {e}"))
-                })?;
+                let server = match TcpListener::bind(&bind_addr) {
+                    Ok(server) => server,
+                    Err(error) if fallback_ephemeral && error.kind() == std::io::ErrorKind::AddrInUse =>
+                        TcpListener::bind("0.0.0.0:0").map_err(|e| VitralError::Io(e.to_string()))?,
+                    Err(error) => return Err(VitralError::Io(format!("LocalSend bind {bind_addr} failed: {error}"))),
+                };
                 let addr = server
                     .local_addr()
                     .map_err(|e| VitralError::Io(e.to_string()))?;
@@ -605,6 +776,56 @@ impl LocalSendTransport {
         })
     }
 
+    pub async fn push_clipboard_item_to_peer(
+        guard: &OfflineGuard,
+        base_url: &str,
+        entry: &ClipboardEntry,
+        png_bytes: Option<&[u8]>,
+        sync_key: &str,
+    ) -> Result<(), VitralError> {
+        guard.require_online("localsend_clipboard_item_push")?;
+        if sync_key.trim().is_empty() {
+            return Err(VitralError::InvalidArgument(
+                "LocalSend clipboard requires a sync key".into(),
+            ));
+        }
+        let mut url = reqwest::Url::parse(&normalize_friend_url(base_url)?)
+            .map_err(|e| VitralError::InvalidArgument(e.to_string()))?;
+        url.set_path("/api/localsend/v2/vitral-clipboard-item");
+        let meta = serde_json::to_vec(entry).map_err(|e| VitralError::Parse(e.to_string()))?;
+        let png = png_bytes.unwrap_or_default();
+        if meta.len().saturating_add(png.len()).saturating_add(64) > MAX_CLIPBOARD_ITEM_BODY_BYTES {
+            return Err(VitralError::InvalidArgument(
+                "LocalSend clipboard item exceeds 24 MiB".into(),
+            ));
+        }
+        let mut frame = Vec::with_capacity(9 + meta.len() + png.len());
+        frame.extend_from_slice(b"VCIP1");
+        frame.extend_from_slice(&(meta.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&meta);
+        frame.extend_from_slice(png);
+        let encrypted = encrypt_envelope(&frame, Some(sync_key))?;
+        let timeout = if entry.kind == ClipboardKind::Image {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_millis(1500)
+        };
+        let request = localsend_http_client()?
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(encrypted)
+            .timeout(timeout);
+        let guard = guard.clone();
+        tokio::task::spawn_blocking(move || {
+            run_localsend_http(&guard, "localsend_clipboard_item_push", async {
+                send_localsend_request(request).await?;
+                Ok(())
+            })
+        })
+        .await
+        .map_err(|e| VitralError::Internal(e.to_string()))?
+    }
+
     pub async fn push_clipboard_to_peer(
         guard: &OfflineGuard,
         base_url: &str,
@@ -642,7 +863,7 @@ impl LocalSendTransport {
             .post(url)
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
             .body(encrypted)
-            .timeout(Duration::from_millis(800));
+            .timeout(Duration::from_millis(1500));
         let guard = guard.clone();
         tokio::task::spawn_blocking(move || {
             run_localsend_http(&guard, "localsend_clipboard_push", async {
@@ -1096,6 +1317,7 @@ mod tests {
             timestamp_ms: 10,
             pinned: false,
             shortcut_code: None,
+            ..Default::default()
         }
     }
 
@@ -1336,6 +1558,18 @@ mod tests {
             );
         }
 
+        let image = ClipboardEntry { kind: ClipboardKind::Image, ..entry.clone() };
+        let error = network_runtime().unwrap().block_on(LocalSendTransport::push_clipboard_to_peer(&guard,&url,&image,key)).unwrap_err();
+        assert!(error.to_string().contains("400"));
+        assert!(receiver.clipboard.lock().entries.is_empty());
+        for invalid in [
+            ClipboardEntry { mime_type:"IMAGE/PNG".into(),..entry.clone() },
+            ClipboardEntry { content:String::new(),..entry.clone() },
+            ClipboardEntry { kind:ClipboardKind::Html,..entry.clone() },
+        ] {
+            let error = network_runtime().unwrap().block_on(LocalSendTransport::push_clipboard_to_peer(&guard,&url,&invalid,key)).unwrap_err();
+            assert!(error.to_string().contains("400"));
+        }
         send(&guard, key).unwrap();
         assert_eq!(
             receiver.clipboard.lock().entries.as_slice(),
@@ -1348,6 +1582,231 @@ mod tests {
         ));
         assert!(std::net::TcpStream::connect(receiver.addr).is_err());
         assert_eq!(receiver.clipboard.lock().entries, [entry]);
+    }
+
+    #[test]
+    fn clipboard_plain_text_fanout_preserves_legacy_endpoint() {
+        let key = "legacy-compatible-key";
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let sender = VitralCore::init(
+            &serde_json::json!({
+                "sync_key":key,"clipboard_lan_friends":[format!("http://{}",server.server_addr())],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut paths = Vec::new();
+            for _ in 0..3 {
+                let mut request = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                let path = request.url().to_owned();
+                let mut body = Vec::new();
+                request.as_reader().read_to_end(&mut body).unwrap();
+                let plain = decrypt_envelope(&body, Some(key)).unwrap();
+                assert_eq!(
+                    plain.starts_with(b"VCIP1"),
+                    path.ends_with("clipboard-item")
+                );
+                paths.push(path);
+                request.respond(tiny_http::Response::empty(204)).unwrap();
+            }
+            paths
+        });
+        // Wait for each fanout before starting the next so request order is meaningful.
+        for (timestamp_ms, content, html_content) in [
+            (1, "plain".into(), None),
+            (2, "rich".into(), Some("<b>rich</b>".into())),
+            (3, "a".repeat(MAX_CLIPBOARD_BODY_BYTES), None),
+        ] {
+            let (kind, mime_type) = if html_content.is_some() {
+                (ClipboardKind::Html, "text/html".into())
+            } else {
+                (ClipboardKind::Text, "text/plain".into())
+            };
+            sender.clipboard_push_local(ClipboardPayload {
+                kind,
+                content,
+                html_content,
+                timestamp_ms,
+                mime_type,
+                ..Default::default()
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if sender.sync_status().last_lan_sync_ms >= timestamp_ms {
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Clear the per-send result so the next iteration awaits its own completion.
+            sender.sync.lock().last_lan_sync_ms = 0;
+        }
+        assert_eq!(
+            worker.join().unwrap(),
+            [
+                "/api/localsend/v2/vitral-clipboard",
+                "/api/localsend/v2/vitral-clipboard-item",
+                "/api/localsend/v2/vitral-clipboard-item",
+            ]
+        );
+    }
+
+    #[test]
+    fn clipboard_image_friend_loopback_and_tampered_sha() {
+        let key = "image-loopback-key";
+        let root = std::env::temp_dir().join(format!("vitral-lan-image-{}", std::process::id()));
+        let receiver = VitralCore::init(
+            &serde_json::json!({
+                "device_id":"image-receiver", "data_dir":root.join("receiver"), "sync_key":key,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let session = DiscoverySession::start_on_port(
+            &receiver.offline_guard,
+            "image-receiver",
+            "Receiver",
+            Some(key.into()),
+            Some(0),
+        )
+        .unwrap();
+        let url = format!("http://127.0.0.1:{}", session.receiver.port());
+        *receiver.lan_session.lock() = Some(session);
+        let sender = VitralCore::init(&serde_json::json!({
+            "device_id":"image-sender", "data_dir":root.join("sender"), "sync_key":key,
+            "clipboard_lan_friends":[url.trim_start_matches("http://")],
+            "known_devices":[{"device_id":"image-receiver", "device_name":"Receiver", "tier":"lan", "lan_online":true, "localsend_url":url}],
+        }).to_string()).unwrap();
+        let mut seed = 42u32;
+        let image = image::RgbaImage::from_fn(400, 400, |_, _| {
+            let mut pixel = [0; 4];
+            for channel in &mut pixel {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                *channel = seed as u8;
+            }
+            image::Rgba(pixel)
+        });
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let png = png.into_inner();
+        assert!(png.len() > 256 * 1024);
+        let sent = sender
+            .clipboard_push_image(
+                None,
+                Some(&png),
+                Some("image.png".into()),
+                None,
+                Some(20),
+                false,
+            )
+            .unwrap();
+        let entry = sent.ring[0].clone();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while receiver.clipboard_lan_revision() == 0 {
+            assert!(Instant::now() < deadline, "image never reached friend");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            receiver
+                .lan_session
+                .lock()
+                .as_ref()
+                .unwrap()
+                .receiver
+                .clipboard
+                .lock()
+                .entries
+                .len(),
+            1
+        );
+        assert_eq!(
+            receiver.quick_paste_state().current_copy,
+            Some(entry.clone())
+        );
+        assert_eq!(receiver.clipboard_state().ring, [entry.clone()]);
+        let sha = &entry.media.as_ref().unwrap().sha256;
+        assert_eq!(
+            receiver
+                .clipboard_blob_store()
+                .unwrap()
+                .read_blob(sha)
+                .unwrap(),
+            Some(png.clone())
+        );
+        receiver.clipboard_pin(&entry.id, Some("img")).unwrap();
+        receiver
+            .clipboard_set_group(&entry.id, Some("images"))
+            .unwrap();
+        let revision = receiver.clipboard_lan_revision();
+        let changes = receiver.sync.lock().clipboard_changes.clone();
+        let promoted = sender.clipboard_promote(&entry.id).unwrap();
+        assert_ne!(promoted.id,entry.id);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while receiver.clipboard_lan_revision() == revision {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let received = receiver.quick_paste_state().current_copy.unwrap();
+        assert_eq!(received.id,promoted.id);
+        let ring = receiver.clipboard_state().ring;
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring[0].id, entry.id);
+        assert!(ring[0].timestamp_ms < received.timestamp_ms);
+        assert_eq!(receiver.sync.lock().clipboard_changes, changes);
+        assert!(ring[0].pinned);
+        assert_eq!(ring[0].shortcut_code.as_deref(), Some("img"));
+        assert_eq!(ring[0].group.as_deref(), Some("images"));
+        assert!(!receiver.on_ime_open().candidate_visible);
+        let mut tampered = entry;
+        tampered.media.as_mut().unwrap().sha256 = "0".repeat(64);
+        let error = network_runtime()
+            .unwrap()
+            .block_on(LocalSendTransport::push_clipboard_item_to_peer(
+                &sender.offline_guard,
+                &url,
+                &tampered,
+                Some(&png),
+                key,
+            ))
+            .unwrap_err();
+        assert!(error.to_string().contains("422"));
+        drop(sender);
+        drop(receiver);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn friend_urls_validate_and_discovery_falls_back_from_occupied_port() {
+        assert_eq!(normalize_friend_url("host").unwrap(), "http://host:53317");
+        assert_eq!(normalize_friend_url("host:80").unwrap(), "http://host:80");
+        assert_eq!(
+            normalize_friend_url("http://[::1]").unwrap(),
+            "http://[::1]:53317"
+        );
+        for url in [
+            "https://host",
+            "http://host/path",
+            "http://user@host",
+            "http://host?x",
+            "host:bad",
+        ] {
+            assert!(normalize_friend_url(url).is_err(), "{url}");
+        }
+        let guard = OfflineGuard::new(false);
+        let occupied = TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = occupied.local_addr().unwrap().port();
+        let session =
+            DiscoverySession::start_on_port(&guard, "fallback", "Fallback", None, Some(port))
+                .unwrap();
+        assert_ne!(session.receiver.port(), port);
     }
 
     #[test]
@@ -1383,6 +1842,7 @@ mod tests {
             mime_type: expected.mime_type.clone(),
             source_device: String::new(),
             timestamp_ms: expected.timestamp_ms,
+            ..Default::default()
         });
         let deadline = Instant::now() + Duration::from_secs(2);
         while receiver.clipboard_lan_revision() == 0 {
@@ -1392,8 +1852,8 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(receiver.quick_paste_state().current_copy, Some(expected));
-        assert!(receiver.clipboard_state().ring.is_empty());
+        assert_eq!(receiver.quick_paste_state().current_copy, Some(expected.clone()));
+        assert_eq!(receiver.clipboard_state().ring,[expected]);
     }
 
 

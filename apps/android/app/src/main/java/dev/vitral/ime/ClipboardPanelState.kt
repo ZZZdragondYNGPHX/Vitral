@@ -1,37 +1,82 @@
 package dev.vitral.ime
 
-import org.json.JSONArray
 import org.json.JSONObject
 
 internal const val MAX_SHORTCUT_CODE_LENGTH = 16
+internal const val ACTION_CLIPBOARD_SEARCH = "dev.vitral.ime.CLIPBOARD_SEARCH"
+
+internal fun clipboardImageExtension(header: ByteArray): String? {
+    fun startsWith(vararg bytes: Int): Boolean =
+        header.size >= bytes.size && bytes.indices.all { (header[it].toInt() and 0xff) == bytes[it] }
+    when {
+        startsWith(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a) -> return "png"
+        startsWith(0xff, 0xd8, 0xff) -> return "jpg"
+        header.size >= 12 && startsWith(0x52, 0x49, 0x46, 0x46) &&
+            header.copyOfRange(8, 12).contentEquals(byteArrayOf(0x57, 0x45, 0x42, 0x50)) -> return "webp"
+        startsWith(0x47, 0x49, 0x46, 0x38, 0x37, 0x61) ||
+            startsWith(0x47, 0x49, 0x46, 0x38, 0x39, 0x61) -> return "gif"
+        header.size >= 12 && startsWith(0x42, 0x4d) -> return "bmp"
+    }
+    return null
+}
 
 internal data class ClipboardItemSnapshot(
     val id: String,
     val content: String,
     val pinned: Boolean,
     val shortcutCode: String?,
+    val kind: String = "text",
+    val sha256: String? = null,
+    val width: Int = 0,
+    val height: Int = 0,
+    val byteLen: Long = 0L,
+    val blobPath: String? = null,
+    val thumbPath: String? = null,
+    val sourceName: String? = null,
+    val ocrText: String? = null,
+    val group: String? = null,
+    val sourceDevice: String? = null,
 )
 
 internal fun parseClipboardRing(state: JSONObject): List<ClipboardItemSnapshot> {
-    val ring = state.optJSONArray("ring") ?: JSONArray()
+    val ring = state.optJSONArray("ring") ?: return emptyList()
     val items = ArrayList<ClipboardItemSnapshot>(ring.length())
     for (i in 0 until ring.length()) {
         val item = ring.optJSONObject(i) ?: continue
-        val id = item.optString("id")
-        if (id.isEmpty()) continue
-        val code =
-            item.optString("shortcut_code").takeUnless { it.isEmpty() || it == "null" }
-        items.add(
-            ClipboardItemSnapshot(
-                id = id,
-                content = item.optString("content"),
-                pinned = item.optBoolean("pinned"),
-                shortcutCode = code,
-            )
-        )
+        val fields = item.keys().asSequence().associateWith { item.opt(it) }.toMutableMap()
+        val media = item.optJSONObject("media")
+        fields["media"] = media?.keys()?.asSequence()?.associateWith { media.opt(it) }
+        parseClipboardItem(fields)?.let(items::add)
     }
     return items
 }
+
+/** JSON fields projected to plain values so media parsing also runs in local JVM tests. */
+internal fun parseClipboardItem(fields: Map<String, Any?>): ClipboardItemSnapshot? {
+    fun Map<*, *>.string(key: String) = (get(key) as? String)?.takeUnless { it.isEmpty() || it == "null" }
+    val id = fields.string("id") ?: return null
+    val media = fields["media"] as? Map<*, *> ?: emptyMap<String, Any?>()
+    return ClipboardItemSnapshot(
+        id = id,
+        content = (fields["content"] as? String).orEmpty(),
+        pinned = fields["pinned"] == true,
+        shortcutCode = fields.string("shortcut_code"),
+        kind = fields.string("kind") ?: "text",
+        sha256 = media.string("sha256"),
+        width = (media["width"] as? Number)?.toInt() ?: 0,
+        height = (media["height"] as? Number)?.toInt() ?: 0,
+        byteLen = (media["byte_len"] as? Number)?.toLong() ?: 0L,
+        blobPath = media.string("blob_path"),
+        thumbPath = media.string("thumb_path"),
+        sourceName = media.string("source_name"),
+        ocrText = media.string("ocr_text"),
+        group = fields.string("group"),
+        sourceDevice = fields.string("source_device"),
+    )
+}
+
+internal fun editorAcceptsPng(contentMimeTypes: Array<String>?): Boolean =
+    contentMimeTypes?.any { it.equals("image/png", true) || it.equals("image/*", true) || it == "*/*" } == true
 
 internal fun normalizeShortcutCode(raw: String): String =
     buildString {
@@ -42,7 +87,7 @@ internal fun normalizeShortcutCode(raw: String): String =
         }
     }
 
-internal fun canEditClipboardShortcut(item: ClipboardItemSnapshot): Boolean = item.pinned
+internal fun canEditClipboardShortcut(item: ClipboardItemSnapshot): Boolean = item.pinned && item.kind != "image"
 
 internal fun applyOptimisticPin(
     items: List<ClipboardItemSnapshot>,
@@ -119,6 +164,7 @@ internal fun filterClipboardItems(
         val matchesPreset =
             when (preset) {
                 "pinned" -> item.pinned
+                "images" -> item.kind == "image"
                 "links" ->
                     item.content.contains("http://", ignoreCase = true) ||
                         item.content.contains("https://", ignoreCase = true) ||
@@ -129,7 +175,8 @@ internal fun filterClipboardItems(
         val matchesQuery =
             q.isEmpty() ||
                 item.content.lowercase().contains(q) ||
-                (item.shortcutCode?.lowercase()?.contains(q) == true)
+                listOf(item.shortcutCode, item.sourceName, item.ocrText, item.group)
+                    .any { it?.contains(q, ignoreCase = true) == true }
         matchesPreset && matchesQuery
     }
 }
