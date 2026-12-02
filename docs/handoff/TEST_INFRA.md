@@ -12,7 +12,9 @@ tests/e2e/.venv/bin/python -m pip install -e tests/e2e
 ./scripts/test-all.sh -q
 ```
 
-脚本先运行 Rust 工作区测试并校验资源，再在限内存的 systemd 用户服务中串行执行 pytest。只验证 Windows 可使用 `./scripts/test-all.sh -q -m requires_windows`。可通过 `VITRAL_TEST_PYTHON` 指定解释器。需要选择特定产物时，在测试服务环境中设置 `VITRAL_WINDOWS_TSF_DLL`、`VITRAL_WINDOWS_TAURI_EXE` 等变量。
+脚本先运行 Rust 工作区测试并校验资源，再在限内存的 systemd 用户服务中串行执行 pytest。只验证 Windows 可使用 `./scripts/test-all.sh -q -m requires_windows`。可通过 `VITRAL_TEST_PYTHON` 指定解释器；相对路径以 `tests/e2e/` 为基准。调用时导出的 `VITRAL_*` 环境变量会传入测试服务，可用 `VITRAL_FCITX5_SO`、`VITRAL_WINDOWS_TSF_DLL`、`VITRAL_WINDOWS_TAURI_EXE` 等变量选择待验证产物。
+
+通过用例的临时数据自动清除；失败用例的数据保留供诊断，排查完成后清理。
 
 ## 用例分层
 

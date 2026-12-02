@@ -157,6 +157,8 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     private var preeditText = ""
     private var preeditCursorUtf8 = 0
     private var passwordEditor = false
+    private var rawKeyEditor = false
+    private var activePackageName = ""
     private var enterLabel = "↵"
     private var themePref = "system" // system | dark | light
     private var quoteStyle = "curly" // curly | corner
@@ -563,6 +565,21 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
 
     override fun onStartInput(info: EditorInfo?, restarting: Boolean) {
         super.onStartInput(info, restarting)
+        if (
+            shouldPreserveRawRestart(
+                restarting = restarting,
+                active = active,
+                rawKeyEditor = rawKeyEditor,
+                activePackageName = activePackageName,
+                currentNoPersonalizedLearning = noPersonalizedLearning,
+                nextInputType = info?.inputType,
+                nextPackageName = info?.packageName,
+                nextNoPersonalizedLearning =
+                    ((info?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0,
+            )
+        ) {
+            return
+        }
         if (!restarting) clearInlineSuggestions(refreshBar = false)
         startEditor(info)
     }
@@ -642,7 +659,9 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         preeditText = ""
         preeditCursorUtf8 = 0
         enterLabel = resolveEnterLabel(info)
-        val inputType = info?.inputType ?: 0
+        val inputType = info?.inputType ?: InputType.TYPE_NULL
+        rawKeyEditor = !shouldUseHostComposing(inputType)
+        activePackageName = info?.packageName ?: ""
         val inputClass = inputType and InputType.TYPE_MASK_CLASS
         val variation = inputType and InputType.TYPE_MASK_VARIATION
         passwordEditor =
@@ -712,7 +731,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             }
             updateAutoCap(redraw = false)
             render()
-            if (!passwordEditor && !noPersonalizedLearning) schedulePrediction("catch_up", 0)
+            if (!passwordEditor && !rawKeyEditor && !noPersonalizedLearning) schedulePrediction("catch_up", 0)
         }
         call("on-ime-open") { updatePaste(it) }
         reconcileClipboard()
@@ -924,6 +943,9 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         handledHardwareKeys.clear()
         inlineRequest++
         active = false
+        rawKeyEditor = false
+        activePackageName = ""
+        noPersonalizedLearning = false
         editor++
         inputGeneration++
         canvasGeneration++
@@ -954,12 +976,31 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
 
     private fun schedulePrediction(trigger: String, delay: Long = predictionDelay) {
         cancelPrediction()
-        if (!active || composing || passwordEditor || noPersonalizedLearning || !predictionEnabled || mode != "keys") return
+        if (
+            !active ||
+                composing ||
+                passwordEditor ||
+                rawKeyEditor ||
+                noPersonalizedLearning ||
+                !predictionEnabled ||
+                mode != "keys"
+        ) {
+            return
+        }
         val epoch = predictionEpoch
         val session = editor
         val task = Runnable {
-            if (!active || session != editor || epoch != predictionEpoch || composing || passwordEditor || noPersonalizedLearning)
+            if (
+                !active ||
+                    session != editor ||
+                    epoch != predictionEpoch ||
+                    composing ||
+                    passwordEditor ||
+                    rawKeyEditor ||
+                    noPersonalizedLearning
+            ) {
                 return@Runnable
+            }
             // Never request surrounding text from a password editor.
             val ic = currentInputConnection
             val before = ic?.getTextBeforeCursor(200, 0)?.toString().orEmpty()
@@ -2342,7 +2383,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         lastInkResult = null
         hasPreviousPage = false
         hasNextPage = false
-        if (composing || hwComposing) currentInputConnection?.setComposingText("", 1)
+        if (!rawKeyEditor && (composing || hwComposing)) currentInputConnection?.setComposingText("", 1)
         composing = false
         hwComposing = false
         preeditText = ""
@@ -4331,7 +4372,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             }
         } else {
             val inkComposing = r.optString("composing_text")
-            currentInputConnection?.setComposingText(inkComposing, 1)
+            if (!rawKeyEditor) currentInputConnection?.setComposingText(inkComposing, 1)
             hwComposing = inkComposing.isNotEmpty()
             val slots = r.optJSONArray("slots") ?: return
             val glowColor =
@@ -5654,7 +5695,14 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             invalidateSurroundingCache()
             if (!passwordEditor) {
                 if (committedOk) lastCommittedText = if (clipboardCommit) "" else committed
-                if (allowUndoAnchor && committedOk && !clipboardCommit && wasComposing && baseStart >= 0) {
+                if (
+                    allowUndoAnchor &&
+                        !rawKeyEditor &&
+                        committedOk &&
+                        !clipboardCommit &&
+                        wasComposing &&
+                        baseStart >= 0
+                ) {
                     val snapshot = ic.getTextBeforeCursor(40, 0)?.toString().orEmpty()
                     if (snapshot.endsWith(committed)) {
                         lastUndoCommitEnd = baseStart + committed.length
@@ -5687,8 +5735,10 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 0
             }
         shown = r.optJSONArray("candidates") ?: JSONArray()
-        if (pre.isNotEmpty()) ic.setComposingText(displayPreedit(), 1)
-        else if (composing && committed.isEmpty()) ic.setComposingText("", 1)
+        if (!rawKeyEditor) {
+            if (pre.isNotEmpty()) ic.setComposingText(displayPreedit(), 1)
+            else if (composing && committed.isEmpty()) ic.setComposingText("", 1)
+        }
         composing = pre.isNotEmpty()
         if (!composing && syllableSplit) {
             syllableSplit = false
@@ -5700,7 +5750,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             needsRender = true
         }
         if (composing || clipboardCommit) cancelPrediction()
-        else if (committed.isNotEmpty() && !passwordEditor) schedulePrediction("live")
+        else if (committed.isNotEmpty() && !passwordEditor && !rawKeyEditor) schedulePrediction("live")
         val previousEnglish = english
         english = r.optString("lang_mode") == "en"
         if (!english && shiftState != 0) shiftState = 0

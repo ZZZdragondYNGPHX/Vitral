@@ -482,4 +482,215 @@ class KeyboardInteractionTest {
         assertTrue(shouldAutoCapitalize(autoCapEnabled = true, autoCapMode = 1, beforeCursor = "", manualLowercaseOverride = false))
         assertFalse(shouldAutoCapitalize(autoCapEnabled = true, autoCapMode = 1, beforeCursor = "a", manualLowercaseOverride = false))
     }
+
+    @Test
+    fun spatial2dTouchHintIgnoresNormalInKeyTapsAndKeepsEdgeNeighbors() {
+        val w = 100f
+        val h = 120f
+        // Vertically aligned and staggered neighbors mirroring h/u, j/n, c/d layout.
+        val primaryH = SpatialKeyCenter('h', 500f, 180f, w, h)
+        val keys =
+            listOf(
+                SpatialKeyCenter('y', 450f, 60f, w, h),
+                SpatialKeyCenter('u', 500f, 60f, w, h),
+                SpatialKeyCenter('g', 400f, 180f, w, h),
+                primaryH,
+                SpatialKeyCenter('j', 600f, 180f, w, h),
+                SpatialKeyCenter('b', 450f, 300f, w, h),
+                SpatialKeyCenter('n', 500f, 300f, w, h),
+            )
+
+        // Normal taps within +-15%..+-20% of center (vertical, horizontal, diagonal) stay silent.
+        val interiorOffsets =
+            listOf(
+                0f to -0.15f,
+                0f to 0.15f,
+                0f to -0.20f,
+                0f to 0.20f,
+                -0.18f to 0f,
+                0.18f to 0f,
+                -0.20f to -0.20f,
+                0.20f to 0.20f,
+            )
+        for ((dxRatio, dyRatio) in interiorOffsets) {
+            val hint =
+                computeSpatialTouchHint(
+                    tapX = primaryH.cx + w * dxRatio,
+                    tapY = primaryH.cy + h * dyRatio,
+                    primary = primaryH,
+                    allLetters = keys,
+                )
+            assertTrue(
+                "Expected empty spatial hint for interior offset ($dxRatio, $dyRatio)",
+                hint.isEmpty,
+            )
+        }
+
+        // Genuine top-edge tap still captures vertically aligned 'u'.
+        val topEdge =
+            computeSpatialTouchHint(
+                tapX = primaryH.cx,
+                tapY = primaryH.cy - h * 0.36f,
+                primary = primaryH,
+                allLetters = keys,
+            )
+        assertFalse(topEdge.isEmpty)
+        assertEquals('u'.code, topEdge.alt1Char)
+
+        // Genuine bottom-edge tap still captures vertically aligned 'n'.
+        val bottomEdge =
+            computeSpatialTouchHint(
+                tapX = primaryH.cx,
+                tapY = primaryH.cy + h * 0.36f,
+                primary = primaryH,
+                allLetters = keys,
+            )
+        assertFalse(bottomEdge.isEmpty)
+        assertEquals('n'.code, bottomEdge.alt1Char)
+
+        // Genuine left-edge tap still captures horizontal neighbor 'g'.
+        val leftEdge =
+            computeSpatialTouchHint(
+                tapX = primaryH.cx - w * 0.36f,
+                tapY = primaryH.cy,
+                primary = primaryH,
+                allLetters = keys,
+            )
+        assertFalse(leftEdge.isEmpty)
+        assertEquals('g'.code, leftEdge.alt1Char)
+    }
+
+    @Test
+    fun rawKeyEditorHostComposingAndRestartPreservationPolicy() {
+        assertFalse(shouldUseHostComposing(android.text.InputType.TYPE_NULL))
+        assertTrue(shouldUseHostComposing(android.text.InputType.TYPE_CLASS_TEXT))
+        assertTrue(shouldUseHostComposing(android.text.InputType.TYPE_CLASS_NUMBER))
+
+        // Same TYPE_NULL remote-stream app restarting input preserves active session.
+        assertTrue(
+            shouldPreserveRawRestart(
+                restarting = true,
+                active = true,
+                rawKeyEditor = true,
+                activePackageName = "com.limelight",
+                currentNoPersonalizedLearning = false,
+                nextInputType = android.text.InputType.TYPE_NULL,
+                nextPackageName = "com.limelight",
+                nextNoPersonalizedLearning = false,
+            )
+        )
+        assertTrue(
+            shouldPreserveRawRestart(
+                restarting = true,
+                active = true,
+                rawKeyEditor = true,
+                activePackageName = "com.limelight",
+                currentNoPersonalizedLearning = true,
+                nextInputType = android.text.InputType.TYPE_NULL,
+                nextPackageName = "com.limelight",
+                nextNoPersonalizedLearning = true,
+            )
+        )
+        // Fresh start (restarting = false) always resets editor.
+        assertFalse(
+            shouldPreserveRawRestart(
+                restarting = false,
+                active = true,
+                rawKeyEditor = true,
+                activePackageName = "com.limelight",
+                currentNoPersonalizedLearning = false,
+                nextInputType = android.text.InputType.TYPE_NULL,
+                nextPackageName = "com.limelight",
+                nextNoPersonalizedLearning = false,
+            )
+        )
+        // Inactive IME session never preserves.
+        assertFalse(
+            shouldPreserveRawRestart(
+                restarting = true,
+                active = false,
+                rawKeyEditor = true,
+                activePackageName = "com.limelight",
+                currentNoPersonalizedLearning = false,
+                nextInputType = android.text.InputType.TYPE_NULL,
+                nextPackageName = "com.limelight",
+                nextNoPersonalizedLearning = false,
+            )
+        )
+        // Normal text editor restart still resets editor.
+        assertFalse(
+            shouldPreserveRawRestart(
+                restarting = true,
+                active = true,
+                rawKeyEditor = false,
+                activePackageName = "com.example.chat",
+                currentNoPersonalizedLearning = false,
+                nextInputType = android.text.InputType.TYPE_CLASS_TEXT,
+                nextPackageName = "com.example.chat",
+                nextNoPersonalizedLearning = false,
+            )
+        )
+        // Switching to a different app or to a real text input or null EditorInfo resets editor.
+        assertFalse(
+            shouldPreserveRawRestart(
+                restarting = true,
+                active = true,
+                rawKeyEditor = true,
+                activePackageName = "com.limelight",
+                currentNoPersonalizedLearning = false,
+                nextInputType = android.text.InputType.TYPE_NULL,
+                nextPackageName = "com.other.app",
+                nextNoPersonalizedLearning = false,
+            )
+        )
+        assertFalse(
+            shouldPreserveRawRestart(
+                restarting = true,
+                active = true,
+                rawKeyEditor = true,
+                activePackageName = "com.limelight",
+                currentNoPersonalizedLearning = false,
+                nextInputType = android.text.InputType.TYPE_CLASS_TEXT,
+                nextPackageName = "com.limelight",
+                nextNoPersonalizedLearning = false,
+            )
+        )
+        assertFalse(
+            shouldPreserveRawRestart(
+                restarting = true,
+                active = true,
+                rawKeyEditor = true,
+                activePackageName = "com.limelight",
+                currentNoPersonalizedLearning = false,
+                nextInputType = null,
+                nextPackageName = "com.limelight",
+                nextNoPersonalizedLearning = false,
+            )
+        )
+        // Changing noPersonalizedLearning policy in either direction must not preserve the old session.
+        assertFalse(
+            shouldPreserveRawRestart(
+                restarting = true,
+                active = true,
+                rawKeyEditor = true,
+                activePackageName = "com.limelight",
+                currentNoPersonalizedLearning = false,
+                nextInputType = android.text.InputType.TYPE_NULL,
+                nextPackageName = "com.limelight",
+                nextNoPersonalizedLearning = true,
+            )
+        )
+        assertFalse(
+            shouldPreserveRawRestart(
+                restarting = true,
+                active = true,
+                rawKeyEditor = true,
+                activePackageName = "com.limelight",
+                currentNoPersonalizedLearning = true,
+                nextInputType = android.text.InputType.TYPE_NULL,
+                nextPackageName = "com.limelight",
+                nextNoPersonalizedLearning = false,
+            )
+        )
+    }
 }

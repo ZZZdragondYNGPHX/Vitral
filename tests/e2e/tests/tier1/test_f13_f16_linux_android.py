@@ -442,6 +442,7 @@ def test_f16_android_hw_mode2_600ms_retroactive_glow_and_tap_override(
 
 @pytest.mark.tier1
 @pytest.mark.requires_android
+@pytest.mark.timeout(150)
 def test_f16_android_compose_settings_and_gradle_unit_tests_pass(
     vitral_target: VitralTarget,
 ) -> None:

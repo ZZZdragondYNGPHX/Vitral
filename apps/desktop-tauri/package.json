@@ -1,9 +1,11 @@
 {
   "name": "@vitral/desktop-tauri",
   "private": true,
-  "version": "0.4.22",
+  "version": "0.4.23",
   "type": "module",
   "scripts": {
+    "dev": "../../scripts/locked-run.sh cargo tauri dev",
+    "build": "../../scripts/locked-run.sh cargo tauri build -- --locked",
     "test:tokens": "node tests/tokens.test.mjs"
   }
 }

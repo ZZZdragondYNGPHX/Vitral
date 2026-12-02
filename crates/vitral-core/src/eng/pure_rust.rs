@@ -725,14 +725,9 @@ impl PureRustEngine {
                             .last()
                             .unwrap_or("");
                         reading == raw_prefix
-                            && !raw_input[candidate.consumed_len..]
-                                .chars()
-                                .next()
-                                .is_some_and(|ch| {
-                                    ch.is_ascii_alphabetic()
-                                        && crate::imp::xiaohe::canonical_syllable_set()
-                                            .contains(format!("{last}{ch}").as_str())
-                                })
+                            && super::quanpin::valid_quanpin_prefix_boundary(
+                                raw_input, candidate.consumed_len, last,
+                            )
                     })
                     && lengths.insert(candidate.consumed_len)
                 {
@@ -751,7 +746,18 @@ impl PureRustEngine {
             }
             // Preserve the best sentences, then expose selectable prefixes and homophones.
             singles.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let head_count = 2_usize.saturating_sub(pinned_items.len()).min(full.len());
+            let head = if prefixes.is_empty() && schema == SchemaKind::RimeIce {
+                full.iter().filter(|c| {
+                    corpus.word_weight(&c.canonical).is_some()
+                        && super::quanpin::matches_exact_reading(
+                            &c.item.comment.split_whitespace().map(str::to_owned).collect::<Vec<_>>(),
+                            raw_input, false,
+                        )
+                }).take(8).count().max(2)
+            } else {
+                2
+            };
+            let head_count = head.saturating_sub(pinned_items.len()).min(full.len());
             let rest_full = full.split_off(head_count);
             let rest_singles = singles.split_off(singles.len().min(2));
             full.extend(prefixes);
@@ -1666,6 +1672,36 @@ mod device_tests {
             .iter()
             .any(|c| c.canonical == "我要" && c.consumed_len == 6));
     }
+    #[test]
+    fn bundled_quanpin_ji_prefixes_remain_selectable() {
+        let assets = crate::imp::polyphone::default_assets_dir_candidates().unwrap();
+        let engine = PureRustEngine::new(Some(&assets));
+        // Fix the winning homophone so this tests boundaries rather than corpus ranking.
+        let mut imported = ImportedLexiconIndex::new(None);
+        imported.inject_hotwords(&[crate::imp::ImportedLexiconEntry {
+            text: "我几".into(),
+            pinyin: "wo ji".into(),
+            toned_pinyin: "wo ji".into(),
+            xiaohe: crate::imp::xiaohe::pinyin_phrase_to_xiaohe("wo ji"),
+            weight: 500_000,
+        }]);
+        for (code, word, reading, end) in [
+            ("jinian", "几", "ji", 2),
+            ("wojinian", "我几", "wo ji", 4),
+        ] {
+            let candidates = engine.query_all_candidates_contextual(
+                code, SchemaKind::RimeIce, OpenCcMode::Simplified,
+                Some(&imported), None, None, None, false,
+            );
+            assert!(candidates.iter().any(|c| c.canonical == word && c.consumed_len == end
+                && c.item.comment == reading), "{code}: {candidates:?}");
+            if word == "我几" {
+                assert!(candidates.iter().take(3).any(|c| c.canonical == word),
+                    "{code}: {candidates:?}");
+            }
+        }
+    }
+
     #[test]
     fn bundled_corpus_device_inputs() {
         let assets =

@@ -385,6 +385,58 @@ fn exact_reading_end(edges: &[Vec<SyllableEdge>]) -> usize {
     reachable.iter().rposition(|found| *found).unwrap_or(0)
 }
 
+// Reachability uses only complete, unedited syllables, matching exact_reading_end.
+fn exact_suffix_reachability(dag: &SyllableDag) -> Vec<bool> {
+    let target_end = if dag.exact_end > 0 { dag.exact_end } else { dag.len };
+    let mut reachable = vec![false; dag.len + 1];
+    reachable[target_end] = true;
+    for start in (0..target_end).rev() {
+        reachable[start] = dag.edges[start].iter().any(|(end, syllable, penalty, edits)| {
+            *penalty == 0.0 && *edits == 0
+                && (dag.len == 1 || !matches!(syllable.as_ref(), "m" | "n"))
+                && *end <= target_end && reachable[*end]
+        });
+    }
+    reachable
+}
+
+fn valid_prefix_boundary(
+    dag: &SyllableDag,
+    reachable: &[bool],
+    end: usize,
+    last_syllable: &str,
+) -> bool {
+    let Some(last_start) = end.checked_sub(last_syllable.len()) else {
+        return false;
+    };
+    if end > dag.len || last_syllable.is_empty()
+        || !canonical_syllable_set().contains(last_syllable)
+    {
+        return false;
+    }
+    if dag.exact_end == dag.len && !reachable[end] {
+        return false;
+    }
+    dag.barriers[end] || !dag.edges[last_start].iter().any(|(next, _, penalty, edits)| {
+        *next > end && *penalty == 0.0 && *edits == 0
+            && ((*next <= dag.exact_end && reachable[*next]) || *next == dag.len)
+    })
+}
+
+/// Check a raw-input prefix against complete alternative syllable segmentations.
+pub(super) fn valid_quanpin_prefix_boundary(
+    code: &str,
+    consumed_len: usize,
+    last_syllable: &str,
+) -> bool {
+    let Some(prefix) = code.get(..consumed_len) else {
+        return false;
+    };
+    let end = prefix.bytes().filter(u8::is_ascii_alphabetic).count();
+    let dag = build_quanpin_syllable_paths(code, false);
+    valid_prefix_boundary(&dag, &exact_suffix_reachability(&dag), end, last_syllable)
+}
+
 /// Build syllable edges from Xiaohe Shuangpin (`double_pinyin_flypy`) input.
 fn build_xiaohe_syllable_paths(raw_input: &str) -> SyllableDag {
     let letters: String = raw_input
@@ -615,12 +667,13 @@ fn add_fuzzy_syllables(edges: &mut [Vec<SyllableEdge>], pairs: FuzzyPairs, flypy
                     }
                 }
             };
+            let fuzzy_penalty = if flypy { 1.5 } else { 4.0 };
             if let Some(other) = other_initial {
-                add(other, 1.5);
+                add(other, fuzzy_penalty);
             }
-            for (base, cost) in [(base, 1.5)]
+            for (base, cost) in [(base, fuzzy_penalty)]
                 .into_iter()
-                .chain(other_initial.map(|s| (s, 3.0)))
+                .chain(other_initial.map(|s| (s, fuzzy_penalty * 2.0)))
             {
                 for (index, &(_, a, b)) in FUZZY_FINALS.iter().enumerate() {
                     if !pairs.includes(FUZZY_INITIALS.len() + index) {
@@ -729,7 +782,9 @@ pub(super) fn decode_quanpin_with_touch(
     let exact = add_touch_syllables(
         &mut dag, raw_input, touch_hints, correction_level, false, syllable_split,
     ).then(|| exact_word_match(raw_input, false, corpus, imported, retention));
-    let protected_input = exact.filter(ExactWordMatch::protects_spatial).map(|_| raw_input);
+    let protected_input = exact.filter(|exact| {
+        exact.protects_spatial() || dag.exact_end == dag.len
+    }).map(|_| raw_input);
     let mut incoming = Vec::new();
     let mut candidates = decode_from_syllable_dag(
         &dag,
@@ -1353,14 +1408,24 @@ fn decode_from_syllable_dag(
     for pos in 0..=n {
         if pos > 0 {
             if let Some(code) = protected_input.filter(|_| pos == n) {
+                let paths = BeamPaths { beams: &beams, edges: &word_edges };
                 spatial_cap = incoming[pos].iter().filter_map(|step| {
-                    let index = usize::from(step.edge);
-                    if step.start != 0 || step.spatial_edits != 0 {
+                    if step.spatial_edits != 0 {
                         return None;
                     }
-                    let edge = &word_edges[0][index];
-                    is_exact_word(edge, &readings, code)
-                        .then_some(step.score - full_span_frecency_bonuses[index] - 0.1)
+                    let exact = if use_barriers {
+                        paths.reverse_edges(Some(*step)).all(|edge| {
+                            edge.split_penalty == 0.0 && edge.text.chars().all(crate::ret::is_cjk)
+                        })
+                    } else {
+                        step.start == 0 && is_exact_word(paths.edge(*step), &readings, code)
+                    };
+                    let bonus = if step.start == 0 {
+                        full_span_frecency_bonuses[usize::from(step.edge)]
+                    } else {
+                        0.0
+                    };
+                    exact.then_some(step.score - bonus - 4.0)
                 }).reduce(f64::max);
                 if let Some(cap) = spatial_cap {
                     for step in &mut incoming[pos] {
@@ -1639,7 +1704,19 @@ fn decode_from_syllable_dag(
         }
     }
     homophones.sort_by(|a, b| a.3.cmp(&b.3).then_with(|| b.1.total_cmp(&a.1)));
-    let floor = out.iter().map(|c| c.score).reduce(f64::min).unwrap_or(0.0) - 1.0;
+    let exact_word_reading = |candidate: &QuanpinCandidate| {
+        homophones.iter().any(|(_, _, reading, zero_split)| {
+            !zero_split && candidate.syllables.iter().map(String::as_str)
+                .eq(reading.syllables(&readings).iter().copied())
+        })
+    };
+    // Alternate readings must not drag the unexpanded exact homophones below
+    // fuzzy or spatial words. Anchor them to the retained exact whole words.
+    let floor = out.iter().filter(|c| {
+        c.spatial_edits == 0 && c.segments.len() == 1 && exact_word_reading(c)
+    }).map(|c| c.score).reduce(f64::min)
+        .or_else(|| out.iter().map(|c| c.score).reduce(f64::min))
+        .unwrap_or(0.0) - 1.0;
     let max_raw_ln = homophones
         .iter()
         .map(|c| c.1)
@@ -1653,7 +1730,7 @@ fn decode_from_syllable_dag(
         .unwrap_or(floor)
         - 1.0;
     let mut single_count = 0;
-    for (word, raw_ln, reading, zero_split) in homophones {
+    for &(word, raw_ln, reading, zero_split) in &homophones {
         if reading.len == 1 {
             if single_count == 120 {
                 continue;
@@ -1675,6 +1752,27 @@ fn decode_from_syllable_dag(
                 syllables: reading.owned(&readings),
                 segments: vec![word.to_owned()],
             });
+        }
+    }
+
+    if let Some(exact_floor) = out.iter()
+        .filter(|c| use_barriers && c.spatial_edits == 0 && exact_word_reading(c))
+        .map(|c| c.score).reduce(f64::min)
+    {
+        // Keep ordinary fuzzy whole words behind the exact dictionary reading.
+        // Learned phrases retain the score needed to cross scattered exact characters.
+        for candidate in &mut out {
+            if candidate.spatial_edits == 0 && candidate.segments.len() == 1
+                && candidate.full_span_frecency_bonus == 0.0
+                && word_edges[0].iter().any(|edge| {
+                    edge.end == n && edge.text == candidate.text && edge.spatial_edits == 0
+                        && edge.split_penalty > edge.zero_split_penalty
+                        && candidate.syllables.iter().map(String::as_str)
+                            .eq(edge.reading.syllables(&readings).iter().copied())
+                })
+            {
+                candidate.cap_score(exact_floor - 1.0);
+            }
         }
     }
 
@@ -1724,7 +1822,19 @@ fn decode_from_syllable_dag(
         }
     }
 
-    if protected_input.is_some() {
+    if spatial_cap.is_some() {
+        let exact_reading = |candidate: &QuanpinCandidate| {
+            candidate.spatial_edits == 0 && protected_input.is_some_and(|code| {
+                matches_exact_reading(&candidate.syllables, code, !use_barriers)
+            })
+        };
+        let has_exact_word = out.iter().any(|c| c.segments.len() == 1 && exact_reading(c));
+        let exact_floor = out.iter().filter(|c| {
+            exact_reading(c) && (!has_exact_word || c.segments.len() == 1)
+        }).map(|candidate| candidate.score).reduce(f64::min);
+        if let Some(floor) = exact_floor {
+            spatial_cap = spatial_cap.map(|cap| cap.min(floor - 1.0));
+        }
         for candidate in out.iter_mut().filter(|candidate| candidate.spatial_edits > 0) {
             if let Some(cap) = spatial_cap {
                 candidate.cap_score(cap);
@@ -1739,10 +1849,27 @@ fn decode_from_syllable_dag(
 
     // Keep full sentences first, then one best path per prefix and first-syllable homophones.
     // Prefixes are separate selectable spans and do not compete for the full-sentence beam.
+    let exact_suffix_reachable = exact_suffix_reachability(dag);
+    let exact_prefix_edge = |edge: &WordEdge<'_>| {
+        if !use_barriers {
+            return true;
+        }
+        if edge.split_penalty != 0.0 {
+            return false;
+        }
+        let syllables = edge.reading.syllables(&readings);
+        valid_prefix_boundary(
+            dag, &exact_suffix_reachable, edge.end, syllables.last().copied().unwrap_or(""),
+        )
+    };
     for end in (1..n).rev() {
         if let Some(step) = beams[end]
             .iter()
-            .find(|st| st.all_cjk && st.step.is_some_and(|step| step.spatial_edits == 0))
+            .find(|st| st.all_cjk && st.step.is_some_and(|step| {
+                step.spatial_edits == 0 && (!use_barriers
+                    || (paths.reverse_edges(Some(step)).all(|edge| edge.split_penalty == 0.0)
+                        && exact_prefix_edge(paths.edge(step))))
+            }))
             .and_then(|st| st.step)
         {
             if let Some(candidate) = beam_candidate(
@@ -1760,6 +1887,7 @@ fn decode_from_syllable_dag(
     }
     for edge in &word_edges[0] {
         if edge.spatial_edits == 0
+            && exact_prefix_edge(edge)
             && edge.end < n
             && edge.reading.len == 1
             && edge.text.chars().count() == 1
@@ -1784,6 +1912,7 @@ fn decode_from_syllable_dag(
     let floor = out.iter().map(|c| c.score).reduce(f64::min).unwrap_or(0.0) - 1.0;
     for edge in &word_edges[0] {
         if edge.spatial_edits > 0
+            || !exact_prefix_edge(edge)
             || edge.end >= n
             || edge.reading.len != 1
             || !seen_prefix_readings.insert((edge.end, edge.reading.syllables(&readings)[0]))
@@ -2129,14 +2258,17 @@ fn append_corrections(
     let word_only = flypy || exact.weight > 0
         || (dag.exact_end >= 8 && has_full_chinese && can_complete_tail);
     let require_evidence = dag.exact_end == dag.len;
+    let protect_sentence = !flypy && dag.exact_end == dag.len && exact.weight == 0;
     let exact_score = candidates.iter()
-        .filter(|c| c.consumed_len == dag.len && c.segments.len() == 1
+        .filter(|c| c.consumed_len == dag.len && (protect_sentence || c.segments.len() == 1)
             && matches_exact_reading(&c.syllables, raw_input, flypy))
         .map(|c| c.score)
-        .max_by(f64::total_cmp);
+        .reduce(|a, b| if protect_sentence { a.min(b) } else { a.max(b) });
     let plan = correction_plan(raw_input, flypy, level);
     let edits = correction_dags(&plan, syllable_split, corpus, imported, retention);
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<_> = candidates.iter()
+        .filter(|c| c.consumed_len == dag.len)
+        .map(|c| c.text.clone()).collect();
     for edit in edits.iter()
         .filter(|edit| (!word_only || edit.word_weight > 0)
             && (!require_evidence || edit.word_weight.max(edit.tail_weight) > 0)
@@ -2159,7 +2291,8 @@ fn append_corrections(
             candidate.consumed_len = dag.len;
             candidate.score -= 6.0;
             if let Some(score) = exact_score {
-                candidate.cap_score(score - 0.1);
+                candidate.cap_score(score - if protect_sentence { 4.0 } else { 0.1 });
+                candidate.spatial_guarded = protect_sentence;
             }
             candidates.push(candidate);
         }
@@ -2612,6 +2745,51 @@ mod regression_tests {
     use super::*;
 
     #[test]
+    fn exact_quanpin_prefixes_require_viable_longer_syllables() {
+        for (code, end, last, expected) in [
+            ("jinian", 2, "ji", true),
+            ("wojinian", 4, "ji", true),
+            ("woyaoquka", 7, "qu", true),
+            ("xiang", 2, "xi", false),
+            ("shiji", 2, "sh", false),
+            ("shiji", 4, "ji", false),
+            ("shiji", 3, "shi", true),
+            ("shi'ji'ce'shi", 6, "ji", true),
+            ("jini", 2, "ji", true),
+            ("shij", 1, "s", false),
+            ("shij", 3, "shi", true),
+            ("jinian", 1, "ji", false),
+            ("jinian", 20, "ji", false),
+        ] {
+            assert_eq!(valid_quanpin_prefix_boundary(code, end, last), expected,
+                "{code}, end={end}, last={last}");
+        }
+        let assets = crate::imp::polyphone::default_assets_dir_candidates().unwrap();
+        let corpus = RimeDictCorpus::load_or_fallback(Some(&assets));
+        // Fix the winning homophone so this tests boundaries rather than corpus ranking.
+        let mut imported = ImportedLexiconIndex::new(None);
+        imported.inject_hotwords(&[crate::imp::ImportedLexiconEntry {
+            text: "我几".into(),
+            pinyin: "wo ji".into(),
+            toned_pinyin: "wo ji".into(),
+            xiaohe: crate::imp::xiaohe::pinyin_phrase_to_xiaohe("wo ji"),
+            weight: 500_000,
+        }]);
+        for (code, word, reading, end) in [
+            ("jinian", "几", "ji", 2),
+            ("wojinian", "我几", "wo ji", 4),
+            ("woyaoquka", "我要去", "wo yao qu", 7),
+        ] {
+            let candidates = decode_quanpin_with_touch(
+                code, &corpus, None, Some(&imported), None, 40, FuzzyPairs::NONE, false, "",
+                TypoCorrectionLevel::Standard, None,
+            );
+            assert!(candidates.iter().any(|c| c.text == word && c.consumed_len == end
+                && c.syllables.join(" ") == reading), "{code}: {candidates:?}");
+        }
+    }
+
+    #[test]
     fn exact_dictionary_words_reject_loose_typo_edits() {
         for level in [TypoCorrectionLevel::Standard, TypoCorrectionLevel::Aggressive] {
             let exact = ExactWordMatch { weight: 4965, personal: false };
@@ -2646,6 +2824,42 @@ mod regression_tests {
             assert!(!spatial.is_empty(), "{candidates:?}");
             assert!(spatial.len() <= 2, "{candidates:?}");
             assert!(spatial.iter().all(|(index, c)| *index > 0 && c.consumed_len == 5 && c.spatial_guarded && c.score < candidates[0].score));
+        }
+    }
+
+    #[test]
+    fn exact_quanpin_paths_guard_sentences_and_reject_inexact_prefixes() {
+        use crate::eng::SpatialAlt;
+
+        let assets = crate::imp::polyphone::default_assets_dir_candidates().unwrap();
+        let corpus = RimeDictCorpus::load_or_fallback(Some(&assets));
+        for code in ["shiji", "shi'ji'ce'shi"] {
+            let hints: Vec<_> = code.bytes().map(|primary| {
+                let ch = match primary {
+                    b'h' => b'u',
+                    b'j' => b'n',
+                    b'c' => b'd',
+                    _ => primary,
+                };
+                TouchKeyHint::new(primary, [Some(SpatialAlt { ch, penalty: 1.0 }), None])
+            }).collect();
+            let candidates = decode_quanpin_with_touch(
+                code, &corpus, None, None, None, 40, FuzzyPairs::ALL, false, "",
+                TypoCorrectionLevel::Standard, Some(&hints),
+            );
+            let exact_floor = candidates.iter().filter(|c| {
+                c.consumed_len == code.len() && matches_exact_reading(&c.syllables, code, false)
+                    && (code != "shiji" || c.segments.len() == 1)
+            }).map(|c| c.score).reduce(f64::min).unwrap();
+            let spatial: Vec<_> = candidates.iter().filter(|c| c.spatial_edits > 0).collect();
+            assert!(!spatial.is_empty(), "{code}: {candidates:?}");
+            assert!(spatial.iter().all(|c| c.spatial_guarded && c.score < exact_floor), "{code}: {spatial:?}");
+            for candidate in candidates.iter().filter(|c| c.consumed_len < code.len()) {
+                assert_eq!(candidate.syllables.concat(), code[..candidate.consumed_len].replace('\'', ""),
+                    "{code}: {candidate:?}");
+            }
+            assert!(candidates.iter().all(|c| c.consumed_len == code.len()
+                || !matches!(c.text.as_str(), "时间" | "时候" | "是机车" | "是基础")), "{candidates:?}");
         }
     }
 

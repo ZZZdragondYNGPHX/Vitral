@@ -3325,7 +3325,7 @@ impl EngineState {
         let base_pinned = base_pairs.iter().take_while(|c| c.item.pinned).count();
         let spatial_texts: HashSet<String> = base_pairs
             .iter()
-            .filter(|c| c.spatial_edits > 0 && c.consumed_len == code.len())
+            .filter(|c| (c.spatial_edits > 0 || c.spatial_guarded) && c.consumed_len == code.len())
             .map(|c| c.item.text.clone())
             .collect();
         let mut language_candidates = Vec::new();
@@ -3389,9 +3389,7 @@ impl EngineState {
                     .rposition(|(item, _)| item.pinned)
                     .map_or(priority_words, |index| priority_words.max(index + 1));
                 // Keep personal matches and abbreviations ahead of selectable prefixes.
-                let head_count = (priority_count + priority_words.max(2)).min(partial_at);
                 let partials = merged.split_off(partial_at);
-                let rest_full = merged.split_off(head_count);
                 let mut prefixes = Vec::new();
                 let mut singles = Vec::new();
                 let mut remaining = Vec::new();
@@ -3405,7 +3403,16 @@ impl EngineState {
                     else {
                         unreachable!();
                     };
-                    if canonical.chars().count() > 1 && lengths.insert(*consumed_len) {
+                    if canonical.chars().count() > 1
+                        && (flypy || {
+                            let reading: String = pair.0.comment.split_whitespace().collect();
+                            let raw_prefix = code[..*consumed_len].replace(['\'', ' '], "");
+                            let last = pair.0.comment.split_whitespace().last().unwrap_or("");
+                            reading == raw_prefix
+                                && quanpin::valid_quanpin_prefix_boundary(code, *consumed_len, last)
+                        })
+                        && lengths.insert(*consumed_len)
+                    {
                         prefixes.push(pair);
                     } else if canonical.chars().count() == 1
                         && pair.0.comment.split_whitespace().count() == 1
@@ -3416,6 +3423,19 @@ impl EngineState {
                         remaining.push(pair);
                     }
                 }
+                let head = if prefixes.is_empty() && !flypy {
+                    merged.iter().filter(|(item, origin)| {
+                        corpus.word_weight(origin.canonical()).is_some()
+                            && quanpin::matches_exact_reading(
+                                &item.comment.split_whitespace().map(str::to_owned).collect::<Vec<_>>(),
+                                code, false,
+                            )
+                    }).take(8).count().max(2)
+                } else {
+                    2
+                };
+                let head_count = (priority_count + priority_words.max(head)).min(partial_at);
+                let rest_full = merged.split_off(head_count);
                 merged.extend(prefixes);
                 merged.extend(singles);
                 merged.extend(rest_full);
@@ -3466,7 +3486,7 @@ impl EngineState {
             origin, CandidateOrigin::PureRust { spatial_guarded: true, .. }
         );
         if merged.iter().any(|(_, origin)| guarded(origin)) {
-            let exact = merged.iter().position(|(item, origin)| {
+            let exact_reading = |item: &CandidateItem, origin: &CandidateOrigin| {
                 !guarded(origin) && candidate_group(origin) == 1 && match origin {
                     CandidateOrigin::Overlay { .. } => !matches!(item.comment.as_str(), "续写" | "简拼"),
                     _ => {
@@ -3474,6 +3494,16 @@ impl EngineState {
                         quanpin::matches_exact_reading(&syllables, code, flypy)
                     }
                 }
+            };
+            let whole_word = |origin: &CandidateOrigin| {
+                corpus.word_weight(origin.canonical()).is_some()
+                    || imported.lookup_imported_score(origin.canonical()).is_some()
+            };
+            let has_exact_word = merged.iter().any(|(item, origin)| {
+                whole_word(origin) && exact_reading(item, origin)
+            });
+            let exact = merged.iter().rposition(|(item, origin)| {
+                exact_reading(item, origin) && (!has_exact_word || whole_word(origin))
             });
             if let Some(exact) = exact {
                 // Personal and semantic boosts can change the order after the beam.
@@ -3778,6 +3808,16 @@ impl EngineState {
         let mut exact_words = HashSet::new();
         quanpin::visit_exact_words(self.base_code(), flypy, imported.corpus(), Some(imported), Some(retention),
             |word, _, _, _| { exact_words.insert(word.to_owned()); });
+        let exact_sentence_end = (!flypy && exact_words.is_empty()).then(|| {
+            merged.iter().rposition(|(item, origin)| {
+                matches!(origin, CandidateOrigin::PureRust { consumed_len, .. }
+                    if *consumed_len == self.base_code().len())
+                    && quanpin::matches_exact_reading(
+                        &item.comment.split_whitespace().map(str::to_owned).collect::<Vec<_>>(),
+                        self.base_code(), false,
+                    )
+            }).map(|index| index + 1)
+        }).flatten();
         let first_word = merged.iter().take_while(|(item, origin)| {
             item.pinned
                 || origin.has_personal_priority(retention, self.config.adaptive_learning)
@@ -3791,6 +3831,7 @@ impl EngineState {
             })
             .map_or(first_word, |index| first_word + index + 1)
             .max(earliest_at)
+            .max(exact_sentence_end.unwrap_or(0))
             .min(merged.len());
         for (rank, (item, origin)) in recovered.iter_mut().enumerate() {
             self.score_pair(item, origin, retention, now_ms, at + rank);
@@ -4872,6 +4913,60 @@ mod personalization_tests {
     }
 
     #[test]
+    fn android_quanpin_exact_words_and_sentence_prefixes_survive_fuzzy_touch() {
+        let assets = crate::imp::polyphone::default_assets_dir_candidates().unwrap();
+        for fuzzy in [false, true] {
+            for touch in [false, true] {
+                for code in ["shiji", "shi'ji'ce'shi"] {
+                    let (mut engine, clipboard, imported, mut retention) = fixture();
+                    engine.config.platform = "android".into();
+                    engine.config.fuzzy_pinyin = fuzzy;
+                    engine.pure_rust.reload_assets(Some(&assets));
+                    engine.pure_rust.fuzzy_pinyin = fuzzy;
+                    for primary in code.bytes() {
+                        let alternatives = match primary {
+                            b'h' => *b"uy",
+                            b'j' => *b"nm",
+                            b'c' => *b"df",
+                            _ => [primary; 2],
+                        };
+                        let hint = if touch && primary.is_ascii_alphabetic() {
+                            TouchKeyHint::new(primary, alternatives.map(|ch| {
+                                Some(SpatialAlt { ch, penalty: 1.0 })
+                            }))
+                        } else {
+                            TouchKeyHint::default()
+                        };
+                        engine.process_touch_key(
+                            u32::from(primary), 0, SwipeDir::None, hint,
+                            &clipboard, &imported, &mut retention,
+                        ).unwrap();
+                    }
+                    let candidates = &engine.current_candidates;
+                    eprintln!("{code}, fuzzy={fuzzy}, touch={touch}: {:?}", candidates.iter()
+                        .take(12).map(|c| (&c.text, &c.comment)).collect::<Vec<_>>());
+                    let position = |word: &str| candidates.iter().position(|c| c.text == word)
+                        .unwrap_or_else(|| panic!("{word} missing: {candidates:?}"));
+                    if code == "shiji" {
+                        for word in ["实际", "世纪", "时机", "十几", "事迹", "试剂", "史记", "诗集"] {
+                            assert!(position(word) < position("是"), "{word}: {candidates:?}");
+                            assert!(position(word) < position("时"), "{word}: {candidates:?}");
+                        }
+                        assert!(candidates.iter().take(8).all(|c| c.comment == "shi ji"), "{candidates:?}");
+                        assert!(candidates.iter().all(|c| c.comment != "si ji"), "{candidates:?}");
+                    } else {
+                        assert_eq!(candidates[0].text, "实际测试", "{candidates:?}");
+                        assert!(position("实际") <= 2, "{candidates:?}");
+                        assert!(candidates.iter().take(12).all(|c| !matches!(c.text.as_str(),
+                            "实际的是" | "是你测试" | "随机测试" | "是机车" | "是基础" | "时间" | "时候"
+                        )), "{candidates:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn touch_keys_respect_exact_word_and_disabled_corrections() {
         let (mut engine, clipboard, imported, mut retention) = fixture();
         engine.pure_rust.typo_correction_level = TypoCorrectionLevel::Aggressive;
@@ -5722,6 +5817,46 @@ mod personalization_tests {
                 e.candidate_origins[0],
                 CandidateOrigin::PureRust { consumed_len, .. } if consumed_len == code.len()
             ));
+        }
+    }
+
+    #[test]
+    fn quanpin_ji_prefixes_remain_selectable() {
+        let assets = crate::imp::polyphone::default_assets_dir_candidates().unwrap();
+        // Fix the winning homophone so this tests boundaries rather than corpus ranking.
+        let mut imported = ImportedLexiconIndex::new(None);
+        imported.inject_hotwords(&[crate::imp::ImportedLexiconEntry {
+            text: "我几".into(),
+            pinyin: "wo ji".into(),
+            toned_pinyin: "wo ji".into(),
+            xiaohe: crate::imp::xiaohe::pinyin_phrase_to_xiaohe("wo ji"),
+            weight: 500_000,
+        }]);
+        for (code, word, reading, end) in [
+            ("jinian", "几", "ji", 2),
+            ("wojinian", "我几", "wo ji", 4),
+        ] {
+            let (mut engine, clipboard, _, mut retention) = fixture();
+            engine.pure_rust = PureRustEngine::new(Some(&assets));
+            engine.config.platform = "android".into();
+            engine.set_raw_input(code.into());
+            let mut action = engine.process_key_pure_rust(
+                0, &clipboard, &imported, &mut retention,
+            ).unwrap();
+            while !action.candidates.iter().any(|c| c.text == word) && engine.current_page.has_next {
+                action = engine.process_key(
+                    '=' as u32, 0, SwipeDir::None, &clipboard, &imported, &mut retention,
+                ).unwrap();
+            }
+            assert!(action.candidates.iter().zip(&engine.candidate_origins).any(|(c, origin)| {
+                c.text == word && c.comment == reading
+                    && matches!(origin, CandidateOrigin::PureRust { consumed_len, .. }
+                        if *consumed_len == end)
+            }), "{code}: {:?}", action.candidates);
+            if word == "我几" {
+                assert!(action.candidates.iter().take(3).any(|c| c.text == word),
+                    "{code}: {:?}", action.candidates);
+            }
         }
     }
 

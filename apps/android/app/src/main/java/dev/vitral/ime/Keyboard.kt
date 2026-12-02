@@ -1663,6 +1663,26 @@ internal fun shouldAutoCapitalize(
     }
 }
 
+internal fun shouldUseHostComposing(inputType: Int): Boolean =
+    inputType != android.text.InputType.TYPE_NULL
+
+internal fun shouldPreserveRawRestart(
+    restarting: Boolean,
+    active: Boolean,
+    rawKeyEditor: Boolean,
+    activePackageName: String,
+    currentNoPersonalizedLearning: Boolean,
+    nextInputType: Int?,
+    nextPackageName: String?,
+    nextNoPersonalizedLearning: Boolean,
+): Boolean =
+    restarting &&
+        active &&
+        rawKeyEditor &&
+        nextInputType == android.text.InputType.TYPE_NULL &&
+        (nextPackageName ?: "") == activePackageName &&
+        nextNoPersonalizedLearning == currentNoPersonalizedLearning
+
 /**
  * 2D Gaussian soft spatial model over all letter keys (horizontal, vertical, diagonal 8-neighborhood).
  * Returns up to 2 spatially nearby alternative lowercase letters ordered by increasing log-penalty.
@@ -1681,8 +1701,14 @@ internal fun computeSpatialTouchHint(
     }
     val adjX = tapX - biasX
     val adjY = tapY - biasY
-    val sigmaX = primary.width * 0.36f
-    val sigmaY = primary.height * 0.40f
+    if (
+        abs(adjX - primary.cx) <= primary.width * 0.24f &&
+            abs(adjY - primary.cy) <= primary.height * 0.24f
+    ) {
+        return SpatialTouchHint()
+    }
+    val sigmaX = primary.width * 0.33f
+    val sigmaY = primary.height * 0.33f
     val dx0 = (adjX - primary.cx) / sigmaX
     val dy0 = (adjY - primary.cy) / sigmaY
     val d0Sq = dx0 * dx0 + dy0 * dy0
