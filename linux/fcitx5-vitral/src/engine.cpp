@@ -48,6 +48,70 @@ static_assert(canReportIdleDeletion(CapabilityFlag::NoFlag));
 static_assert(!canReportIdleDeletion(CapabilityFlag::Password));
 static_assert(!canReportIdleDeletion(CapabilityFlag::Sensitive));
 
+struct CandidateNavigation {
+  bool handled;
+  int selected;
+  KeySym page;
+  bool selectLast;
+};
+
+constexpr CandidateNavigation navigateCandidate(KeySym key, int count, int selected,
+                                                bool hasPrev, bool hasNext,
+                                                bool composing, bool shift) {
+  if (shift)
+    return {false, selected, FcitxKey_None, false};
+  if (count == 0)
+    return {composing && (key == FcitxKey_Left || key == FcitxKey_Right),
+            selected, FcitxKey_None, false};
+  selected = std::clamp(selected, 0, count - 1);
+  if (key == FcitxKey_Left && selected > 0)
+    return {true, selected - 1, FcitxKey_None, false};
+  if (key == FcitxKey_Right && selected + 1 < count)
+    return {true, selected + 1, FcitxKey_None, false};
+  if ((key == FcitxKey_Left || key == FcitxKey_Up) && hasPrev)
+    return {true, 0, FcitxKey_Page_Up, key == FcitxKey_Left};
+  if ((key == FcitxKey_Right || key == FcitxKey_Down) && hasNext)
+    return {true, 0, FcitxKey_Page_Down, false};
+  return {key == FcitxKey_Left || key == FcitxKey_Right ||
+              key == FcitxKey_Up || key == FcitxKey_Down,
+          selected, FcitxKey_None, false};
+}
+
+// Exercise short last pages, boundaries, composing/idle state and modifiers.
+static_assert([] {
+  for (bool composing : {false, true}) {
+    for (int count = 1; count <= 5; ++count) {
+      for (int selected = 0; selected < count; ++selected) {
+        auto left = navigateCandidate(FcitxKey_Left, count, selected, false, false, composing, false);
+        auto right = navigateCandidate(FcitxKey_Right, count, selected, false, false, composing, false);
+        if (!left.handled || left.page || left.selected != std::max(0, selected - 1) ||
+            !right.handled || right.page || right.selected != std::min(count - 1, selected + 1))
+          return false;
+        for (auto key : {FcitxKey_Up, FcitxKey_Down}) {
+          auto page = navigateCandidate(key, count, selected, true, true, composing, false);
+          auto edge = navigateCandidate(key, count, selected, false, false, composing, false);
+          if (!page.handled || page.selected != 0 || page.selectLast ||
+              page.page != (key == FcitxKey_Up ? FcitxKey_Page_Up : FcitxKey_Page_Down) ||
+              !edge.handled || edge.page || edge.selected != selected)
+            return false;
+        }
+      }
+      auto prev = navigateCandidate(FcitxKey_Left, count, 0, true, true, composing, false);
+      auto next = navigateCandidate(FcitxKey_Right, count, count - 1, true, true, composing, false);
+      if (prev.page != FcitxKey_Page_Up || !prev.selectLast ||
+          next.page != FcitxKey_Page_Down || next.selectLast)
+        return false;
+    }
+  }
+  for (auto key : {FcitxKey_Left, FcitxKey_Right, FcitxKey_Up, FcitxKey_Down}) {
+    if (navigateCandidate(key, 5, 2, true, true, true, true).handled ||
+        navigateCandidate(key, 0, 0, false, false, false, false).handled)
+      return false;
+  }
+  return navigateCandidate(FcitxKey_Left, 0, 0, false, false, true, false).handled &&
+         navigateCandidate(FcitxKey_Right, 0, 0, false, false, true, false).handled;
+}());
+
 QJsonObject unpack(VitralStringResult result) {
   QJsonObject data;
   if (result.status == VITRAL_STATUS_OK && result.json_utf8) {
@@ -547,24 +611,23 @@ public:
     }
     auto list = std::dynamic_pointer_cast<CommonCandidateList>(
         ic->inputPanel().candidateList());
-    if (list && list->size() > 0 && !key.states().test(KeyState::Shift)) {
-      const bool vertical = sym == FcitxKey_Up || sym == FcitxKey_Down;
-      if (vertical || (!composing_ && (sym == FcitxKey_Left || sym == FcitxKey_Right))) {
-        const bool backward = sym == FcitxKey_Up || sym == FcitxKey_Left;
-        const int next = list->cursorIndex() + (backward ? -1 : 1);
-        if (vertical && (backward ? next < 0 && hasPrev_ : next >= list->size() && hasNext_)) {
-          auto page = backward ? FcitxKey_Page_Up : FcitxKey_Page_Down;
-          auto action =
-              unpack(vitral_process_key(core_, page, 0, VITRAL_SWIPE_DIR_NONE));
-          if (!action.isEmpty())
-            render(ic, action, backward);
-        } else {
-          list->setGlobalCursorIndex(std::clamp(next, 0, list->size() - 1));
-          ic->updateUserInterface(UserInterfaceComponent::InputPanel);
-        }
-        event.filterAndAccept();
-        return;
+    const auto navigation = navigateCandidate(
+        sym, list ? list->size() : 0, list ? list->cursorIndex() : 0,
+        hasPrev_, hasNext_, composing_, key.states().test(KeyState::Shift));
+    if (navigation.handled) {
+      if (navigation.page) {
+        auto action = unpack(vitral_process_key(core_, navigation.page, 0,
+                                               VITRAL_SWIPE_DIR_NONE));
+        if (!action.isEmpty())
+          render(ic, action, navigation.selectLast);
+      } else if (list && list->size() > 0) {
+        list->setGlobalCursorIndex(navigation.selected);
+        ic->updateUserInterface(UserInterfaceComponent::InputPanel);
       }
+      event.filterAndAccept();
+      return;
+    }
+    if (list && list->size() > 0 && !key.states().test(KeyState::Shift)) {
       if (sym == FcitxKey_space && list->cursorIndex() >= 0) {
         list->candidate(list->cursorIndex()).select(ic);
         event.filterAndAccept();
@@ -573,7 +636,6 @@ public:
     }
     const bool editingKey = sym == FcitxKey_BackSpace ||
                             sym == FcitxKey_Return || sym == FcitxKey_Escape ||
-                            sym == FcitxKey_Left || sym == FcitxKey_Right ||
                             sym == FcitxKey_Home || sym == FcitxKey_End ||
                             sym == FcitxKey_Delete ||
                             sym == FcitxKey_Page_Up ||
@@ -714,7 +776,7 @@ private:
                   auto alternative = candidates[i].toString();
                   const auto characters = alternative.toUcs4();
                   if (characters.size() > 8)
-                    alternative = QString::fromUcs4(characters.constData(), 8) + "…";
+                    alternative = QString::fromStdU32String({characters.cbegin(), characters.cbegin() + 8}) + "…";
                   alternatives.append(alternative);
                 }
                 predictionHint_ += " · 备选 " + alternatives.join(" / ");

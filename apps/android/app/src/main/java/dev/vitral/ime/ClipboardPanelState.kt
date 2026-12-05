@@ -133,8 +133,7 @@ internal fun applyShortcutEditorKey(current: String, key: String): String =
         "delete-word",
         "⌫-batch",
         "delete-before-cursor",
-        "delete-after-cursor",
-        "clear-all" -> ""
+        "delete-after-cursor" -> ""
         else -> {
             val ch = key.singleOrNull()?.lowercaseChar()
             if (ch != null && ch in 'a'..'z' && current.length < MAX_SHORTCUT_CODE_LENGTH) {

@@ -20,9 +20,6 @@ import android.view.View
 import android.widget.LinearLayout
 import dev.vitral.ime.theme.VitralTokens as T
 import kotlin.math.abs
-import kotlin.math.atan2
-import kotlin.math.hypot
-import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 
@@ -120,6 +117,80 @@ internal fun shouldDeleteHostText(
     isRepeat: Boolean,
 ): Boolean = !composingAtCallback && (!isRepeat || !startedComposingAtDispatch)
 
+internal class DeletedUndoAnchor {
+    var expectedCursor: Int = -1
+        private set
+    var awaitingCursor: Boolean = false
+        private set
+    var snapshotBefore: String? = null
+        private set
+    var snapshotAfter: String? = null
+        private set
+
+    fun record(
+        expectedCursor: Int,
+        currentSelStart: Int,
+        currentSelEnd: Int,
+        snapshotBefore: String?,
+        snapshotAfter: String?,
+    ) {
+        this.expectedCursor = expectedCursor
+        this.awaitingCursor =
+            expectedCursor >= 0 &&
+                (currentSelStart != expectedCursor || currentSelEnd != expectedCursor)
+        this.snapshotBefore = snapshotBefore
+        this.snapshotAfter = snapshotAfter
+    }
+
+    fun onSelectionUpdated(
+        candidatesStart: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+    ): Boolean {
+        if (expectedCursor < 0) return false
+        if (candidatesStart != -1 || newSelStart != newSelEnd) return false
+        if (awaitingCursor) {
+            if (newSelStart == expectedCursor) {
+                awaitingCursor = false
+                return true
+            }
+            return false
+        }
+        return newSelStart == expectedCursor
+    }
+
+    fun verifyLive(
+        currentSelStart: Int,
+        currentSelEnd: Int,
+        liveSelStart: Int?,
+        liveSelEnd: Int?,
+        hasSelectedText: Boolean,
+        liveBefore: String?,
+        liveAfter: String?,
+    ): Boolean {
+        if (expectedCursor < 0 || hasSelectedText) return false
+        if (liveSelStart != null && liveSelEnd != null) {
+            if (liveSelStart != expectedCursor || liveSelEnd != expectedCursor) return false
+        } else if (!awaitingCursor) {
+            if (currentSelStart != expectedCursor || currentSelEnd != expectedCursor) {
+                return false
+            }
+        } else if (snapshotBefore == null && snapshotAfter == null) {
+            return false
+        }
+        if (snapshotBefore != null && liveBefore != snapshotBefore) return false
+        if (snapshotAfter != null && liveAfter != snapshotAfter) return false
+        return true
+    }
+
+    fun reset() {
+        expectedCursor = -1
+        awaitingCursor = false
+        snapshotBefore = null
+        snapshotAfter = null
+    }
+}
+
 internal fun trailingWordDeleteSlice(before: String, lastCommitted: String): Pair<String, Boolean> {
     if (before.isEmpty()) return "" to false
     if (
@@ -145,245 +216,55 @@ internal fun trailingWordDeleteSlice(before: String, lastCommitted: String): Pai
     return before.substring(start) to false
 }
 
-internal const val HOLD_BATCH_MS = 1000L
+internal const val HOLD_BATCH_MS = 1500L
 internal const val BATCH_DELETE_INTERVAL_MS = 300L
 private const val BATCH_DELETE_MAX_CODE_POINTS = 400
 
-internal enum class BackspaceHoldIntent {
+internal enum class DeleteHoldIntent {
     INACTIVE,
     BATCH,
-    DELETE_BEFORE,
-    DELETE_AFTER,
-    ROTATING,
-    CLEAR_ALL,
+    CLEAR_SIDE,
 }
 
 /**
- * Pure state machine for the 1-second Backspace hold gestures:
- * - Hold in place: BATCH (periodic sentence/paragraph deletion)
- * - Swipe up: DELETE_BEFORE (delete all text before cursor on release)
- * - Swipe down: DELETE_AFTER (delete all text after cursor on release)
- * - Draw a circle (CW/CCW, off-center friendly via tangential turning angle): ROTATING -> CLEAR_ALL
+ * Pure state machine for the 1.5-second delete hold gestures (symmetric for `⌫` and `⌦`):
+ * - Hold in place: BATCH (periodic sentence/paragraph deletion in the key's direction)
+ * - Swipe up: CLEAR_SIDE (delete all text on that side of cursor on release, pausing BATCH)
+ * - Return to anchor: cancels CLEAR_SIDE and resumes BATCH
  */
-internal class BackspaceHoldGesture(
+internal class DeleteHoldGesture(
     private val swipeUpEnterPx: Float,
     private val swipeUpExitPx: Float,
-    private val swipeDownEnterPx: Float,
-    private val swipeDownExitPx: Float,
-    private val sampleStepPx: Float,
-    private val rotateSpanPx: Float,
-    private val clearAllSpanPx: Float,
 ) {
-    var intent: BackspaceHoldIntent = BackspaceHoldIntent.INACTIVE
+    var intent: DeleteHoldIntent = DeleteHoldIntent.INACTIVE
         private set
 
     val isActive: Boolean
-        get() = intent != BackspaceHoldIntent.INACTIVE
+        get() = intent != DeleteHoldIntent.INACTIVE
 
-    private var anchorX = 0f
     private var anchorY = 0f
-    private var lastSampleX = 0f
-    private var lastSampleY = 0f
-    private var hasPrevDir = false
-    private var prevDx = 0f
-    private var prevDy = 0f
-    private var cumulativeAngle = 0f
-    private var minX = 0f
-    private var maxX = 0f
-    private var minY = 0f
-    private var maxY = 0f
-    private val sampleX = FloatArray(MAX_SAMPLES)
-    private val sampleY = FloatArray(MAX_SAMPLES)
-    private var sampleCount = 0
 
-    private fun appendSample(x: Float, y: Float) {
-        if (sampleCount >= MAX_SAMPLES) {
-            System.arraycopy(sampleX, 1, sampleX, 0, MAX_SAMPLES - 1)
-            System.arraycopy(sampleY, 1, sampleY, 0, MAX_SAMPLES - 1)
-            sampleCount = MAX_SAMPLES - 1
-        }
-        sampleX[sampleCount] = x
-        sampleY[sampleCount] = y
-        sampleCount += 1
-    }
-
-    private fun hasClosedLoop(): Boolean {
-        if (sampleCount < CLEAR_ALL_MIN_SAMPLES) return false
-        val m = sampleCount - 1
-        val endX = sampleX[m]
-        val endY = sampleY[m]
-        var sMinX = endX
-        var sMaxX = endX
-        var sMinY = endY
-        var sMaxY = endY
-        var sumX = endX
-        var sumY = endY
-        for (s in m - 1 downTo 0) {
-            val xs = sampleX[s]
-            val ys = sampleY[s]
-            if (xs < sMinX) sMinX = xs
-            if (xs > sMaxX) sMaxX = xs
-            if (ys < sMinY) sMinY = ys
-            if (ys > sMaxY) sMaxY = ys
-            sumX += xs
-            sumY += ys
-            val count = m - s + 1
-            if (count < CLEAR_ALL_MIN_SAMPLES) continue
-            val loopSpanX = sMaxX - sMinX
-            val loopSpanY = sMaxY - sMinY
-            if (loopSpanX < clearAllSpanPx || loopSpanY < clearAllSpanPx) continue
-            val minSpan = min(loopSpanX, loopSpanY)
-            val closeLimit = max(sampleStepPx * 2.5f, 0.35f * minSpan)
-            if (hypot(endX - xs, endY - ys) > closeLimit) continue
-            val cx = sumX / count
-            val cy = sumY / count
-            val minRadius = 0.18f * minSpan
-            var prevRx = xs - cx
-            var prevRy = ys - cy
-            if (hypot(prevRx, prevRy) < minRadius) continue
-            var insideOk = true
-            var winding = 0f
-            for (j in s + 1..m) {
-                val rx = sampleX[j] - cx
-                val ry = sampleY[j] - cy
-                if (hypot(rx, ry) < minRadius) {
-                    insideOk = false
-                    break
-                }
-                val cross = prevRx * ry - prevRy * rx
-                val dot = prevRx * rx + prevRy * ry
-                winding += atan2(cross, dot)
-                prevRx = rx
-                prevRy = ry
-            }
-            if (insideOk && abs(winding) >= CLEAR_ALL_WINDING_RAD) {
-                return true
-            }
-        }
-        return false
-    }
-
-    fun begin(anchorX: Float, anchorY: Float) {
-        this.anchorX = anchorX
+    fun begin(anchorY: Float) {
         this.anchorY = anchorY
-        lastSampleX = anchorX
-        lastSampleY = anchorY
-        hasPrevDir = false
-        prevDx = 0f
-        prevDy = 0f
-        cumulativeAngle = 0f
-        minX = anchorX
-        maxX = anchorX
-        minY = anchorY
-        maxY = anchorY
-        sampleX[0] = anchorX
-        sampleY[0] = anchorY
-        sampleCount = 1
-        intent = BackspaceHoldIntent.BATCH
+        intent = DeleteHoldIntent.BATCH
     }
 
     fun reset() {
-        intent = BackspaceHoldIntent.INACTIVE
-        hasPrevDir = false
-        prevDx = 0f
-        prevDy = 0f
-        cumulativeAngle = 0f
-        sampleCount = 0
+        intent = DeleteHoldIntent.INACTIVE
     }
 
-    fun update(x: Float, y: Float): BackspaceHoldIntent {
-        if (intent == BackspaceHoldIntent.INACTIVE || intent == BackspaceHoldIntent.CLEAR_ALL) {
-            return intent
-        }
-        val dx = x - lastSampleX
-        val dy = y - lastSampleY
-        var sampleAdded = false
-        if (hypot(dx, dy) >= sampleStepPx) {
-            if (hasPrevDir) {
-                val cross = prevDx * dy - prevDy * dx
-                val dot = prevDx * dx + prevDy * dy
-                val deltaPsi = atan2(cross, dot)
-                if (abs(deltaPsi) > SHARP_REVERSAL_RAD) {
-                    cumulativeAngle = 0f
-                    minX = min(lastSampleX, x)
-                    maxX = max(lastSampleX, x)
-                    minY = min(lastSampleY, y)
-                    maxY = max(lastSampleY, y)
-                    sampleX[0] = lastSampleX
-                    sampleY[0] = lastSampleY
-                    sampleX[1] = x
-                    sampleY[1] = y
-                    sampleCount = 2
-                } else {
-                    cumulativeAngle += deltaPsi
-                    minX = min(minX, x)
-                    maxX = max(maxX, x)
-                    minY = min(minY, y)
-                    maxY = max(maxY, y)
-                    appendSample(x, y)
-                }
-            } else {
-                minX = min(minX, x)
-                maxX = max(maxX, x)
-                minY = min(minY, y)
-                maxY = max(maxY, y)
-                appendSample(x, y)
-            }
-            prevDx = dx
-            prevDy = dy
-            hasPrevDir = true
-            lastSampleX = x
-            lastSampleY = y
-            sampleAdded = true
-        }
-
-        val spanX = maxX - minX
-        val spanY = maxY - minY
-        val absAngle = abs(cumulativeAngle)
-        if (sampleAdded && hasClosedLoop()) {
-            intent = BackspaceHoldIntent.CLEAR_ALL
-            return intent
-        }
-        val rotateThreshold =
-            if (intent == BackspaceHoldIntent.ROTATING) ROTATING_EXIT_ANGLE_RAD else ROTATING_ENTER_ANGLE_RAD
-        if (absAngle >= rotateThreshold && spanX >= rotateSpanPx && spanY >= rotateSpanPx) {
-            intent = BackspaceHoldIntent.ROTATING
-            return intent
-        }
-
+    fun update(y: Float): DeleteHoldIntent {
+        if (intent == DeleteHoldIntent.INACTIVE) return intent
         val upDist = anchorY - y
-        val downDist = y - anchorY
         intent =
             when (intent) {
-                BackspaceHoldIntent.DELETE_BEFORE ->
-                    when {
-                        upDist >= swipeUpExitPx -> BackspaceHoldIntent.DELETE_BEFORE
-                        downDist >= swipeDownEnterPx -> BackspaceHoldIntent.DELETE_AFTER
-                        else -> BackspaceHoldIntent.BATCH
-                    }
-                BackspaceHoldIntent.DELETE_AFTER ->
-                    when {
-                        downDist >= swipeDownExitPx -> BackspaceHoldIntent.DELETE_AFTER
-                        upDist >= swipeUpEnterPx -> BackspaceHoldIntent.DELETE_BEFORE
-                        else -> BackspaceHoldIntent.BATCH
-                    }
-                else ->
-                    when {
-                        upDist >= swipeUpEnterPx -> BackspaceHoldIntent.DELETE_BEFORE
-                        downDist >= swipeDownEnterPx -> BackspaceHoldIntent.DELETE_AFTER
-                        else -> BackspaceHoldIntent.BATCH
-                    }
+                DeleteHoldIntent.CLEAR_SIDE ->
+                    if (upDist >= swipeUpExitPx) DeleteHoldIntent.CLEAR_SIDE else DeleteHoldIntent.BATCH
+                DeleteHoldIntent.BATCH ->
+                    if (upDist >= swipeUpEnterPx) DeleteHoldIntent.CLEAR_SIDE else DeleteHoldIntent.BATCH
+                DeleteHoldIntent.INACTIVE -> DeleteHoldIntent.INACTIVE
             }
         return intent
-    }
-
-    companion object {
-        internal const val SHARP_REVERSAL_RAD = 2.1f
-        internal const val ROTATING_ENTER_ANGLE_RAD = 2.1f
-        internal const val ROTATING_EXIT_ANGLE_RAD = 1.6f
-        internal const val CLEAR_ALL_WINDING_RAD = 5.75f
-        private const val CLEAR_ALL_MIN_SAMPLES = 8
-        private const val MAX_SAMPLES = 256
     }
 }
 
@@ -392,7 +273,7 @@ private fun isSentenceEndPunctuation(ch: Char): Boolean =
         ch == '.' || ch == '!' || ch == '?' || ch == ';'
 
 /**
- * Computes the trailing slice to delete on one batch-delete tick.
+ * Computes the trailing slice to delete on one backward (`⌫`) batch-delete tick.
  * 0-based `batchStep`: ticks 0..2 delete by sentence (`。！？；.!?;` or `\n`);
  * tick 3 (4th jump) onward upgrades to deleting whole paragraphs (`\n`).
  * Always caps at 400 code points without splitting UTF-16 surrogate pairs.
@@ -424,6 +305,80 @@ internal fun trailingBatchDeleteSlice(before: String, batchStep: Int): String {
             i
         }
     return before.substring(start)
+}
+
+/**
+ * Computes the leading slice to delete on one forward (`⌦`) batch-delete tick.
+ * 0-based `batchStep`: ticks 0..2 delete by sentence (`。！？；.!?;` or `\n`);
+ * tick 3 (4th jump) onward upgrades to deleting whole paragraphs (`\n`).
+ * Always caps at 400 code points without splitting UTF-16 surrogate pairs.
+ */
+internal fun leadingBatchDeleteSlice(after: String, batchStep: Int): String {
+    if (after.isEmpty()) return ""
+    val paragraphMode = batchStep >= 3
+    val len = after.length
+    var i = 0
+    while (i < len && after[i].isWhitespace()) {
+        i++
+    }
+    while (i < len) {
+        val ch = after[i]
+        if (ch == '\n' || (!paragraphMode && isSentenceEndPunctuation(ch))) {
+            break
+        }
+        i++
+    }
+    if (!paragraphMode) {
+        while (i < len && isSentenceEndPunctuation(after[i])) {
+            i++
+        }
+    }
+    while (i < len && (after[i] == ' ' || after[i] == '\t' || after[i] == '\r')) {
+        i++
+    }
+    if (i < len && after[i] == '\n') {
+        i++
+    }
+    val cpCount = after.codePointCount(0, i)
+    val end =
+        if (cpCount > BATCH_DELETE_MAX_CODE_POINTS) {
+            after.offsetByCodePoints(0, BATCH_DELETE_MAX_CODE_POINTS)
+        } else {
+            i
+        }
+    return after.substring(0, end)
+}
+
+internal fun drawDeleteGlyph(
+    c: Canvas,
+    path: Path,
+    strokePaint: Paint,
+    cx: Float,
+    cy: Float,
+    halfW: Float,
+    strokeWidthPx: Float,
+    color: Int,
+    forward: Boolean,
+) {
+    val h = halfW * 0.66f
+    val dir = if (forward) -1f else 1f
+    val tipX = cx - dir * halfW
+    val neckX = cx - dir * halfW * 0.40f
+    val flatX = cx + dir * halfW * 0.92f
+    path.reset()
+    path.moveTo(tipX, cy)
+    path.lineTo(neckX, cy - h)
+    path.lineTo(flatX, cy - h)
+    path.lineTo(flatX, cy + h)
+    path.lineTo(neckX, cy + h)
+    path.close()
+    strokePaint.color = color
+    strokePaint.strokeWidth = strokeWidthPx
+    c.drawPath(path, strokePaint)
+    val xMid = (neckX + flatX) * 0.5f
+    val xr = h * 0.40f
+    c.drawLine(xMid - xr, cy - xr, xMid + xr, cy + xr, strokePaint)
+    c.drawLine(xMid + xr, cy - xr, xMid - xr, cy + xr, strokePaint)
 }
 
 internal data class PreeditDisplay(
@@ -567,16 +522,13 @@ internal class Key(
     private var cachedGlowCx = Float.NaN
     private var cachedGlowCy = Float.NaN
     private var cachedGlowRadius = Float.NaN
-    private val backspaceHold = BackspaceHold()
-    private val backspaceGesture =
-        BackspaceHoldGesture(
+    private val isDeleteKey: Boolean
+        get() = label == "⌫" || label == "⌦"
+    private val deleteHold = BackspaceHold()
+    private val deleteGesture =
+        DeleteHoldGesture(
             swipeUpEnterPx = ctx.dpF(20f),
             swipeUpExitPx = ctx.dpF(14f),
-            swipeDownEnterPx = ctx.dpF(18f),
-            swipeDownExitPx = ctx.dpF(12f),
-            sampleStepPx = ctx.dpF(4f),
-            rotateSpanPx = ctx.dpF(12f),
-            clearAllSpanPx = ctx.dpF(16f),
         )
     private var downX = 0f
     private var downY = 0f
@@ -591,6 +543,13 @@ internal class Key(
     private var pressedAt = 0L
     private var releasedAt = 0L
 
+    private fun deleteHoldAllows(composing: Boolean): Boolean =
+        when (label) {
+            "⌫" -> deleteHold.allowsDelete(composing)
+            "⌦" -> !deleteHold.startedComposing && !composing
+            else -> true
+        }
+
     private val startVoice = Runnable {
         if (isPressed) {
             recording = true
@@ -602,10 +561,10 @@ internal class Key(
     private val repeatDelete =
         object : Runnable {
             override fun run() {
-                if (!isPressed || backspaceGesture.isActive) return
+                if (!isPressed || !isDeleteKey || deleteGesture.isActive) return
                 repeatingDelete = true
-                if (!backspaceHold.allowsDelete(isComposing())) return
-                action("⌫-repeat")
+                if (!deleteHoldAllows(isComposing())) return
+                action(if (label == "⌦") "⌦-repeat" else "⌫-repeat")
                 postDelayed(this, 65L)
             }
         }
@@ -613,25 +572,25 @@ internal class Key(
     private val batchDelete =
         object : Runnable {
             override fun run() {
-                if (!isPressed || backspaceGesture.intent != BackspaceHoldIntent.BATCH) return
-                if (!backspaceHold.allowsDelete(isComposing())) return
-                action("⌫-batch")
+                if (!isPressed || !isDeleteKey || deleteGesture.intent != DeleteHoldIntent.BATCH) return
+                if (!deleteHoldAllows(isComposing())) return
+                action(if (label == "⌦") "⌦-batch" else "⌫-batch")
                 postDelayed(this, BATCH_DELETE_INTERVAL_MS)
             }
         }
 
     private val armBatchDelete = Runnable {
-        if (isPressed && batchHoldPending && label == "⌫") {
+        if (isPressed && batchHoldPending && isDeleteKey) {
             batchHoldPending = false
             removeCallbacks(repeatDelete)
-            if (!backspaceHold.allowsDelete(isComposing())) {
+            if (!deleteHoldAllows(isComposing())) {
                 invalidate()
                 return@Runnable
             }
-            backspaceGesture.begin(lastX, lastY)
+            deleteGesture.begin(lastY)
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-            action("⌫-batch")
-            if (isPressed && backspaceGesture.intent == BackspaceHoldIntent.BATCH) {
+            action(if (label == "⌦") "⌦-batch" else "⌫-batch")
+            if (isPressed && deleteGesture.intent == DeleteHoldIntent.BATCH) {
                 postDelayed(batchDelete, BATCH_DELETE_INTERVAL_MS)
             }
             invalidate()
@@ -643,7 +602,10 @@ internal class Key(
         isFocusable = true
         isClickable = true
         setOnClickListener {
-            if (label != "⌫" || backspaceHold.allowsDelete(isComposing())) action(label)
+            if (isDeleteKey && !isPressed) {
+                deleteHold.begin(isComposing())
+            }
+            if (!isDeleteKey || deleteHoldAllows(isComposing())) action(label)
         }
     }
 
@@ -658,7 +620,7 @@ internal class Key(
             !recording &&
             !spaceScrubbing &&
             !repeatingDelete &&
-            !backspaceGesture.isActive &&
+            !deleteGesture.isActive &&
             x in -context.dpF(8f)..(width + context.dpF(8f)) &&
             y in -context.dpF(8f)..(height + context.dpF(8f))
 
@@ -673,7 +635,7 @@ internal class Key(
         repeatingDelete = false
         spaceScrubbing = false
         batchHoldPending = false
-        backspaceGesture.reset()
+        deleteGesture.reset()
         performClick()
         invalidate()
     }
@@ -690,8 +652,8 @@ internal class Key(
         spaceScrubbing = false
         batchHoldPending = false
         recording = false
-        backspaceGesture.reset()
-        backspaceHold.begin(composing = false)
+        deleteGesture.reset()
+        deleteHold.begin(composing = false)
         if (wasRecording) {
             action("cancel-voice")
         }
@@ -699,12 +661,12 @@ internal class Key(
     }
 
     fun onCompositionChanged(composing: Boolean) {
-        if (label == "⌫" && isPressed && !backspaceHold.allowsDelete(composing)) {
+        if (isDeleteKey && isPressed && !deleteHoldAllows(composing)) {
             removeCallbacks(repeatDelete)
             removeCallbacks(armBatchDelete)
             removeCallbacks(batchDelete)
             batchHoldPending = false
-            backspaceGesture.reset()
+            deleteGesture.reset()
             invalidate()
         }
     }
@@ -785,29 +747,43 @@ internal class Key(
         }
     }
 
-    private fun drawBackspaceGlyph(c: Canvas, cx: Float, cy: Float, color: Int) {
-        val w = min(width, height) * 0.25f
-        val h = w * 0.66f
-        val leftTip = cx - w
-        val boxLeft = cx - w * 0.40f
-        val right = cx + w * 0.92f
-        val p =
-            glyphPath.apply {
-                reset()
-                moveTo(leftTip, cy)
-                lineTo(boxLeft, cy - h)
-                lineTo(right, cy - h)
-                lineTo(right, cy + h)
-                lineTo(boxLeft, cy + h)
-                close()
-            }
-        strokePaint.color = color
-        strokePaint.strokeWidth = context.dpF(1.6f)
-        c.drawPath(p, strokePaint)
-        val xMid = (boxLeft + right) * 0.52f
-        val xr = h * 0.40f
-        c.drawLine(xMid - xr, cy - xr, xMid + xr, cy + xr, strokePaint)
-        c.drawLine(xMid + xr, cy - xr, xMid - xr, cy + xr, strokePaint)
+    private fun drawDeleteKeyGlyph(c: Canvas, cx: Float, cy: Float, color: Int, forward: Boolean) {
+        drawDeleteGlyph(
+            c = c,
+            path = glyphPath,
+            strokePaint = strokePaint,
+            cx = cx,
+            cy = cy,
+            halfW = min(width, height) * 0.25f,
+            strokeWidthPx = context.dpF(1.75f),
+            color = color,
+            forward = forward,
+        )
+    }
+
+    private fun drawFittedHoldText(
+        c: Canvas,
+        s: String,
+        cx: Float,
+        cy: Float,
+        baseSizeDp: Float,
+        color: Int,
+    ) {
+        paint.shader = null
+        paint.style = Paint.Style.FILL
+        paint.color = color
+        paint.alpha = 255
+        paint.typeface = boldTypeface
+        paint.textAlign = Paint.Align.CENTER
+        var textSizePx = context.dpF(baseSizeDp)
+        paint.textSize = textSizePx
+        val maxW = (keyRect.width() - context.dpF(4f)).coerceAtLeast(1f)
+        val measured = paint.measureText(s)
+        if (measured > maxW) {
+            textSizePx = (textSizePx * (maxW / measured)).coerceAtLeast(context.dpF(7.5f))
+            paint.textSize = textSizePx
+        }
+        c.drawText(s, cx, cy - (paint.descent() + paint.ascent()) / 2f, paint)
     }
 
     private fun drawReturnGlyph(c: Canvas, cx: Float, cy: Float, color: Int) {
@@ -878,25 +854,17 @@ internal class Key(
         }
 
         val shiftActive = label == "⇧" && shiftState > 0
-        val holdIntent = if (label == "⌫") backspaceGesture.intent else BackspaceHoldIntent.INACTIVE
+        val holdIntent = if (isDeleteKey) deleteGesture.intent else DeleteHoldIntent.INACTIVE
 
         // Vertical liquid-glass keycap fill (gentle top-to-bottom luminance instead of flat box)
         val topFill: Int
         val bottomFill: Int
         when {
-            holdIntent == BackspaceHoldIntent.CLEAR_ALL -> {
-                topFill = 0xFFEF4444.toInt()
-                bottomFill = 0xFFDC2626.toInt()
-            }
-            holdIntent == BackspaceHoldIntent.ROTATING -> {
-                topFill = if (dark) 0x55EF4444 else 0x38EF4444
-                bottomFill = if (dark) 0x38DC2626 else 0x24DC2626
-            }
-            holdIntent == BackspaceHoldIntent.DELETE_BEFORE || holdIntent == BackspaceHoldIntent.DELETE_AFTER -> {
+            holdIntent == DeleteHoldIntent.CLEAR_SIDE -> {
                 topFill = 0xFFF59E0B.toInt()
                 bottomFill = 0xFFD97706.toInt()
             }
-            holdIntent == BackspaceHoldIntent.BATCH -> {
+            holdIntent == DeleteHoldIntent.BATCH -> {
                 topFill = if (dark) 0x48F59E0B else 0x30F59E0B
                 bottomFill = if (dark) 0x30D97706 else 0x20D97706
             }
@@ -986,9 +954,7 @@ internal class Key(
         // Ultra-delicate glass border (never a harsh wireframe box!) + luminous top specular edge
         val borderTopColor =
             when {
-                holdIntent == BackspaceHoldIntent.CLEAR_ALL || holdIntent == BackspaceHoldIntent.ROTATING ->
-                    0xFFEF4444.toInt()
-                holdIntent != BackspaceHoldIntent.INACTIVE -> 0xFFF59E0B.toInt()
+                holdIntent != DeleteHoldIntent.INACTIVE -> 0xFFF59E0B.toInt()
                 glowStrength > 0.2f -> (if (dark) T.Dark.accentTextArgb else T.Light.accentPrimaryArgb).toInt()
                 shiftActive -> (if (dark) 0x557DD3FC else 0x440284C7)
                 role == KeyRole.ACCENT -> 0x55FFFFFF
@@ -997,9 +963,7 @@ internal class Key(
             }
         val borderBottomColor =
             when {
-                holdIntent == BackspaceHoldIntent.CLEAR_ALL || holdIntent == BackspaceHoldIntent.ROTATING ->
-                    0xCCDC2626.toInt()
-                holdIntent != BackspaceHoldIntent.INACTIVE -> 0xCCD97706.toInt()
+                holdIntent != DeleteHoldIntent.INACTIVE -> 0xCCD97706.toInt()
                 glowStrength > 0.2f -> (if (dark) 0x4438BDF8 else 0x440284C7)
                 role == KeyRole.ACCENT -> 0x18FFFFFF
                 dark -> 0x0AFFFFFF
@@ -1031,13 +995,13 @@ internal class Key(
         c.drawRoundRect(keyRect, r, r, borderPaint)
         borderPaint.shader = null
 
-        // Subtle charging progress bar during a continuous 1-second hold on Backspace
-        if (label == "⌫" && isPressed && batchHoldPending && !backspaceGesture.isActive && pressedAt > 0L) {
+        // Subtle charging progress bar during a continuous 1.5-second hold on delete keys
+        if (isDeleteKey && isPressed && batchHoldPending && !deleteGesture.isActive && pressedAt > 0L) {
             val elapsed = (now - pressedAt).coerceAtLeast(0L)
-            if (elapsed >= CLEAR_ALL_PROGRESS_START_MS) {
+            if (elapsed >= BATCH_PROGRESS_START_MS) {
                 val frac =
-                    ((elapsed - CLEAR_ALL_PROGRESS_START_MS).toFloat() /
-                        (CLEAR_ALL_HOLD_MS - CLEAR_ALL_PROGRESS_START_MS).toFloat())
+                    ((elapsed - BATCH_PROGRESS_START_MS).toFloat() /
+                        (BATCH_HOLD_MS - BATCH_PROGRESS_START_MS).toFloat())
                         .coerceIn(0f, 1f)
                 val barInset = context.dpF(4f)
                 val barH = context.dpF(2.5f)
@@ -1055,7 +1019,7 @@ internal class Key(
                     paint,
                 )
             }
-            if (elapsed < CLEAR_ALL_HOLD_MS) postInvalidateOnAnimation()
+            if (elapsed < BATCH_HOLD_MS) postInvalidateOnAnimation()
         }
 
         val primaryText =
@@ -1111,64 +1075,28 @@ internal class Key(
 
         when (label) {
             "⇧" -> drawShiftGlyph(c, cx, cy, primaryText)
-            "⌫" -> {
+            "⌫", "⌦" -> {
+                val forward = label == "⌦"
                 when (holdIntent) {
-                    BackspaceHoldIntent.CLEAR_ALL ->
-                        drawCenteredText(
+                    DeleteHoldIntent.CLEAR_SIDE ->
+                        drawFittedHoldText(
                             c,
-                            "松手清空",
+                            if (forward) "↑ 清后文" else "↑ 清前文",
                             cx,
                             cy,
                             10.5f.coerceAtMost(maxTextDp),
                             0xFFFFFFFF.toInt(),
-                            Paint.Align.CENTER,
-                            bold = true,
                         )
-                    BackspaceHoldIntent.ROTATING ->
-                        drawCenteredText(
-                            c,
-                            "↻ 画圈",
-                            cx,
-                            cy,
-                            11.0f.coerceAtMost(maxTextDp),
-                            if (dark) 0xFFFCA5A5.toInt() else 0xFFDC2626.toInt(),
-                            Paint.Align.CENTER,
-                            bold = true,
-                        )
-                    BackspaceHoldIntent.DELETE_BEFORE ->
-                        drawCenteredText(
-                            c,
-                            "↑ 删前文",
-                            cx,
-                            cy,
-                            10.5f.coerceAtMost(maxTextDp),
-                            0xFFFFFFFF.toInt(),
-                            Paint.Align.CENTER,
-                            bold = true,
-                        )
-                    BackspaceHoldIntent.DELETE_AFTER ->
-                        drawCenteredText(
-                            c,
-                            "↓ 删下文",
-                            cx,
-                            cy,
-                            10.5f.coerceAtMost(maxTextDp),
-                            0xFFFFFFFF.toInt(),
-                            Paint.Align.CENTER,
-                            bold = true,
-                        )
-                    BackspaceHoldIntent.BATCH ->
-                        drawCenteredText(
+                    DeleteHoldIntent.BATCH ->
+                        drawFittedHoldText(
                             c,
                             "批量删",
                             cx,
                             cy,
                             11.0f.coerceAtMost(maxTextDp),
                             if (dark) 0xFFFDE68A.toInt() else 0xFFB45309.toInt(),
-                            Paint.Align.CENTER,
-                            bold = true,
                         )
-                    BackspaceHoldIntent.INACTIVE -> drawBackspaceGlyph(c, cx, cy, primaryText)
+                    DeleteHoldIntent.INACTIVE -> drawDeleteKeyGlyph(c, cx, cy, primaryText, forward)
                 }
             }
             "↵" -> {
@@ -1293,42 +1221,45 @@ internal class Key(
                 swipeUpActive = false
                 repeatingDelete = false
                 batchHoldPending = false
-                backspaceGesture.reset()
+                deleteGesture.reset()
                 pressedAt = e.eventTime
                 releasedAt = 0L
                 isPressed = true
                 if (voice != null) {
                     postDelayed(startVoice, T.Ergonomics.spacebarVoiceHoldThresholdMs.toLong())
                 }
-                if (label == "⌫") {
-                    action("⌫-hold-begin")
-                    backspaceHold.begin(isComposing())
-                    batchHoldPending = !backspaceHold.startedComposing
-                    postDelayed(repeatDelete, 360L)
-                    if (batchHoldPending) postDelayed(armBatchDelete, CLEAR_ALL_HOLD_MS)
+                if (isDeleteKey) {
+                    val composingNow = isComposing()
+                    deleteHold.begin(composingNow)
+                    if (label == "⌫" || !composingNow) {
+                        action(if (label == "⌦") "⌦-hold-begin" else "⌫-hold-begin")
+                        batchHoldPending = !deleteHold.startedComposing
+                        postDelayed(repeatDelete, 360L)
+                        if (batchHoldPending) postDelayed(armBatchDelete, BATCH_HOLD_MS)
+                    }
                 }
             }
             MotionEvent.ACTION_MOVE -> {
                 lastX = e.x
                 lastY = e.y
-                if (!backspaceGesture.isActive && (abs(e.x - downX) > context.dp(14) || abs(e.y - downY) > context.dp(14))) {
+                if (!deleteGesture.isActive && (abs(e.x - downX) > context.dp(14) || abs(e.y - downY) > context.dp(14))) {
                     removeCallbacks(startVoice)
                     removeCallbacks(repeatDelete)
                     removeCallbacks(armBatchDelete)
                     batchHoldPending = false
                 }
-                if (label == "⌫" && backspaceGesture.isActive) {
-                    val prevIntent = backspaceGesture.intent
+                if (isDeleteKey && deleteGesture.isActive) {
+                    val prevIntent = deleteGesture.intent
                     for (h in 0 until e.historySize) {
-                        backspaceGesture.update(e.getHistoricalX(h), e.getHistoricalY(h))
+                        deleteGesture.update(e.getHistoricalY(h))
                     }
-                    val nextIntent = backspaceGesture.update(e.x, e.y)
-                    if (prevIntent != BackspaceHoldIntent.CLEAR_ALL && nextIntent == BackspaceHoldIntent.CLEAR_ALL) {
+                    val nextIntent = deleteGesture.update(e.y)
+                    if (prevIntent != DeleteHoldIntent.CLEAR_SIDE && nextIntent == DeleteHoldIntent.CLEAR_SIDE) {
                         performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
                     }
-                    if (prevIntent == BackspaceHoldIntent.BATCH && nextIntent != BackspaceHoldIntent.BATCH) {
+                    if (prevIntent == DeleteHoldIntent.BATCH && nextIntent != DeleteHoldIntent.BATCH) {
                         removeCallbacks(batchDelete)
-                    } else if (prevIntent != BackspaceHoldIntent.BATCH && nextIntent == BackspaceHoldIntent.BATCH) {
+                    } else if (prevIntent != DeleteHoldIntent.BATCH && nextIntent == DeleteHoldIntent.BATCH) {
                         removeCallbacks(batchDelete)
                         postDelayed(batchDelete, BATCH_DELETE_INTERVAL_MS)
                     }
@@ -1350,20 +1281,20 @@ internal class Key(
                         }
                     }
                 }
-                swipeUpActive = !spaceScrubbing && !backspaceGesture.isActive && upper.isNotEmpty() && downY - e.y > context.dp(16)
+                swipeUpActive = !spaceScrubbing && !deleteGesture.isActive && upper.isNotEmpty() && downY - e.y > context.dp(16)
             }
             MotionEvent.ACTION_UP -> {
                 removeCallbacks(startVoice)
                 removeCallbacks(repeatDelete)
                 removeCallbacks(armBatchDelete)
                 removeCallbacks(batchDelete)
-                if (label == "⌫" && backspaceGesture.isActive) {
-                    val prevIntent = backspaceGesture.intent
+                if (isDeleteKey && deleteGesture.isActive) {
+                    val prevIntent = deleteGesture.intent
                     for (h in 0 until e.historySize) {
-                        backspaceGesture.update(e.getHistoricalX(h), e.getHistoricalY(h))
+                        deleteGesture.update(e.getHistoricalY(h))
                     }
-                    val nextIntent = backspaceGesture.update(e.x, e.y)
-                    if (prevIntent != BackspaceHoldIntent.CLEAR_ALL && nextIntent == BackspaceHoldIntent.CLEAR_ALL) {
+                    val nextIntent = deleteGesture.update(e.y)
+                    if (prevIntent != DeleteHoldIntent.CLEAR_SIDE && nextIntent == DeleteHoldIntent.CLEAR_SIDE) {
                         performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
                     }
                 }
@@ -1372,31 +1303,24 @@ internal class Key(
                 val didSwipeUp = swipeUpActive
                 val didRepeat = repeatingDelete
                 val didScrub = spaceScrubbing
-                val holdIntent = backspaceGesture.intent
+                val holdIntent = deleteGesture.intent
                 swipeUpActive = false
                 repeatingDelete = false
                 spaceScrubbing = false
                 batchHoldPending = false
-                backspaceGesture.reset()
+                deleteGesture.reset()
                 when {
                     recording -> {
                         recording = false
                         voice?.invoke(false)
                     }
-                    holdIntent == BackspaceHoldIntent.CLEAR_ALL -> {
-                        action("clear-all")
-                    }
-                    holdIntent == BackspaceHoldIntent.DELETE_BEFORE -> {
+                    holdIntent == DeleteHoldIntent.CLEAR_SIDE -> {
                         performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
-                        action("delete-before-cursor")
+                        action(if (label == "⌦") "delete-after-cursor" else "delete-before-cursor")
                     }
-                    holdIntent == BackspaceHoldIntent.DELETE_AFTER -> {
-                        performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
-                        action("delete-after-cursor")
-                    }
-                    holdIntent != BackspaceHoldIntent.INACTIVE -> Unit
+                    holdIntent != DeleteHoldIntent.INACTIVE -> Unit
                     didRepeat || didScrub -> Unit
-                    label == "⌫" && !backspaceHold.allowsDelete(isComposing()) -> Unit
+                    isDeleteKey && !deleteHoldAllows(isComposing()) -> Unit
                     label == "⌫" && e.x - downX < -context.dp(20) -> action("delete-word")
                     didSwipeUp || (upper.isNotEmpty() && downY - e.y > context.dp(16)) ->
                         action(upper)
@@ -1415,7 +1339,7 @@ internal class Key(
                 repeatingDelete = false
                 spaceScrubbing = false
                 batchHoldPending = false
-                backspaceGesture.reset()
+                deleteGesture.reset()
                 if (recording) {
                     recording = false
                     action("cancel-voice")
@@ -1423,7 +1347,7 @@ internal class Key(
             }
         }
         if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL)
-            backspaceHold.begin(composing = false)
+            deleteHold.begin(composing = false)
         invalidate()
         return true
     }
@@ -1434,13 +1358,13 @@ internal class Key(
         removeCallbacks(armBatchDelete)
         removeCallbacks(batchDelete)
         batchHoldPending = false
-        backspaceGesture.reset()
+        deleteGesture.reset()
         super.onDetachedFromWindow()
     }
 
     companion object {
-        internal const val CLEAR_ALL_HOLD_MS = HOLD_BATCH_MS
-        private const val CLEAR_ALL_PROGRESS_START_MS = 360L
+        internal const val BATCH_HOLD_MS = HOLD_BATCH_MS
+        private const val BATCH_PROGRESS_START_MS = 360L
         private val regularTypeface: Typeface by lazy { Typeface.create("sans-serif", Typeface.NORMAL) }
         private val mediumTypeface: Typeface by lazy { Typeface.create("sans-serif-medium", Typeface.NORMAL) }
         private val boldTypeface: Typeface by lazy { Typeface.create("sans-serif-medium", Typeface.BOLD) }

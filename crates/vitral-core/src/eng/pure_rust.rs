@@ -705,7 +705,31 @@ impl PureRustEngine {
         let has_partial = normal_items
             .iter()
             .any(|c| c.consumed_len < raw_input.len());
+        // A scattered sentence still offers a useful full-input choice, but its
+        // homophone variants should not crowd out common dictionary prefixes.
+        let fragmented = pinned_items.first().or(normal_items.first()).is_some_and(|first| {
+            decoded.iter().any(|c| c.text == first.canonical && c.is_fragmented())
+        });
         if has_sentence && has_partial {
+            let prefix_score = |c: &DecodedCandidate| {
+                let reading: String = c.item.comment.split_whitespace().collect();
+                let imported_weight = imported.and_then(|index| {
+                    index.quanpin_entries(&reading).iter()
+                        .filter(|entry| entry.text == c.canonical)
+                        .map(|entry| u64::from(entry.weight))
+                        .max()
+                });
+                // Learned phrases already carry their decayed lexical weight in
+                // the decoder score; they need no base-dictionary entry.
+                let learned_score = retention
+                    .filter(|r| r.user_phrases.contains_key(&c.canonical))
+                    .map(|_| c.lm_score);
+                corpus.word_weight(&c.canonical).into_iter()
+                    .chain(imported_weight)
+                    .map(|weight| (weight as f64 + 1.0).ln())
+                    .chain(learned_score)
+                    .max_by(f64::total_cmp)
+            };
             let mut full = Vec::new();
             let mut prefixes = Vec::new();
             let mut singles = Vec::new();
@@ -729,7 +753,11 @@ impl PureRustEngine {
                                 raw_input, candidate.consumed_len, last,
                             )
                     })
-                    && lengths.insert(candidate.consumed_len)
+                    && if fragmented {
+                        prefix_score(&candidate).is_some()
+                    } else {
+                        lengths.insert(candidate.consumed_len)
+                    }
                 {
                     prefixes.push(candidate);
                 } else if candidate.canonical.chars().count() == 1
@@ -746,7 +774,25 @@ impl PureRustEngine {
             }
             // Preserve the best sentences, then expose selectable prefixes and homophones.
             singles.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let head = if prefixes.is_empty() && schema == SchemaKind::RimeIce {
+            if fragmented {
+                let exact_prefix = |c: &DecodedCandidate| {
+                    c.spatial_edits == 0 && matches_reading(
+                        &c.item.comment.split_whitespace().map(str::to_owned).collect::<Vec<_>>(),
+                        &raw_input[..c.consumed_len],
+                    )
+                };
+                prefixes.sort_by(|a, b| {
+                    let score = |c: &DecodedCandidate| {
+                        prefix_score(c).unwrap_or(0.0) + personal_boost(c.item.frecency_score)
+                    };
+                    exact_prefix(b).cmp(&exact_prefix(a))
+                        .then_with(|| score(b).total_cmp(&score(a)))
+                        .then_with(|| b.lm_score.total_cmp(&a.lm_score))
+                });
+            }
+            let head = if fragmented {
+                1
+            } else if prefixes.is_empty() && schema == SchemaKind::RimeIce {
                 full.iter().filter(|c| {
                     corpus.word_weight(&c.canonical).is_some()
                         && super::quanpin::matches_exact_reading(
@@ -1134,6 +1180,147 @@ mod device_tests {
                 assert_eq!(pure_rust_opencc(mode, input), native, "{mode:?}: {input}");
             }
         }
+    }
+
+    #[test]
+    fn fragmented_sentences_keep_common_prefix_choices() {
+        let assets = crate::imp::polyphone::default_assets_dir_candidates().unwrap();
+        for with_grammar in [false, true] {
+            let mut engine = PureRustEngine::new(Some(&assets));
+            if !with_grammar {
+                engine.set_model_paths(&crate::models::ModelPaths::default());
+            } else {
+                assert!(engine.get_gram().is_some());
+            }
+            for (code, expected) in [
+                ("weiyitiaoliangfa", None),
+                ("jintiantianqizhenhao", Some("今天天气真好")),
+                ("woxiangquchifan", Some("我想去吃饭")),
+            ] {
+                let candidates = engine.query_all_candidates_contextual(
+                    code, SchemaKind::RimeIce, OpenCcMode::Simplified,
+                    None, None, None, None, false,
+                );
+                let first_page: Vec<_> = candidates.iter().take(5).map(|c| c.canonical.as_str()).collect();
+                eprintln!("grammar={with_grammar} {code}: {first_page:?}");
+                if let Some(expected) = expected {
+                    assert_eq!(first_page[0], expected);
+                } else {
+                    assert_eq!(candidates.iter().take(5)
+                        .filter(|c| c.consumed_len == code.len()).count(), 1, "{first_page:?}");
+                    for word in ["唯一", "为宜", "位移"] {
+                        assert!(first_page.contains(&word), "{first_page:?}");
+                    }
+                    assert_eq!(candidates.iter().find(|c| c.canonical == "位移").unwrap().consumed_len, 5);
+                    assert_eq!(first_page.iter().collect::<HashSet<_>>().len(), 5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pinned_fragmented_sentence_keeps_common_prefix_choices() {
+        let assets = crate::imp::polyphone::default_assets_dir_candidates().unwrap();
+        for with_grammar in [false, true] {
+            let mut engine = PureRustEngine::new(Some(&assets));
+            if !with_grammar {
+                engine.set_model_paths(&crate::models::ModelPaths::default());
+            }
+            let code = "weiyitiaoliangfa";
+            let query = |retention| engine.query_all_candidates_contextual(
+                code, SchemaKind::RimeIce, OpenCcMode::Simplified,
+                None, retention, None, None, false,
+            );
+            let first = query(None).remove(0).canonical;
+            let mut retention = RetentionEngine::default();
+            retention.pinned_words.insert(first.clone());
+            let candidates = query(Some(&retention));
+            let first_page: Vec<_> = candidates.iter().take(5)
+                .map(|c| c.canonical.as_str()).collect();
+            assert_eq!(first_page[0], first);
+            assert!(candidates[0].item.pinned);
+            assert_eq!(candidates.iter().take(5)
+                .filter(|c| c.consumed_len == code.len()).count(), 1,
+                "grammar={with_grammar}: {first_page:?}");
+            for word in ["唯一", "为宜", "位移"] {
+                assert!(first_page.contains(&word), "grammar={with_grammar}: {first_page:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn fragmented_sentence_keeps_imported_and_learned_prefix_choices() {
+        let assets = crate::imp::polyphone::default_assets_dir_candidates().unwrap();
+        for with_grammar in [false, true] {
+            let mut engine = PureRustEngine::new(Some(&assets));
+            if !with_grammar {
+                engine.set_model_paths(&crate::models::ModelPaths::default());
+            }
+            let mut imported = ImportedLexiconIndex::new(None);
+            imported.inject_hotwords(&[crate::imp::ImportedLexiconEntry {
+                text: "我几".into(),
+                pinyin: "wo ji".into(),
+                toned_pinyin: "wǒ jǐ".into(),
+                xiaohe: "woji".into(),
+                weight: 500_000,
+            }]);
+            let mut retention = RetentionEngine::default();
+            retention.register_typed_phrase("我几", "wo ji", "woji", RetentionEngine::now_epoch_ms());
+            for (imported, retention) in [(Some(&imported), None), (None, Some(&retention))] {
+                let candidates = engine.query_all_candidates_contextual(
+                    "wojitiaoliangfa", SchemaKind::RimeIce, OpenCcMode::Simplified,
+                    imported, retention, None, None, false,
+                );
+                let first_page: Vec<_> = candidates.iter().take(5)
+                    .map(|c| c.canonical.as_str()).collect();
+                let prefix = candidates.iter().position(|c| c.canonical == "我几").unwrap();
+                assert!(prefix < 3, "grammar={with_grammar}, imported={}: {first_page:?}, 我几={prefix}", imported.is_some());
+                assert_eq!(candidates[prefix].consumed_len, 4);
+                assert_eq!(candidates[prefix].item.comment, "wo ji");
+            }
+        }
+    }
+
+    #[test]
+    fn fragmented_xiaohe_sentence_keeps_exact_prefixes_before_fuzzy_matches() {
+        let assets = crate::imp::polyphone::default_assets_dir_candidates().unwrap();
+        for with_grammar in [false, true] {
+            let mut engine = PureRustEngine::new(Some(&assets));
+            if !with_grammar {
+                engine.set_model_paths(&crate::models::ModelPaths::default());
+            }
+            engine.typo_correction_level = TypoCorrectionLevel::Off;
+            engine.fuzzy_pinyin = true;
+            engine.fuzzy_pairs = FuzzyPairs::from_names(&["sh_s".into()]).unwrap();
+            let candidates = engine.query_all_candidates_contextual(
+                "sijitnllfa", SchemaKind::DoublePinyinFlypy, OpenCcMode::Simplified,
+                None, None, None, None, false,
+            );
+            let exact = candidates.iter().position(|c| c.canonical == "司机").unwrap();
+            assert!(exact < 5, "grammar={with_grammar}: {candidates:?}");
+            assert_eq!(candidates[exact].consumed_len, 4);
+            for word in ["实际", "世纪"] {
+                let fuzzy = candidates.iter().position(|c| c.canonical == word).unwrap();
+                assert!(exact < fuzzy, "grammar={with_grammar}: 司机={exact}, {word}={fuzzy}");
+            }
+        }
+    }
+
+    #[test]
+    fn grammar_paths_reload_after_disabled_and_missing_models() {
+        let assets = crate::imp::polyphone::default_assets_dir_candidates().unwrap();
+        let mut engine = PureRustEngine::new(None);
+        assert!(engine.get_gram().is_none());
+        let bundled = crate::models::ModelPaths::bundled(Some(&assets));
+        assert!(bundled.grammar.as_ref().unwrap().is_file());
+        engine.set_model_paths(&bundled);
+        assert!(engine.get_gram().is_some());
+        engine.set_model_paths(&crate::models::ModelPaths::default());
+        assert!(engine.get_gram().is_none());
+        engine.reload_assets(Some(&assets));
+        assert!(engine.get_gram().is_some());
+        engine.reload_assets(None);
+        assert!(engine.get_gram().is_none());
     }
 
     #[test]

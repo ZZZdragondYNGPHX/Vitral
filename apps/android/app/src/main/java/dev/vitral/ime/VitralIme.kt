@@ -136,19 +136,21 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     private var lastDeletedAfter = ""
     private var holdDeletedBefore = ""
     private var holdDeletedAfter = ""
-    private var lastDeletedAtMs = 0L
     private var batchDeleteStep = 0
+    private val deletedUndoAnchor = DeletedUndoAnchor()
 
     private val hasDeletedUndo: Boolean
         get() = lastDeletedBefore.isNotEmpty() || lastDeletedAfter.isNotEmpty()
 
-    private fun clearDeletedUndoState() {
+    private fun clearDeletedUndoState(clearHold: Boolean = true) {
         lastDeletedBefore = ""
         lastDeletedAfter = ""
-        holdDeletedBefore = ""
-        holdDeletedAfter = ""
-        lastDeletedAtMs = 0L
-        batchDeleteStep = 0
+        if (clearHold) {
+            holdDeletedBefore = ""
+            holdDeletedAfter = ""
+            batchDeleteStep = 0
+        }
+        deletedUndoAnchor.reset()
     }
     private var voiceActive = false
     private var voicePartialText = ""
@@ -829,14 +831,22 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 candidates()
             }
         }
+        if (hasDeletedUndo) {
+            val anchorValid =
+                deletedUndoAnchor.onSelectionUpdated(
+                    candidatesStart = candidatesStart,
+                    newSelStart = newSelStart,
+                    newSelEnd = newSelEnd,
+                )
+            if (!anchorValid) {
+                clearDeletedUndoState(clearHold = false)
+                candidates()
+            }
+        }
         val moved = oldSelStart != newSelStart || oldSelEnd != newSelEnd
         if (moved) invalidateSurroundingCache()
         if (moved && !composing) {
             if (predictionText.isNotEmpty()) cancelPrediction()
-            if (hasDeletedUndo && SystemClock.uptimeMillis() - lastDeletedAtMs > 400L) {
-                clearDeletedUndoState()
-                candidates()
-            }
             updateAutoCap(redraw = true)
             if (!syncAutoAeviouEnv(triggerLangSync = true)) {
                 refreshAeviouContextHints()
@@ -3046,11 +3056,16 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                             }
                             invalidateSurroundingCache()
                             if (deletedWithoutRestore) {
-                                lastDeletedBefore = voiced
-                                lastDeletedAfter = ""
                                 holdDeletedBefore = ""
                                 holdDeletedAfter = ""
-                                lastDeletedAtMs = SystemClock.uptimeMillis()
+                                batchDeleteStep = 0
+                                recordDeletedUndo(
+                                    ic,
+                                    before = voiced,
+                                    after = "",
+                                    deletedBeforeLen = voiced.length,
+                                    fallbackCursor = (expectedEnd - voiced.length).coerceAtLeast(0),
+                                )
                                 clearVoiceCommitAnchor()
                                 message("编辑器拒绝替换，可点击「撤销删除」恢复原转写")
                             } else {
@@ -3122,11 +3137,13 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             )
         }
         if (!composing && hasDeletedUndo) {
-            val undoBefore = lastDeletedBefore
-            val undoAfter = lastDeletedAfter
             addBarItem(
                 label("↩ 撤销删除", highlight = true) {
-                    currentInputConnection?.let { ic ->
+                    val undoBefore = lastDeletedBefore
+                    val undoAfter = lastDeletedAfter
+                    if (undoBefore.isEmpty() && undoAfter.isEmpty()) return@label
+                    val ic = currentInputConnection
+                    if (ic != null && verifyLiveDeletedUndoAnchor(ic)) {
                         ic.beginBatchEdit()
                         try {
                             ic.commitText(undoBefore + undoAfter, 1)
@@ -3145,8 +3162,8 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                         } finally {
                             ic.endBatchEdit()
                         }
+                        invalidateSurroundingCache()
                     }
-                    invalidateSurroundingCache()
                     clearDeletedUndoState()
                     candidates()
                 }
@@ -4715,6 +4732,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 "符号",
                 "⇧",
                 "⌫",
+                "⌦",
                 "空格",
                 "，",
                 "。",
@@ -4752,6 +4770,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 val spaceHint =
                     if (s == "空格") {
                         when {
+                            numbers -> "空格"
                             english -> "English"
                             flypy -> "Vitral · 双拼"
                             else -> "Vitral · 全拼"
@@ -4783,12 +4802,15 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
 
         if (numbers) {
             addKeyRow(listOf("+", "1", "2", "3", "⌫")) { if (it == "+" || it == "⌫") 1.05f else 1.25f }
-            addKeyRow(listOf("-", "4", "5", "6", "符号")) { if (it == "-" || it == "符号") 1.05f else 1.25f }
-            addKeyRow(listOf("×", "7", "8", "9", ".")) { if (it == "×" || it == ".") 1.05f else 1.25f }
-            addKeyRow(listOf("ABC", "÷", "0", "空格", "↵")) {
+            addKeyRow(listOf("-", "4", "5", "6", "⌦")) { if (it == "-" || it == "⌦") 1.05f else 1.25f }
+            addKeyRow(listOf("×", "7", "8", "9", "符号")) { if (it == "×" || it == "符号") 1.05f else 1.25f }
+            addKeyRow(listOf("ABC", "÷", "0", ".", "空格", "↵")) {
                 when (it) {
-                    "ABC", "↵", "0", "空格" -> 1.25f
-                    else -> 1.05f
+                    "0" -> 1.20f
+                    "ABC", "↵" -> 1.05f
+                    "空格" -> 1.00f
+                    "÷" -> 0.80f
+                    else -> 0.75f
                 }
             }
             return
@@ -4835,7 +4857,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             }
         val rightPunct = if (english) "." else "。"
         addKeyRow(
-            listOf("123", leftPunct, "空格", rightPunct, "↵"),
+            listOf("123", leftPunct, "空格", rightPunct, "⌦", "↵"),
             upperOverride = { s ->
                 when (s) {
                     "123" -> "符号"
@@ -4850,7 +4872,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             },
         ) { s ->
             when (s) {
-                "空格" -> 3.6f
+                "空格" -> 2.65f
                 "↵" -> 1.55f
                 "123" -> 1.4f
                 else -> 0.95f
@@ -4941,27 +4963,34 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
 
     private fun key(rawLabel: String) {
         if (mode != "keys" && rawLabel != "cancel-voice") return
-        if (rawLabel == "⌫-hold-begin") {
+        if (rawLabel == "⌫-hold-begin" || rawLabel == "⌦-hold-begin") {
             batchDeleteStep = 0
             holdDeletedBefore = ""
             holdDeletedAfter = ""
             return
         }
         val isRepeatDelete = rawLabel == "⌫-repeat"
+        val isRepeatForwardDelete = rawLabel == "⌦-repeat"
         if (backspaceFlight.shouldDrop(isRepeatDelete)) return
-        val label = if (isRepeatDelete) "⌫" else rawLabel
+        val label =
+            when {
+                isRepeatDelete -> "⌫"
+                isRepeatForwardDelete -> "⌦"
+                else -> rawLabel
+            }
         cancelPrediction()
         inlineRequest++
         val ic = currentInputConnection ?: return
         vibrateKey(label.length == 1 && label[0].isLetter())
-        val isBackspaceKey =
+        val isDeleteKey =
             label == "⌫" ||
+                label == "⌦" ||
                 label == "delete-word" ||
                 label == "⌫-batch" ||
+                label == "⌦-batch" ||
                 label == "delete-before-cursor" ||
-                label == "delete-after-cursor" ||
-                label == "clear-all"
-        if (!isBackspaceKey && label != "cancel-voice") {
+                label == "delete-after-cursor"
+        if (!isDeleteKey && label != "cancel-voice") {
             if (
                 hasDeletedUndo ||
                     holdDeletedBefore.isNotEmpty() ||
@@ -5050,6 +5079,10 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 invalidateSurroundingCache()
                 return
             }
+            "⌦" -> {
+                deleteForwardWithSelectionOrSingle(ic, isRepeatDelete = isRepeatForwardDelete)
+                return
+            }
             "delete-word" -> {
                 deleteWordSafely(ic)
                 return
@@ -5058,16 +5091,16 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 deleteBatchSafely(ic)
                 return
             }
+            "⌦-batch" -> {
+                deleteForwardBatchSafely(ic)
+                return
+            }
             "delete-before-cursor" -> {
                 deleteBeforeCursor(ic)
                 return
             }
             "delete-after-cursor" -> {
                 deleteAfterCursor(ic)
-                return
-            }
-            "clear-all" -> {
-                clearAllInputText(ic)
                 return
             }
         }
@@ -5237,14 +5270,67 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         }
     }
 
-    private fun recordDeletedForUndo(text: String) {
-        if (!passwordEditor && text.isNotEmpty()) {
-            lastDeletedBefore = text
-            lastDeletedAfter = ""
-            holdDeletedBefore = ""
-            holdDeletedAfter = ""
-            lastDeletedAtMs = SystemClock.uptimeMillis()
-        }
+    private fun extractCollapsedCursor(ic: android.view.inputmethod.InputConnection): Int? {
+        val extracted = ic.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0) ?: return null
+        if (extracted.startOffset < 0 || extracted.selectionStart < 0 || extracted.selectionEnd < 0) return null
+        if (extracted.selectionStart != extracted.selectionEnd) return null
+        return extracted.startOffset + extracted.selectionStart
+    }
+
+    private fun recordDeletedUndo(
+        ic: android.view.inputmethod.InputConnection,
+        before: String,
+        after: String,
+        deletedBeforeLen: Int = 0,
+        fallbackCursor: Int? = null,
+    ) {
+        if (passwordEditor || (before.isEmpty() && after.isEmpty())) return
+        val liveCursor = extractCollapsedCursor(ic)
+        val expected =
+            liveCursor
+                ?: fallbackCursor
+                ?: if (currentSelStart >= 0 && currentSelEnd >= 0) {
+                    (minOf(currentSelStart, currentSelEnd) - deletedBeforeLen).coerceAtLeast(0)
+                } else {
+                    -1
+                }
+        lastDeletedBefore = before
+        lastDeletedAfter = after
+        deletedUndoAnchor.record(
+            expectedCursor = expected,
+            currentSelStart = currentSelStart,
+            currentSelEnd = currentSelEnd,
+            snapshotBefore = ic.getTextBeforeCursor(32, 0)?.toString(),
+            snapshotAfter = ic.getTextAfterCursor(32, 0)?.toString(),
+        )
+    }
+
+    private fun verifyLiveDeletedUndoAnchor(ic: android.view.inputmethod.InputConnection): Boolean {
+        val extracted = ic.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0)
+        val liveSelStart =
+            if (extracted != null && extracted.startOffset >= 0 && extracted.selectionStart >= 0) {
+                extracted.startOffset + extracted.selectionStart
+            } else {
+                null
+            }
+        val liveSelEnd =
+            if (extracted != null && extracted.startOffset >= 0 && extracted.selectionEnd >= 0) {
+                extracted.startOffset + extracted.selectionEnd
+            } else {
+                null
+            }
+        val hasSelectedText = !ic.getSelectedText(0).isNullOrEmpty()
+        val liveBefore = ic.getTextBeforeCursor(32, 0)?.toString()
+        val liveAfter = ic.getTextAfterCursor(32, 0)?.toString()
+        return deletedUndoAnchor.verifyLive(
+            currentSelStart = currentSelStart,
+            currentSelEnd = currentSelEnd,
+            liveSelStart = liveSelStart,
+            liveSelEnd = liveSelEnd,
+            hasSelectedText = hasSelectedText,
+            liveBefore = liveBefore,
+            liveAfter = liveAfter,
+        )
     }
 
     private fun performUndoLastCommit(
@@ -5347,18 +5433,22 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         if (selected.isNotEmpty()) {
             if (ic.commitText("", 1)) {
                 invalidateSurroundingCache()
-                val prevHoldBefore = holdDeletedBefore
-                val prevHoldAfter = holdDeletedAfter
-                recordDeletedForUndo(selected)
-                if (isRepeatDelete && !passwordEditor) {
-                    holdDeletedBefore = selected + prevHoldBefore
-                    holdDeletedAfter = prevHoldAfter
-                }
-                val count =
-                    selected.codePointCount(0, selected.length) -
-                        if (coreAlreadyNotifiedOne) 1 else 0
-                if (!passwordEditor && count > 0) {
-                    Core.call(this, "notify-deleted-chars", json("count" to count))
+                if (!passwordEditor) {
+                    if (isRepeatDelete) {
+                        holdDeletedBefore = selected + holdDeletedBefore
+                        recordDeletedUndo(ic, holdDeletedBefore, holdDeletedAfter)
+                    } else {
+                        holdDeletedBefore = ""
+                        holdDeletedAfter = ""
+                        batchDeleteStep = 0
+                        recordDeletedUndo(ic, selected, "")
+                    }
+                    val count =
+                        selected.codePointCount(0, selected.length) -
+                            if (coreAlreadyNotifiedOne) 1 else 0
+                    if (count > 0) {
+                        Core.call(this, "notify-deleted-chars", json("count" to count))
+                    }
                 }
                 if (hasDeletedUndo) candidates()
                 return
@@ -5399,6 +5489,11 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 }
             }
         }
+        if (!isRepeatDelete) {
+            holdDeletedBefore = ""
+            holdDeletedAfter = ""
+            batchDeleteStep = 0
+        }
         val mayDeleteChar =
             !passwordEditor &&
                 !coreAlreadyNotifiedOne &&
@@ -5410,6 +5505,80 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         }
     }
 
+    private fun deleteForwardWithSelectionOrSingle(
+        ic: android.view.inputmethod.InputConnection,
+        isRepeatDelete: Boolean = false,
+    ) {
+        if (composing || pendingKeyOps > 0) return
+        if (lastUndoCommitText.isNotEmpty()) clearUndoCommitAnchor()
+        if (lastVoiceCommitted.isNotEmpty() || voiceCommitEnd >= 0) clearVoiceCommitAnchor()
+        lastSpaceTapMs = 0L
+        val hadUndo = hasDeletedUndo
+        val selected = ic.getSelectedText(0)?.toString().orEmpty()
+        if (selected.isNotEmpty()) {
+            if (ic.commitText("", 1)) {
+                invalidateSurroundingCache()
+                if (!passwordEditor) {
+                    if (isRepeatDelete) {
+                        holdDeletedAfter += selected
+                        recordDeletedUndo(ic, holdDeletedBefore, holdDeletedAfter)
+                    } else {
+                        holdDeletedBefore = ""
+                        holdDeletedAfter = ""
+                        batchDeleteStep = 0
+                        recordDeletedUndo(ic, "", selected)
+                    }
+                    Core.call(
+                        this,
+                        "notify-deleted-chars",
+                        json("count" to selected.codePointCount(0, selected.length)),
+                    )
+                }
+                if (hasDeletedUndo && (!isRepeatDelete || !hadUndo)) candidates()
+                updateAutoCap(redraw = true)
+                return
+            }
+        } else if (isRepeatDelete && !passwordEditor) {
+            var afterStr = ic.getTextAfterCursor(64, 0)?.toString()
+            if (afterStr != null) {
+                if (afterStr.isEmpty()) return
+                if (afterStr.length > 1 && Character.isHighSurrogate(afterStr.last())) {
+                    afterStr = afterStr.substring(0, afterStr.length - 1)
+                }
+                val bi = android.icu.text.BreakIterator.getCharacterInstance()
+                bi.setText(afterStr)
+                val firstEnd = bi.following(0)
+                if (firstEnd != android.icu.text.BreakIterator.DONE && firstEnd > 0) {
+                    val slice = afterStr.substring(0, firstEnd)
+                    if (ic.deleteSurroundingText(0, slice.length)) {
+                        invalidateSurroundingCache()
+                        holdDeletedAfter += slice
+                        Core.call(
+                            this,
+                            "notify-deleted-chars",
+                            json("count" to slice.codePointCount(0, slice.length)),
+                        )
+                        updateAutoCap(redraw = true)
+                        return
+                    }
+                }
+            }
+        }
+        if (!isRepeatDelete) {
+            holdDeletedBefore = ""
+            holdDeletedAfter = ""
+            batchDeleteStep = 0
+        }
+        val mayDeleteChar =
+            !passwordEditor && ic.getTextAfterCursor(1, 0)?.isNotEmpty() != false
+        sendDownUpKeyEvents(KeyEvent.KEYCODE_FORWARD_DEL)
+        invalidateSurroundingCache()
+        if (mayDeleteChar) {
+            Core.call(this, "notify-deleted-chars", json("count" to 1))
+        }
+        updateAutoCap(redraw = true)
+    }
+
     private fun deleteWordSafely(ic: android.view.inputmethod.InputConnection) {
         if (composing) {
             processKeyDirect(27) { applyAction(it) }
@@ -5419,8 +5588,11 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         if (selected.isNotEmpty()) {
             if (ic.commitText("", 1)) {
                 invalidateSurroundingCache()
-                recordDeletedForUndo(selected)
                 if (!passwordEditor) {
+                    holdDeletedBefore = ""
+                    holdDeletedAfter = ""
+                    batchDeleteStep = 0
+                    recordDeletedUndo(ic, selected, "")
                     Core.call(
                         this,
                         "notify-deleted-chars",
@@ -5452,7 +5624,10 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 "notify-deleted-chars",
                 json("count" to deleted.codePointCount(0, deleted.length)),
             )
-            recordDeletedForUndo(deleted)
+            holdDeletedBefore = ""
+            holdDeletedAfter = ""
+            batchDeleteStep = 0
+            recordDeletedUndo(ic, deleted, "", deletedBeforeLen = deleted.length)
             candidates()
         }
     }
@@ -5470,9 +5645,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 batchDeleteStep = step + 1
                 if (!passwordEditor) {
                     holdDeletedBefore = selected + holdDeletedBefore
-                    lastDeletedBefore = holdDeletedBefore
-                    lastDeletedAfter = holdDeletedAfter
-                    lastDeletedAtMs = SystemClock.uptimeMillis()
+                    recordDeletedUndo(ic, holdDeletedBefore, holdDeletedAfter)
                     Core.call(
                         this,
                         "notify-deleted-chars",
@@ -5499,9 +5672,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         val deleted = trailingBatchDeleteSlice(before, step)
         if (deleted.isEmpty()) {
             if (!passwordEditor && (holdDeletedBefore.isNotEmpty() || holdDeletedAfter.isNotEmpty())) {
-                lastDeletedBefore = holdDeletedBefore
-                lastDeletedAfter = holdDeletedAfter
-                lastDeletedAtMs = SystemClock.uptimeMillis()
+                recordDeletedUndo(ic, holdDeletedBefore, holdDeletedAfter)
                 candidates()
             }
             return
@@ -5510,9 +5681,67 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             invalidateSurroundingCache()
             batchDeleteStep = step + 1
             holdDeletedBefore = deleted + holdDeletedBefore
-            lastDeletedBefore = holdDeletedBefore
-            lastDeletedAfter = holdDeletedAfter
-            lastDeletedAtMs = SystemClock.uptimeMillis()
+            recordDeletedUndo(ic, holdDeletedBefore, holdDeletedAfter, deletedBeforeLen = deleted.length)
+            Core.call(
+                this,
+                "notify-deleted-chars",
+                json("count" to deleted.codePointCount(0, deleted.length)),
+            )
+            candidates()
+            updateAutoCap(redraw = true)
+        }
+    }
+
+    private fun deleteForwardBatchSafely(ic: android.view.inputmethod.InputConnection) {
+        if (composing || pendingKeyOps > 0) return
+        if (lastUndoCommitText.isNotEmpty()) clearUndoCommitAnchor()
+        if (lastVoiceCommitted.isNotEmpty() || voiceCommitEnd >= 0) clearVoiceCommitAnchor()
+        lastCommittedText = ""
+        val step = batchDeleteStep
+        val selected = ic.getSelectedText(0)?.toString().orEmpty()
+        if (selected.isNotEmpty()) {
+            if (ic.commitText("", 1)) {
+                invalidateSurroundingCache()
+                batchDeleteStep = step + 1
+                if (!passwordEditor) {
+                    holdDeletedAfter += selected
+                    recordDeletedUndo(ic, holdDeletedBefore, holdDeletedAfter)
+                    Core.call(
+                        this,
+                        "notify-deleted-chars",
+                        json("count" to selected.codePointCount(0, selected.length)),
+                    )
+                }
+                candidates()
+                updateAutoCap(redraw = true)
+            }
+            return
+        }
+        if (passwordEditor) {
+            sendDownUpKeyEvents(KeyEvent.KEYCODE_FORWARD_DEL)
+            invalidateSurroundingCache()
+            batchDeleteStep = step + 1
+            return
+        }
+        val after = ic.getTextAfterCursor(4096, 0)?.toString()
+        if (after == null) {
+            sendDownUpKeyEvents(KeyEvent.KEYCODE_FORWARD_DEL)
+            invalidateSurroundingCache()
+            return
+        }
+        val deleted = leadingBatchDeleteSlice(after, step)
+        if (deleted.isEmpty()) {
+            if (!passwordEditor && (holdDeletedBefore.isNotEmpty() || holdDeletedAfter.isNotEmpty())) {
+                recordDeletedUndo(ic, holdDeletedBefore, holdDeletedAfter)
+                candidates()
+            }
+            return
+        }
+        if (ic.deleteSurroundingText(0, deleted.length)) {
+            invalidateSurroundingCache()
+            batchDeleteStep = step + 1
+            holdDeletedAfter += deleted
+            recordDeletedUndo(ic, holdDeletedBefore, holdDeletedAfter)
             Core.call(
                 this,
                 "notify-deleted-chars",
@@ -5609,9 +5838,14 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                     holdDeletedBefore = captured + holdDeletedBefore
                 }
                 if (holdDeletedBefore.isNotEmpty() || holdDeletedAfter.isNotEmpty()) {
-                    lastDeletedBefore = holdDeletedBefore
-                    lastDeletedAfter = holdDeletedAfter
-                    lastDeletedAtMs = SystemClock.uptimeMillis()
+                    currentInputConnection?.let { liveIc ->
+                        recordDeletedUndo(
+                            liveIc,
+                            holdDeletedBefore,
+                            holdDeletedAfter,
+                            deletedBeforeLen = capturedBefore.length,
+                        )
+                    }
                 }
             }
             batchDeleteStep = 0
@@ -5630,6 +5864,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     }
 
     private fun deleteAfterCursor(ic: android.view.inputmethod.InputConnection) {
+        if (composing || pendingKeyOps > 0) return
         ic.finishComposingText()
         ic.beginBatchEdit()
         var deletedCount = 0
@@ -5657,114 +5892,16 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         if (!passwordEditor && deletedCount > 0) {
             Core.call(this, "notify-deleted-chars", json("count" to deletedCount))
         }
-        val applyUndo = {
-            if (!passwordEditor) {
-                if (captured.isNotEmpty()) {
-                    holdDeletedAfter = holdDeletedAfter + captured
-                }
-                if (holdDeletedBefore.isNotEmpty() || holdDeletedAfter.isNotEmpty()) {
-                    lastDeletedBefore = holdDeletedBefore
-                    lastDeletedAfter = holdDeletedAfter
-                    lastDeletedAtMs = SystemClock.uptimeMillis()
-                }
+        if (!passwordEditor) {
+            if (captured.isNotEmpty()) {
+                holdDeletedAfter += captured
             }
-            batchDeleteStep = 0
+            if (holdDeletedBefore.isNotEmpty() || holdDeletedAfter.isNotEmpty()) {
+                recordDeletedUndo(ic, holdDeletedBefore, holdDeletedAfter)
+            }
         }
-        if (composing) {
-            processKeyDirect(27) {
-                applyAction(it)
-                applyUndo()
-                candidates()
-            }
-        } else {
-            applyUndo()
-            candidates()
-        }
-        updateAutoCap(redraw = true)
-    }
-
-    private fun clearAllInputText(ic: android.view.inputmethod.InputConnection) {
-        ic.finishComposingText()
-        var undoBefore = ""
-        var undoAfter = ""
-        var deletedCount = 0
-
-        if (passwordEditor) {
-            if (ic.performContextMenuAction(android.R.id.selectAll)) {
-                ic.commitText("", 1)
-            }
-            val remBefore = ic.getTextBeforeCursor(100_000, 0)?.length ?: 0
-            val remAfter = ic.getTextAfterCursor(100_000, 0)?.length ?: 0
-            if (remBefore > 0 || remAfter > 0) {
-                ic.beginBatchEdit()
-                ic.setSelection(0, remBefore + remAfter)
-                ic.commitText("", 1)
-                val stillBefore = ic.getTextBeforeCursor(100_000, 0)?.length ?: 0
-                val stillAfter = ic.getTextAfterCursor(100_000, 0)?.length ?: 0
-                if (stillBefore > 0 || stillAfter > 0) {
-                    ic.deleteSurroundingText(stillBefore, stillAfter)
-                }
-                ic.endBatchEdit()
-            }
-        } else {
-            ic.beginBatchEdit()
-            val selected = ic.getSelectedText(0)?.toString().orEmpty()
-            val deletedSelected =
-                if (selected.isNotEmpty() && ic.commitText("", 1)) {
-                    deletedCount += selected.codePointCount(0, selected.length)
-                    selected
-                } else {
-                    ""
-                }
-            val (capturedBefore, beforeCodePoints) =
-                deleteSideTextInChunks(ic, before = true, capture = true)
-            deletedCount += beforeCodePoints
-            val (capturedAfter, afterCodePoints) =
-                deleteSideTextInChunks(ic, before = false, capture = true)
-            deletedCount += afterCodePoints
-            ic.endBatchEdit()
-
-            val hasResidual =
-                ic.getTextBeforeCursor(1, 0)?.isNotEmpty() != false ||
-                    ic.getTextAfterCursor(1, 0)?.isNotEmpty() != false ||
-                    ic.getSelectedText(0)?.isNotEmpty() == true
-            if (hasResidual && ic.performContextMenuAction(android.R.id.selectAll)) {
-                ic.commitText("", 1)
-            }
-            undoBefore = capturedBefore + holdDeletedBefore
-            undoAfter = deletedSelected + holdDeletedAfter + capturedAfter
-        }
-
-        lastCommittedText = ""
-        predictionText = ""
-        predictionCandidates = emptyList()
-        predictionContextAfter = ""
-        clearUndoCommitAnchor()
-        clearVoiceCommitAnchor()
-        invalidateSurroundingCache()
-        if (!passwordEditor && deletedCount > 0) {
-            Core.call(this, "notify-deleted-chars", json("count" to deletedCount))
-        }
-        val applyUndo = {
-            if (!passwordEditor && (undoBefore.isNotEmpty() || undoAfter.isNotEmpty())) {
-                lastDeletedBefore = undoBefore
-                lastDeletedAfter = undoAfter
-                lastDeletedAtMs = SystemClock.uptimeMillis()
-            }
-            holdDeletedBefore = ""
-            holdDeletedAfter = ""
-            batchDeleteStep = 0
-        }
-        if (composing) {
-            processKeyDirect(27) {
-                applyAction(it)
-                applyUndo()
-                candidates()
-            }
-        } else {
-            applyUndo()
-            candidates()
-        }
+        batchDeleteStep = 0
+        candidates()
         updateAutoCap(redraw = true)
     }
 

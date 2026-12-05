@@ -182,8 +182,42 @@ impl IClassFactory_Impl for Factory_Impl {
         Ok(())
     }
 }
+#[path = "navigation.rs"]
+mod candidate_navigation;
+
+#[derive(Clone, Copy, PartialEq)]
+enum EditSource {
+    Key,
+    Panel,
+}
+impl EditSource {
+    fn flags(self) -> TF_CONTEXT_EDIT_CONTEXT_FLAGS {
+        match self {
+            Self::Key => TF_ES_SYNC | TF_ES_READWRITE,
+            Self::Panel => TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
+        }
+    }
+}
+
+struct PanelState {
+    candidate_generation: u64,
+    handwriting_generation: u64,
+    mode: i32,
+}
+impl PanelState {
+    fn matches(&self, view: &View, handwriting: bool) -> bool {
+        view.active && self.mode == view.mode && if handwriting {
+            view.mode != 0 && self.handwriting_generation == view.handwriting_generation
+        } else {
+            self.candidate_generation == view.candidate_generation
+        }
+    }
+}
+
 #[derive(Default)]
 struct View {
+    candidate_generation: u64,
+    handwriting_generation: u64,
     active: bool,
     english: bool,
     prediction_id: u64,
@@ -192,12 +226,35 @@ struct View {
     mode: i32,
     preedit: String,
     page: u64,
+    has_prev: bool,
+    has_next: bool,
     caret: RECT,
     selected: usize,
     words: Vec<String>,
     values: Vec<String>,
     slots: Vec<Value>,
 }
+impl View {
+    fn panel_state(&self) -> PanelState {
+        PanelState {
+            candidate_generation: self.candidate_generation,
+            handwriting_generation: self.handwriting_generation,
+            mode: self.mode,
+        }
+    }
+    fn invalidate_candidates(&mut self) {
+        self.candidate_generation += 1;
+    }
+    fn reset_handwriting(&mut self) {
+        self.handwriting_generation += 1;
+        self.invalidate_candidates();
+    }
+    fn set_mode(&mut self, mode: i32) {
+        self.reset_handwriting();
+        self.mode = mode;
+    }
+}
+
 struct Editor {
     id: String,
     host: PathBuf,
@@ -347,6 +404,9 @@ impl Editor {
         let mut v = self.view.borrow_mut();
         let id = std::mem::take(&mut v.prediction_id);
         let text = std::mem::take(&mut v.prediction_text);
+        if id != 0 || !text.is_empty() {
+            v.invalidate_candidates();
+        }
         (id, text)
     }
     fn cancel_prediction(&self, dismissed: bool) {
@@ -388,7 +448,14 @@ impl Editor {
         self.clear_prediction();
         self.pipe.take();
         self.shift_held.set(false);
-        self.view.replace(View::default());
+        let mut view = self.view.borrow_mut();
+        view.reset_handwriting();
+        *view = View {
+            candidate_generation: view.candidate_generation,
+            handwriting_generation: view.handwriting_generation,
+            ..View::default()
+        };
+        drop(view);
         self.shortcuts.borrow_mut().clear();
         let old = self.composition.borrow_mut().take();
         if let Some((ctx, comp)) = old {
@@ -569,7 +636,14 @@ impl Editor {
             self.recover_ipc_failure();
             return;
         };
-        self.view.borrow_mut().prediction_id = r["id"].as_u64().unwrap_or(0);
+        {
+            let mut view = self.view.borrow_mut();
+            let id = r["id"].as_u64().unwrap_or(0);
+            if view.prediction_id != id {
+                view.invalidate_candidates();
+                view.prediction_id = id;
+            }
+        }
         let upgrading = r["upgrading"].as_bool().unwrap_or(false);
         if r["status"] == "pending" {
             if polls >= 6 {
@@ -579,7 +653,11 @@ impl Editor {
             self.prediction_polls.set(polls + 1);
             self.arm_prediction(100);
         } else if r["status"] == "ready" {
-            self.view.borrow_mut().prediction_text = r["text"].as_str().unwrap_or("").into();
+            {
+                let mut view = self.view.borrow_mut();
+                view.invalidate_candidates();
+                view.prediction_text = r["text"].as_str().unwrap_or("").into();
+            }
             self.draw(false, false);
             if upgrading && polls < 5 {
                 self.prediction_polls.set(polls + 1);
@@ -608,6 +686,7 @@ impl Editor {
         if !should_update_focus(self.view.borrow().active, open, self.needs_refocus.get()) {
             return;
         }
+        self.view.borrow_mut().reset_handwriting();
         if open {
             if self.bypass_keys() || !self.protect_input(self.current_context().as_ref()) {
                 return;
@@ -615,6 +694,7 @@ impl Editor {
             self.commit_end.take();
             let opened = self.on_ime_open().and_then(|r| {
                 self.call("process-key", json!({"keycode":"Escape"}))?;
+                self.call("hw-clear", json!({}))?;
                 self.finish_composition_after_reconnect()?;
                 self.refresh_shortcuts()?;
                 Ok(r)
@@ -623,9 +703,13 @@ impl Editor {
             let mut v = self.view.borrow_mut();
             v.active = opened.is_ok();
             if let Ok(r) = opened {
+                v.set_mode(0);
                 if let Ok(action) = self.call("candidate-state", json!({})) {
                     v.preedit = action["preedit"]["text"].as_str().unwrap_or("").into();
                     v.page = action["page"]["page_index"].as_u64().unwrap_or(0);
+                    v.has_prev = action["page"]["has_prev"].as_bool().unwrap_or(false);
+                    v.has_next = action["page"]["has_next"].as_bool().unwrap_or(false);
+                    v.selected = 0;
                     v.words = action["candidates"]
                         .as_array()
                         .into_iter()
@@ -1047,8 +1131,12 @@ impl ITfCompositionSink_Impl for Service_Impl {
                 return Ok(());
             }
             let mut view = self.editor.view.borrow_mut();
+            view.reset_handwriting();
             view.preedit.clear();
             view.page = 0;
+            view.has_prev = false;
+            view.has_next = false;
+            view.selected = 0;
             view.words.clear();
             drop(view);
             self.editor.draw(false, true);
@@ -1060,10 +1148,11 @@ struct Action {
     cmd: &'static str,
     args: Value,
     anchor_commit: bool,
+    select_last: bool,
 }
 impl Action {
     fn new(cmd: &'static str, args: Value) -> Self {
-        Self { cmd, args, anchor_commit: cmd == "select-candidate" }
+        Self { cmd, args, anchor_commit: cmd == "select-candidate", select_last: false }
     }
 
     fn composing_digit(code: u32, composing: bool, shift: bool) -> Option<Self> {
@@ -1174,41 +1263,33 @@ impl Service_Impl {
         if let Some(action) = Action::composing_digit(code, composing, down(0x10)) {
             return Some(action);
         }
-        if code == 32 && !view.words.is_empty() && !composing {
-            return Some(Action::new("select-candidate", json!({"idx":0})));
+        if view.mode != 0 && code == 27 {
+            return Some(Action::new("hw-clear", json!({})));
         }
-        if !view.words.is_empty() && view.mode == 0 && !down(0x10) {
-            if !composing && (code == 37 || code == 39) {
-                return Some(Action::new(
-                    "move-candidate",
-                    json!({"delta":if code == 37 {-1} else {1}}),
-                ));
+        if view.mode == 0 {
+            if let Some(navigation) = candidate_navigation::navigate(
+                code, view.words.len(), view.selected, view.has_prev, view.has_next,
+                composing, down(0x10),
+            ) {
+                use candidate_navigation::Navigation;
+                return Some(match navigation {
+                    Navigation::Select(index) => Action::new("move-candidate", json!({"idx":index})),
+                    Navigation::Stay => Action::new("candidate-stay", json!({})),
+                    Navigation::Page { previous, select_last } => {
+                        let mut action = Action::new("process-key",
+                            json!({"keycode":if previous {"PageUp"} else {"PageDown"}}));
+                        action.select_last = select_last;
+                        action
+                    }
+                });
             }
-            if code == 38 || code == 40 {
-                let step = if code == 38 { -1 } else { 1 };
-                let at_edge = if code == 38 {
-                    view.selected == 0
-                } else {
-                    view.selected + 1 >= view.words.len()
-                };
-                if at_edge {
-                    return Some(Action::new(
-                        "process-key",
-                        json!({"keycode":if code == 38 {"PageUp"} else {"PageDown"}}),
-                    ));
-                }
-                return Some(Action::new("move-candidate", json!({"delta":step})));
-            }
-            if code == 32 {
-                return Some(Action::new(
-                    "select-candidate",
-                    json!({"idx":view.selected}),
-                ));
+            if code == 32 && !view.words.is_empty() && !down(0x10) {
+                return Some(Action::new("select-candidate", json!({"idx":view.selected})));
             }
         }
         let key = match code {
             32 if !composing => "space".into(),
-            8 | 13 | 27 | 32..=37 | 39 | 46 if composing => match code {
+            8 | 13 | 27 | 32..=36 | 46 if composing => match code {
                 8 => "BackSpace",
                 13 => "Return",
                 27 => "Escape",
@@ -1217,8 +1298,6 @@ impl Service_Impl {
                 34 => "PageDown",
                 35 => "End",
                 36 => "Home",
-                37 => "Left",
-                39 => "Right",
                 _ => "Delete",
             }
             .into(),
@@ -1250,13 +1329,14 @@ impl Service_Impl {
         };
         Some(Action::new("process-key", json!({"keycode":key})))
     }
-    fn edit(&self, ctx: &ITfContext, action: Action) -> Result<bool> {
+    fn edit(&self, ctx: &ITfContext, action: Action, source: EditSource) -> Result<bool> {
         let handled = Rc::new(Cell::new(false));
         let session: ITfEditSession = Edit {
             ctx: ctx.clone(),
             editor: self.editor.clone(),
             sink: self.to_interface::<ITfCompositionSink>(),
             action,
+            panel_state: (source == EditSource::Panel).then(|| self.editor.view.borrow().panel_state()),
             handled: handled.clone(),
             _live: Live::new(),
         }
@@ -1265,12 +1345,12 @@ impl Service_Impl {
             ctx.RequestEditSession(
                 self.editor.tid.get(),
                 &session,
-                TF_ES_SYNC | TF_ES_READWRITE,
+                source.flags(),
             )
+            // TF_S_ASYNC is successful acceptance; handled is set by the callback.
             .and_then(|hr| hr.ok())
         };
         if self.editor.ipc_failed.get() {
-            self.editor.recover_ipc_failure();
             // A later prediction/settings call may fail after text was inserted.
             // Only pass the key through when the edit session did not handle it.
             return Ok(handled.get());
@@ -1278,7 +1358,7 @@ impl Service_Impl {
         if handled.get() {
             return Ok(true);
         }
-        result.inspect_err(|e| trace_failure("key-edit-session", e.code()))?;
+        result.inspect_err(|e| trace_failure("request-edit-session", e.code()))?;
         Ok(false)
     }
 }
@@ -1339,7 +1419,7 @@ impl ITfKeyEventSink_Impl for Service_Impl {
         self.editor.shift_held.set(false);
         Ok(ctx
             .zip(self.key(w, l))
-            .is_some_and(|(c, a)| self.edit(c, a).unwrap_or(false))
+            .is_some_and(|(c, a)| self.edit(c, a, EditSource::Key).unwrap_or(false))
             .into())
     }
     fn OnTestKeyUp(&self, ctx: Option<&ITfContext>, w: WPARAM, _: LPARAM) -> Result<BOOL> {
@@ -1371,7 +1451,7 @@ impl ITfKeyEventSink_Impl for Service_Impl {
             }
             return Ok(ctx
                 .is_some_and(|c| {
-                    self.edit(c, Action::new("shortcut-key", json!({"key":"Shift"})))
+                    self.edit(c, Action::new("shortcut-key", json!({"key":"Shift"})), EditSource::Key)
                         .unwrap_or(false)
                 })
                 .into());
@@ -1487,13 +1567,133 @@ struct Edit {
     editor: Rc<Editor>,
     sink: ITfCompositionSink,
     action: Action,
+    panel_state: Option<PanelState>,
     handled: Rc<Cell<bool>>,
     _live: Live,
 }
 impl ITfEditSession_Impl for Edit_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
+        let result = self.run(ec);
+        if let Err(error) = &result {
+            trace_failure("edit-session", error.code());
+        }
+        // Deferred sessions finish after RequestEditSession has returned.
+        if self.editor.ipc_failed.get() {
+            self.editor.recover_ipc_failure();
+        }
+        result
+    }
+}
+impl Edit_Impl {
+    fn panel_action(&self) -> Result<Option<Action>> {
+        let ed = &self.editor;
+        let op = self.action.args["op"].as_i64().unwrap_or(-1) as i32;
+        let index = self.action.args["index"].as_i64().unwrap_or(-1) as i32;
+        let mode = ed.view.borrow().mode;
+        if op == 0 {
+            let view = ed.view.borrow();
+            let count = if !view.prediction_text.is_empty() && ed.composition.borrow().is_none() && mode == 0 {
+                1
+            } else {
+                view.words.len()
+            };
+            if index < 0 || index as usize >= count {
+                return Ok(None);
+            }
+        }
+        let action = match op {
+            0 if mode == 1 => {
+                let word = ed.view.borrow().values.get(index as usize).cloned();
+                let Some(word) = word else { return Ok(None) };
+                ed.view.borrow_mut().reset_handwriting();
+                ed.call("hw-clear", json!({}))?;
+                Action::new("insert", json!({"commit_text":word}))
+            }
+            0 if mode == 2 => {
+                let slots = ed.view.borrow();
+                let Some(s) = slots.slots.get(index as usize) else {
+                    return Ok(None);
+                };
+                let Some(alts) = s["top8"].as_array() else {
+                    return Ok(None);
+                };
+                if alts.is_empty() {
+                    return Ok(None);
+                }
+                let current = alts
+                    .iter()
+                    .position(|item| item["char"] == s["char"])
+                    .unwrap_or(0);
+                Action::new(
+                    "hw-override-slot",
+                    json!({"slot_idx":index,"candidate_idx":(current+1)%alts.len()}),
+                )
+            }
+            0 if !ed.view.borrow().prediction_text.is_empty()
+                && ed.composition.borrow().is_none() =>
+            {
+                let v = ed.view.borrow();
+                Action::new(
+                    "prediction-accept",
+                    json!({"id":v.prediction_id,"text":v.prediction_text}),
+                )
+            }
+            0 => Action::new("select-candidate", json!({"idx":index})),
+            1 => Action::new(
+                "process-key",
+                json!({"keycode":"","modifiers":["lang_toggle"]}),
+            ),
+            3 if index == 5 => {
+                std::process::Command::new(&ed.host)
+                    .spawn()
+                    .map_err(|_| Error::from(E_FAIL))?;
+                return Ok(None);
+            }
+            3 if index == 1 || index == 2 => {
+                ed.view.borrow_mut().set_mode(index);
+                Action::new(
+                    "hw-begin",
+                    json!({"mode":if index==1{"PhoneticLookup"}else{"ContinuousLattice"}}),
+                )
+            }
+            3 if index == 3 => Action::new("hw-confirm", json!({})),
+            3 if index == 4 => {
+                ed.view.borrow_mut().set_mode(0);
+                Action::new("hw-clear", json!({}))
+            }
+            4 => Action::new(
+                "hw-push-stroke",
+                json!({"points":self.action.args["points"],"pen_up":true}),
+            ),
+            _ => return Ok(None),
+        };
+        if action.cmd != "prediction-accept" {
+            ed.cancel_prediction(false);
+        }
+        if ed.ipc_failed.get() {
+            return Err(E_FAIL.into());
+        }
+        Ok(Some(action))
+    }
+
+    fn run(&self, ec: u32) -> Result<()> {
         trace_failure("edit-enter", S_OK);
         let ed = &self.editor;
+        let handwriting = self.action.args["op"] == 4
+            || (self.action.args["op"] == 3 && matches!(self.action.args["index"].as_i64(), Some(3 | 4)));
+        if let Some(expected) = &self.panel_state {
+            if ed.bypass_keys() {
+                trace_failure("panel-ipc-backoff", S_FALSE);
+                return Ok(());
+            }
+            if ed.current_context().as_ref() != Some(&self.ctx)
+                || ed.needs_refocus.get()
+                || !expected.matches(&ed.view.borrow(), handwriting)
+            {
+                trace_failure("panel-event-stale", S_FALSE);
+                return Ok(());
+            }
+        }
         let access = if input_disabled(&self.ctx) {
             InputAccess::Blocked
         } else {
@@ -1504,17 +1704,26 @@ impl ITfEditSession_Impl for Edit_Impl {
             return Ok(());
         }
         ed.sync_input_privacy(access)?;
-        let a = &self.action;
-        if a.cmd == "shortcut-repeat" {
+        // Privacy changes can cancel a prediction while this session starts.
+        if self.panel_state.as_ref().is_some_and(|expected| !expected.matches(&ed.view.borrow(), handwriting)) {
+            trace_failure("panel-event-invalidated", S_FALSE);
+            return Ok(());
+        }
+        let panel_action = if self.panel_state.is_some() {
+            self.panel_action()?
+        } else { None };
+        let a = if self.panel_state.is_some() {
+            let Some(action) = panel_action.as_ref() else { return Ok(()) };
+            action
+        } else { &self.action };
+        if a.cmd == "shortcut-repeat" || a.cmd == "candidate-stay" {
             self.handled.set(true);
             return Ok(());
         }
         if a.cmd == "move-candidate" {
             let mut view = ed.view.borrow_mut();
-            let delta = a.args["delta"].as_i64().unwrap_or(0);
-            view.selected = (view.selected as i64 + delta)
-                .clamp(0, view.words.len().saturating_sub(1) as i64)
-                as usize;
+            view.selected = (a.args["idx"].as_u64().unwrap_or(0) as usize)
+                .min(view.words.len().saturating_sub(1));
             drop(view);
             ed.draw(false, true);
             self.handled.set(true);
@@ -1524,6 +1733,13 @@ impl ITfEditSession_Impl for Edit_Impl {
             ed.cancel_prediction(true);
             self.handled.set(true);
             return Ok(());
+        }
+        {
+            let mut view = ed.view.borrow_mut();
+            view.invalidate_candidates();
+            if a.cmd == "process-key" && a.args["keycode"] == "Escape" {
+                view.reset_handwriting();
+            }
         }
         let commit_end = ed.commit_end.take();
         let mut prediction_caret: Option<ITfRange> = None;
@@ -1592,7 +1808,11 @@ impl ITfEditSession_Impl for Edit_Impl {
         let toggle = a.args["modifiers"]
             .as_array()
             .is_some_and(|m| m.iter().any(|v| v == "lang_toggle"));
+        let paging_candidates = a.cmd == "process-key"
+            && matches!(a.args["keycode"].as_str(), Some("PageUp" | "PageDown"))
+            && !ed.view.borrow().words.is_empty();
         if (a.cmd == "process-key" || a.cmd == "shortcut-key")
+            && !paging_candidates
             && !edits_text
             && !toggle
             && !r["function_action"].is_string()
@@ -1765,12 +1985,14 @@ impl ITfEditSession_Impl for Edit_Impl {
         if let Some(lang) = r["lang_mode"].as_str() {
             v.english = lang == "en";
         }
-        if a.cmd == "hw-confirm" {
-            v.mode = 0;
+        if a.cmd == "hw-confirm" || a.cmd == "hw-clear" {
+            v.set_mode(0);
         }
         v.preedit.clear();
         v.preedit.push_str(pre);
         v.page = r["page"]["page_index"].as_u64().unwrap_or(0);
+        v.has_prev = r["page"]["has_prev"].as_bool().unwrap_or(false);
+        v.has_next = r["page"]["has_next"].as_bool().unwrap_or(false);
         v.selected = 0;
         v.words.clear();
         v.values.clear();
@@ -1801,9 +2023,12 @@ impl ITfEditSession_Impl for Edit_Impl {
             }
             glow = slots.iter().any(|s| s["changed_retroactively"] == true);
         }
+        if a.select_last {
+            v.selected = v.words.len().saturating_sub(1);
+        }
         let function = r["function_action"].as_str().unwrap_or("");
         if function == "lookup" || function == "handwriting" {
-            v.mode = if function == "lookup" { 1 } else { 2 };
+            v.set_mode(if function == "lookup" { 1 } else { 2 });
         }
         drop(v);
         match function {
@@ -1854,103 +2079,92 @@ unsafe extern "C" fn panel_event(
     let _live: ITfTextInputProcessorEx = service.to_interface();
     let ed = &service.editor;
     let Some(ctx) = ed.current_context() else { return };
-    ed.ipc_failed.set(false);
-    if !ed.protect_input(Some(&ctx)) {
+    // Recover before requesting the panel edit lock: focus recovery uses its
+    // own TSF sessions. It may reset composition, invalidating this old event.
+    if ed.bypass_keys() {
+        trace_failure("panel-ipc-backoff", S_FALSE);
         return;
     }
     if ed.needs_refocus.get() {
+        let generation = ed.view.borrow().candidate_generation;
         ed.focus(true);
-        if ed.needs_refocus.get() {
+        if ed.needs_refocus.get() || ed.ipc_failed.get() {
+            trace_failure("panel-refocus", E_FAIL);
+            return;
+        }
+        if ed.view.borrow().candidate_generation != generation
+            || ed.current_context().as_ref() != Some(&ctx)
+        {
+            trace_failure("panel-event-stale", S_FALSE);
             return;
         }
     }
-    let mode = ed.view.borrow().mode;
-    let action = match op {
-        0 if mode == 1 => {
-            let word = ed.view.borrow().values.get(index as usize).cloned();
-            let Some(word) = word else { return };
-            let _ = ed.call("hw-clear", json!({}));
-            Action::new("insert", json!({"commit_text":word}))
+    if !ed.view.borrow().active { return; }
+    // Hover only changes local highlighting and needs no document edit lock.
+    if op == 10 {
+        if input_disabled(&ctx) { return; }
+        let mut view = ed.view.borrow_mut();
+        if index >= 0 && (index as usize) < view.words.len() {
+            view.selected = index as usize;
         }
-        0 if mode == 2 => {
-            let slots = ed.view.borrow();
-            let Some(s) = slots.slots.get(index as usize) else {
-                return;
-            };
-            let Some(alts) = s["top8"].as_array() else {
-                return;
-            };
-            if alts.is_empty() {
-                return;
-            }
-            let current = alts
-                .iter()
-                .position(|item| item["char"] == s["char"])
-                .unwrap_or(0);
-            Action::new(
-                "hw-override-slot",
-                json!({"slot_idx":index,"candidate_idx":(current+1)%alts.len()}),
-            )
-        }
-        0 if !ed.view.borrow().prediction_text.is_empty() && ed.composition.borrow().is_none() => {
-            let v = ed.view.borrow();
-            Action::new(
-                "prediction-accept",
-                json!({"id":v.prediction_id,"text":v.prediction_text}),
-            )
-        }
-        0 => Action::new("select-candidate", json!({"idx":index})),
-        1 => Action::new(
-            "process-key",
-            json!({"keycode":"","modifiers":["lang_toggle"]}),
-        ),
-        3 if index == 5 => {
-            let _ = std::process::Command::new(&ed.host).spawn();
-            return;
-        }
-        3 if index == 1 || index == 2 => {
-            ed.view.borrow_mut().mode = index;
-            Action::new(
-                "hw-begin",
-                json!({"mode":if index==1{"PhoneticLookup"}else{"ContinuousLattice"}}),
-            )
-        }
-        3 if index == 3 => Action::new("hw-confirm", json!({})),
-        3 if index == 4 => {
-            ed.view.borrow_mut().mode = 0;
-            Action::new("hw-clear", json!({}))
-        }
-        4 if !points.is_null() => {
-            let pts: Vec<_> = std::slice::from_raw_parts(points, n * 3)
-                .chunks_exact(3)
-                .map(|p| json!({"x":p[0],"y":p[1],"timestamp_ms":p[2] as u64}))
-                .collect();
-            Action::new("hw-push-stroke", json!({"points":pts,"pen_up":true}))
-        }
-        10 => {
-            let mut view = ed.view.borrow_mut();
-            if index >= 0 && (index as usize) < view.words.len() {
-                view.selected = index as usize;
-            }
-            drop(view);
-            ed.draw(false, false);
-            return;
-        }
-        _ => return,
-    };
-    if action.cmd != "prediction-accept" {
-        ed.cancel_prediction(false);
-    }
-    if ed.ipc_failed.get() {
-        ed.recover_ipc_failure();
+        drop(view);
+        ed.draw(false, false);
         return;
     }
-    let _ = service.edit(&ctx, action);
+    let points: Vec<_> = if op == 4 && !points.is_null() {
+        std::slice::from_raw_parts(points, n * 3).chunks_exact(3)
+            .map(|p| json!({"x":p[0],"y":p[1],"timestamp_ms":p[2] as u64})).collect()
+    } else { Vec::new() };
+    let action = Action::new("panel-event", json!({"op":op,"index":index,"points":points}));
+    if let Err(error) = service.edit(&ctx, action, EditSource::Panel) {
+        trace_failure("panel-edit-request", error.code());
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_requests_allow_deferred_sessions_and_keys_remain_synchronous() {
+        assert_eq!(EditSource::Key.flags(), TF_ES_SYNC | TF_ES_READWRITE);
+        assert_eq!(EditSource::Panel.flags(), TF_ES_ASYNCDONTCARE | TF_ES_READWRITE);
+        assert_eq!(EditSource::Panel.flags() & TF_ES_SYNC, TF_CONTEXT_EDIT_CONTEXT_FLAGS(0));
+    }
+
+    #[test]
+    fn candidate_generation_rejects_a_new_round_with_identical_text() {
+        let mut view = View { active: true, preedit: "ni".into(),
+            words: vec!["你".into(), "尼".into()], ..View::default() };
+        let expected = view.panel_state();
+        view.selected = 1;
+        assert!(expected.matches(&view, false));
+        view.invalidate_candidates(); // Escape and typing the same preedit again.
+        assert!(!expected.matches(&view, false));
+        view.reset_handwriting();
+        let generation = view.candidate_generation;
+        assert!(generation > expected.candidate_generation);
+    }
+
+    #[test]
+    fn queued_strokes_and_confirmation_survive_candidate_updates() {
+        let mut view = View { active: true, ..View::default() };
+        view.set_mode(2);
+        let expected = view.panel_state();
+        view.invalidate_candidates();
+        view.words.push("你".into());
+        view.slots.push(json!({"char":"你"}));
+        assert!(expected.matches(&view, true));
+        assert!(!expected.matches(&view, false));
+        view.reset_handwriting();
+        assert!(!expected.matches(&view, true));
+        let expected = view.panel_state();
+        view.active = false;
+        assert!(!expected.matches(&view, true));
+        view.active = true;
+        view.set_mode(0);
+        assert!(!expected.matches(&view, true));
+    }
 
     #[test]
     fn candidate_windows_follow_the_text_view_and_recreate_after_its_destruction() {

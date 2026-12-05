@@ -132,11 +132,11 @@ internal class AeviouKeyboard(
                         ),
                         listOf(
                             Triple("123", "123", 1), Triple("⇧", "⇧", 1), Triple("空格", "空格", 1),
-                            Triple("⌫", "⌫", 1), Triple("↵", "↵", 2),
+                            Triple("⌫", "⌫", 1), Triple("⌦", "⌦", 1), Triple("↵", "↵", 2),
                         ),
                     )
                 } else {
-                    // 5-row Chinese Quanpin / Mixed-English honeycomb (5/5/5/5/5 = 25 hexes):
+                    // 5-row Chinese Quanpin / Mixed-English honeycomb (5/5/5/5/6 = 26 hexes):
                     // Phonological families stay intact while matching branching degree to board liberties:
                     //   - Inner 6-way core: N,L,D & C,Z,S (all five 6-branch initials + #1 high-freq D), biased right.
                     //   - Outer corners/left: 2-branch Q,X,J clustered bottom-left; low-count F(10), W(9) on top corners.
@@ -160,7 +160,7 @@ internal class AeviouKeyboard(
                         ),
                         listOf(
                             Triple("123", "123", 1), vowelHub, Triple("空格", "空格", 1),
-                            Triple("⌫", "⌫", 1), Triple("↵", "↵", 2),
+                            Triple("⌫", "⌫", 1), Triple("⌦", "⌦", 1), Triple("↵", "↵", 2),
                         ),
                     )
                 }
@@ -187,14 +187,24 @@ internal class AeviouKeyboard(
         }
     }
 
+    private fun isDeleteCellId(id: String?): Boolean = id == "⌫" || id == "⌦"
+
+    private fun deleteHoldAllows(id: String?, hold: BackspaceHold, composing: Boolean): Boolean =
+        when (id) {
+            "⌫" -> hold.allowsDelete(composing)
+            "⌦" -> !hold.startedComposing && !composing
+            else -> true
+        }
+
     fun onCompositionChanged(composing: Boolean) {
         touches.values.forEach { it.deleteHold.allowsDelete(composing) }
-        if (pressedAction?.id == "⌫" && !backspaceHold.allowsDelete(composing)) {
+        val actId = pressedAction?.id
+        if (isDeleteCellId(actId) && !deleteHoldAllows(actId, deleteHold, composing)) {
             removeCallbacks(repeatDelete)
             removeCallbacks(armBatchDelete)
             removeCallbacks(batchDelete)
             batchHoldPending = false
-            backspaceGesture.reset()
+            deleteGesture.reset()
             invalidate()
         }
     }
@@ -211,16 +221,11 @@ internal class AeviouKeyboard(
     // Only the owner drives the sliding petals; overlapping fingers keep independent taps.
     private val touches = linkedMapOf<Int, Touch>()
     private var gesturePointerId: Int? = null
-    private var backspaceHold = BackspaceHold()
-    private val backspaceGesture =
-        BackspaceHoldGesture(
+    private var deleteHold = BackspaceHold()
+    private val deleteGesture =
+        DeleteHoldGesture(
             swipeUpEnterPx = ctx.dpF(20f),
             swipeUpExitPx = ctx.dpF(14f),
-            swipeDownEnterPx = ctx.dpF(18f),
-            swipeDownExitPx = ctx.dpF(12f),
-            sampleStepPx = ctx.dpF(4f),
-            rotateSpanPx = ctx.dpF(12f),
-            clearAllSpanPx = ctx.dpF(16f),
         )
     private var hexRadius = 0f
     private var sliding = false
@@ -301,10 +306,11 @@ internal class AeviouKeyboard(
     private val repeatDelete =
         object : Runnable {
             override fun run() {
-                if (pressedAction?.id != "⌫" || backspaceGesture.isActive) return
+                val actId = pressedAction?.id
+                if (!isDeleteCellId(actId) || deleteGesture.isActive) return
                 repeatingDelete = true
-                if (!backspaceHold.allowsDelete(isComposing())) return
-                onActionKey("⌫-repeat")
+                if (!deleteHoldAllows(actId, deleteHold, isComposing())) return
+                onActionKey(if (actId == "⌦") "⌦-repeat" else "⌫-repeat")
                 postDelayed(this, 65L)
             }
         }
@@ -312,25 +318,27 @@ internal class AeviouKeyboard(
     private val batchDelete =
         object : Runnable {
             override fun run() {
-                if (pressedAction?.id != "⌫" || backspaceGesture.intent != BackspaceHoldIntent.BATCH) return
-                if (!backspaceHold.allowsDelete(isComposing())) return
-                onActionKey("⌫-batch")
+                val actId = pressedAction?.id
+                if (!isDeleteCellId(actId) || deleteGesture.intent != DeleteHoldIntent.BATCH) return
+                if (!deleteHoldAllows(actId, deleteHold, isComposing())) return
+                onActionKey(if (actId == "⌦") "⌦-batch" else "⌫-batch")
                 postDelayed(this, BATCH_DELETE_INTERVAL_MS)
             }
         }
 
     private val armBatchDelete = Runnable {
-        if (pressedAction?.id == "⌫" && batchHoldPending) {
+        val actId = pressedAction?.id
+        if (isDeleteCellId(actId) && batchHoldPending) {
             batchHoldPending = false
             removeCallbacks(repeatDelete)
-            if (!backspaceHold.allowsDelete(isComposing())) {
+            if (!deleteHoldAllows(actId, deleteHold, isComposing())) {
                 invalidate()
                 return@Runnable
             }
-            backspaceGesture.begin(actionLastX, actionLastY)
+            deleteGesture.begin(actionLastY)
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-            onActionKey("⌫-batch")
-            if (pressedAction?.id == "⌫" && backspaceGesture.intent == BackspaceHoldIntent.BATCH) {
+            onActionKey(if (actId == "⌦") "⌦-batch" else "⌫-batch")
+            if (isDeleteCellId(pressedAction?.id) && deleteGesture.intent == DeleteHoldIntent.BATCH) {
                 postDelayed(batchDelete, BATCH_DELETE_INTERVAL_MS)
             }
             invalidate()
@@ -342,6 +350,12 @@ internal class AeviouKeyboard(
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = ctx.dpF(1.1f)
+            strokeJoin = Paint.Join.ROUND
+        }
+    private val glyphStrokePaint =
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
         }
     private val trailPaint =
@@ -362,6 +376,7 @@ internal class AeviouKeyboard(
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         }
     private val hexPath = Path()
+    private val glyphPath = Path()
     private val trailPath = Path()
 
     init {
@@ -403,15 +418,21 @@ internal class AeviouKeyboard(
         val centerX = padLeft + availW * 0.5f
         for (cell in cells) {
             val colsInRow = baseRows[cell.row].size
-            val rowW = (colsInRow - 1) * colPitchX
+            val rowPitchX =
+                if (!isPureEnglish && cell.row == 4 && colsInRow > 1) {
+                    min(colPitchX, (availW - hexW * 0.9f) / (colsInRow - 1))
+                } else {
+                    colPitchX
+                }
+            val rowW = (colsInRow - 1) * rowPitchX
             val stagger =
                 when {
-                    isPureEnglish -> 0f // 7 / 6 / 7 / 6 / 5 naturally interlocks symmetrically!
+                    isPureEnglish -> 0f // 7 / 6 / 7 / 6 / 6 naturally interlocks symmetrically!
                     cell.row == 4 -> 0f // Bottom action row centered cleanly
                     cell.row % 2 == 1 -> colPitchX * (if (leftHanded) -0.24f else 0.24f)
                     else -> colPitchX * (if (leftHanded) 0.24f else -0.24f)
                 }
-            cell.cx = centerX - rowW * 0.5f + cell.col * colPitchX + stagger
+            cell.cx = centerX - rowW * 0.5f + cell.col * rowPitchX + stagger
             cell.cy = startY + cell.row * rowStepY
         }
     }
@@ -648,16 +669,15 @@ internal class AeviouKeyboard(
                 }
             buildHexPath(cell.cx, cell.cy, r * scaleFactor, hexPath)
             val isPressedAct = pressedAction == cell || (cell.id == "⇧" && shiftState > 0)
-            val holdIntent = if (cell.id == "⌫") backspaceGesture.intent else BackspaceHoldIntent.INACTIVE
-            val isHoldCell = holdIntent != BackspaceHoldIntent.INACTIVE
+            val holdIntent =
+                if (isDeleteCellId(cell.id) && pressedAction == cell) deleteGesture.intent
+                else DeleteHoldIntent.INACTIVE
+            val isHoldCell = holdIntent != DeleteHoldIntent.INACTIVE
             val dim = sliding && !cell.isAction
             val topCol =
                 when {
-                    holdIntent == BackspaceHoldIntent.CLEAR_ALL -> 0xFFEF4444.toInt()
-                    holdIntent == BackspaceHoldIntent.ROTATING -> if (dark) 0x55EF4444 else 0x38EF4444
-                    holdIntent == BackspaceHoldIntent.DELETE_BEFORE ||
-                        holdIntent == BackspaceHoldIntent.DELETE_AFTER -> 0xFFF59E0B.toInt()
-                    holdIntent == BackspaceHoldIntent.BATCH -> if (dark) 0x48F59E0B else 0x30F59E0B
+                    holdIntent == DeleteHoldIntent.CLEAR_SIDE -> 0xFFF59E0B.toInt()
+                    holdIntent == DeleteHoldIntent.BATCH -> if (dark) 0x48F59E0B else 0x30F59E0B
                     cell.isAccent -> if (dark) 0xFF19B5FA.toInt() else 0xFF0A93D9.toInt()
                     isCtxGlow && ctxHit.third == 0 -> if (dark) 0xCC0369A1.toInt() else 0xF5BAE6FD.toInt()
                     isPressedAct || isCtxGlow -> (if (dark) T.Dark.accentSoftArgb else T.Light.accentSoftArgb).toInt()
@@ -668,11 +688,8 @@ internal class AeviouKeyboard(
                 }
             val botCol =
                 when {
-                    holdIntent == BackspaceHoldIntent.CLEAR_ALL -> 0xFFDC2626.toInt()
-                    holdIntent == BackspaceHoldIntent.ROTATING -> if (dark) 0x38DC2626 else 0x24DC2626
-                    holdIntent == BackspaceHoldIntent.DELETE_BEFORE ||
-                        holdIntent == BackspaceHoldIntent.DELETE_AFTER -> 0xFFD97706.toInt()
-                    holdIntent == BackspaceHoldIntent.BATCH -> if (dark) 0x30D97706 else 0x20D97706
+                    holdIntent == DeleteHoldIntent.CLEAR_SIDE -> 0xFFD97706.toInt()
+                    holdIntent == DeleteHoldIntent.BATCH -> if (dark) 0x30D97706 else 0x20D97706
                     cell.isAccent -> accentSolid
                     isCtxGlow && ctxHit.third == 0 -> if (dark) 0xCC075985.toInt() else 0xF0E0F2FE.toInt()
                     isCtxGlow -> if (dark) 0x330EA5E9 else 0x260284C7
@@ -701,8 +718,6 @@ internal class AeviouKeyboard(
 
             borderPaint.color =
                 when {
-                    holdIntent == BackspaceHoldIntent.CLEAR_ALL || holdIntent == BackspaceHoldIntent.ROTATING ->
-                        0xFFEF4444.toInt()
                     isHoldCell -> 0xFFF59E0B.toInt()
                     cell.isAccent -> 0x55FFFFFF
                     isCtxGlow && ctxHit.third == 0 -> if (dark) 0xFF38BDF8.toInt() else 0xFF0284C7.toInt()
@@ -717,12 +732,8 @@ internal class AeviouKeyboard(
 
             textPaint.color =
                 when {
-                    holdIntent == BackspaceHoldIntent.CLEAR_ALL ||
-                        holdIntent == BackspaceHoldIntent.DELETE_BEFORE ||
-                        holdIntent == BackspaceHoldIntent.DELETE_AFTER -> 0xFFFFFFFF.toInt()
-                    holdIntent == BackspaceHoldIntent.ROTATING ->
-                        if (dark) 0xFFFCA5A5.toInt() else 0xFFDC2626.toInt()
-                    holdIntent == BackspaceHoldIntent.BATCH ->
+                    holdIntent == DeleteHoldIntent.CLEAR_SIDE -> 0xFFFFFFFF.toInt()
+                    holdIntent == DeleteHoldIntent.BATCH ->
                         if (dark) 0xFFFDE68A.toInt() else 0xFFB45309.toInt()
                     cell.isAccent -> 0xFFFFFFFF.toInt()
                     isCtxGlow && ctxHit.third == 0 && dark -> 0xFFFFFFFF.toInt()
@@ -736,28 +747,39 @@ internal class AeviouKeyboard(
                     contextTargets.isNotEmpty() && !isCtxGlow && !cell.isAction && !sliding -> 195
                     else -> 255
                 }
-            val displayCellLabel =
-                when (holdIntent) {
-                    BackspaceHoldIntent.CLEAR_ALL -> "松手清空"
-                    BackspaceHoldIntent.ROTATING -> "↻ 画圈"
-                    BackspaceHoldIntent.DELETE_BEFORE -> "↑ 删前文"
-                    BackspaceHoldIntent.DELETE_AFTER -> "↓ 删下文"
-                    BackspaceHoldIntent.BATCH -> "批量删"
-                    BackspaceHoldIntent.INACTIVE -> cell.label
-                }
-            textPaint.textSize =
-                context.dpF(
-                    when {
-                        displayCellLabel.length >= 6 -> 8.8f
-                        displayCellLabel.length >= 4 -> 9.6f
-                        displayCellLabel.length >= 2 -> 11.2f
-                        isCtxGlow && ctxHit.third == 0 -> if (isPureEnglish) 16.0f else 18.0f
-                        else -> if (isPureEnglish) 14.5f else 16.5f
-                    }
+            if (isDeleteCellId(cell.id) && holdIntent == DeleteHoldIntent.INACTIVE) {
+                drawDeleteGlyph(
+                    c = c,
+                    path = glyphPath,
+                    strokePaint = glyphStrokePaint,
+                    cx = cell.cx,
+                    cy = cell.cy,
+                    halfW = r * 0.34f,
+                    strokeWidthPx = context.dpF(1.75f),
+                    color = textPaint.color,
+                    forward = cell.id == "⌦",
                 )
-            val yShift = if (isCtxGlow) -context.dpF(4.2f) else 0f
-            val ty = cell.cy + yShift - (textPaint.descent() + textPaint.ascent()) * 0.5f
-            c.drawText(displayCellLabel, cell.cx, ty, textPaint)
+            } else {
+                val displayCellLabel =
+                    when (holdIntent) {
+                        DeleteHoldIntent.CLEAR_SIDE -> if (cell.id == "⌦") "↑ 清后文" else "↑ 清前文"
+                        DeleteHoldIntent.BATCH -> "批量删"
+                        DeleteHoldIntent.INACTIVE -> cell.label
+                    }
+                textPaint.textSize =
+                    context.dpF(
+                        when {
+                            displayCellLabel.length >= 6 -> 8.8f
+                            displayCellLabel.length >= 4 -> 9.2f
+                            displayCellLabel.length >= 2 -> 11.2f
+                            isCtxGlow && ctxHit.third == 0 -> if (isPureEnglish) 16.0f else 18.0f
+                            else -> if (isPureEnglish) 14.5f else 16.5f
+                        }
+                    )
+                val yShift = if (isCtxGlow) -context.dpF(4.2f) else 0f
+                val ty = cell.cy + yShift - (textPaint.descent() + textPaint.ascent()) * 0.5f
+                c.drawText(displayCellLabel, cell.cx, ty, textPaint)
+            }
 
             if (isCtxGlow) {
                 subPaint.color = if (ctxHit.third == 0 && dark) 0xE6FFFFFF.toInt() else accentText
@@ -889,19 +911,19 @@ internal class AeviouKeyboard(
             subPaint.alpha = 255
             val hudTextY = hudT + hudH * 0.5f - (subPaint.descent() + subPaint.ascent()) * 0.5f
             c.drawText(hudSummary, width * 0.5f, hudTextY, subPaint)
-        } else if (pressedAction?.id == "⌫" && (backspaceGesture.isActive || batchHoldPending)) {
-            val holdIntent = backspaceGesture.intent
+        } else if (isDeleteCellId(pressedAction?.id) && (deleteGesture.isActive || batchHoldPending)) {
+            val forward = pressedAction?.id == "⌦"
+            val holdIntent = deleteGesture.intent
             val elapsed = (SystemClock.uptimeMillis() - actionPressedAt).coerceAtLeast(0L)
-            if (backspaceGesture.isActive || elapsed >= CLEAR_ALL_PROGRESS_START_MS) {
+            if (deleteGesture.isActive || elapsed >= BATCH_PROGRESS_START_MS) {
                 val hudText =
                     when (holdIntent) {
-                        BackspaceHoldIntent.CLEAR_ALL -> "松手立即清空输入框全文"
-                        BackspaceHoldIntent.ROTATING -> "继续画圈解锁清空全文"
-                        BackspaceHoldIntent.DELETE_BEFORE -> "松手删除光标前全部内容"
-                        BackspaceHoldIntent.DELETE_AFTER -> "松手删除光标后全部内容"
-                        BackspaceHoldIntent.BATCH -> "按住逐句删 · ↑前文 ↓下文 ↻画圈清空"
-                        BackspaceHoldIntent.INACTIVE -> {
-                            val remain = ((CLEAR_ALL_HOLD_MS - elapsed) / 1000f).coerceAtLeast(0.1f)
+                        DeleteHoldIntent.CLEAR_SIDE ->
+                            if (forward) "松手清空光标后全部内容" else "松手清空光标前全部内容"
+                        DeleteHoldIntent.BATCH ->
+                            if (forward) "按住逐句删后文 · 上滑清空后文" else "按住逐句删前文 · 上滑清空前文"
+                        DeleteHoldIntent.INACTIVE -> {
+                            val remain = ((BATCH_HOLD_MS - elapsed) / 1000f).coerceAtLeast(0.1f)
                             String.format(java.util.Locale.US, "继续按住 %.1fs 进入批量删除", remain)
                         }
                     }
@@ -912,36 +934,29 @@ internal class AeviouKeyboard(
                 val hudT = context.dpF(3f)
                 fillPaint.color =
                     when (holdIntent) {
-                        BackspaceHoldIntent.CLEAR_ALL -> 0xFFDC2626.toInt()
-                        BackspaceHoldIntent.ROTATING -> if (dark) 0xEB450A0A.toInt() else 0xF5FEF2F2.toInt()
-                        BackspaceHoldIntent.DELETE_BEFORE, BackspaceHoldIntent.DELETE_AFTER -> 0xFFD97706.toInt()
-                        BackspaceHoldIntent.BATCH -> if (dark) 0xEB451A03.toInt() else 0xF5FFFBEB.toInt()
-                        BackspaceHoldIntent.INACTIVE -> if (dark) 0xEB0F172A.toInt() else 0xF5FFFFFF.toInt()
+                        DeleteHoldIntent.CLEAR_SIDE -> 0xFFD97706.toInt()
+                        DeleteHoldIntent.BATCH -> if (dark) 0xEB451A03.toInt() else 0xF5FFFBEB.toInt()
+                        DeleteHoldIntent.INACTIVE -> if (dark) 0xEB0F172A.toInt() else 0xF5FFFFFF.toInt()
                     }
                 c.drawRoundRect(hudL, hudT, hudL + hudW, hudT + hudH, hudH * 0.5f, hudH * 0.5f, fillPaint)
                 borderPaint.color =
                     when (holdIntent) {
-                        BackspaceHoldIntent.CLEAR_ALL, BackspaceHoldIntent.ROTATING -> 0xFFEF4444.toInt()
-                        BackspaceHoldIntent.DELETE_BEFORE,
-                        BackspaceHoldIntent.DELETE_AFTER,
-                        BackspaceHoldIntent.BATCH -> 0xFFF59E0B.toInt()
-                        BackspaceHoldIntent.INACTIVE -> 0x88F59E0B.toInt()
+                        DeleteHoldIntent.CLEAR_SIDE,
+                        DeleteHoldIntent.BATCH -> 0xFFF59E0B.toInt()
+                        DeleteHoldIntent.INACTIVE -> 0x88F59E0B.toInt()
                     }
                 c.drawRoundRect(hudL, hudT, hudL + hudW, hudT + hudH, hudH * 0.5f, hudH * 0.5f, borderPaint)
                 subPaint.color =
                     when (holdIntent) {
-                        BackspaceHoldIntent.CLEAR_ALL,
-                        BackspaceHoldIntent.DELETE_BEFORE,
-                        BackspaceHoldIntent.DELETE_AFTER -> 0xFFFFFFFF.toInt()
-                        BackspaceHoldIntent.ROTATING -> if (dark) 0xFFFCA5A5.toInt() else 0xFFDC2626.toInt()
-                        BackspaceHoldIntent.BATCH,
-                        BackspaceHoldIntent.INACTIVE -> if (dark) 0xFFFDE68A.toInt() else 0xFFB45309.toInt()
+                        DeleteHoldIntent.CLEAR_SIDE -> 0xFFFFFFFF.toInt()
+                        DeleteHoldIntent.BATCH,
+                        DeleteHoldIntent.INACTIVE -> if (dark) 0xFFFDE68A.toInt() else 0xFFB45309.toInt()
                     }
                 subPaint.alpha = 255
                 val hudTextY = hudT + hudH * 0.5f - (subPaint.descent() + subPaint.ascent()) * 0.5f
                 c.drawText(hudText, width * 0.5f, hudTextY, subPaint)
             }
-            if (!backspaceGesture.isActive && elapsed < CLEAR_ALL_HOLD_MS) {
+            if (!deleteGesture.isActive && elapsed < BATCH_HOLD_MS) {
                 postInvalidateOnAnimation()
             }
         }
@@ -978,7 +993,7 @@ internal class AeviouKeyboard(
         removeCallbacks(batchDelete)
         repeatingDelete = false
         batchHoldPending = false
-        backspaceGesture.reset()
+        deleteGesture.reset()
         if (hit.isAction) {
             pressedAction = hit
             actionDownX = x
@@ -988,12 +1003,14 @@ internal class AeviouKeyboard(
             actionPressedAt = touch.time
             sliding = false
             armedSlide = false
-            if (hit.id == "⌫") {
-                onActionKey("⌫-hold-begin")
-                backspaceHold = touch.deleteHold
-                batchHoldPending = !backspaceHold.startedComposing
-                postDelayed(repeatDelete, 360L)
-                if (batchHoldPending) postDelayed(armBatchDelete, CLEAR_ALL_HOLD_MS)
+            if (isDeleteCellId(hit.id)) {
+                deleteHold = touch.deleteHold
+                if (hit.id == "⌫" || !deleteHold.startedComposing) {
+                    onActionKey(if (hit.id == "⌦") "⌦-hold-begin" else "⌫-hold-begin")
+                    batchHoldPending = !deleteHold.startedComposing
+                    postDelayed(repeatDelete, 360L)
+                    if (batchHoldPending) postDelayed(armBatchDelete, BATCH_HOLD_MS)
+                }
             }
         } else {
             pressedAction = null
@@ -1013,20 +1030,20 @@ internal class AeviouKeyboard(
         invalidate()
     }
 
-    private fun moveBackspaceGesture(e: MotionEvent, pointerIndex: Int) {
+    private fun moveDeleteGesture(e: MotionEvent, pointerIndex: Int) {
         actionLastX = e.getX(pointerIndex)
         actionLastY = e.getY(pointerIndex)
-        val prevIntent = backspaceGesture.intent
+        val prevIntent = deleteGesture.intent
         for (h in 0 until e.historySize) {
-            backspaceGesture.update(e.getHistoricalX(pointerIndex, h), e.getHistoricalY(pointerIndex, h))
+            deleteGesture.update(e.getHistoricalY(pointerIndex, h))
         }
-        val nextIntent = backspaceGesture.update(actionLastX, actionLastY)
-        if (prevIntent != BackspaceHoldIntent.CLEAR_ALL && nextIntent == BackspaceHoldIntent.CLEAR_ALL) {
+        val nextIntent = deleteGesture.update(actionLastY)
+        if (prevIntent != DeleteHoldIntent.CLEAR_SIDE && nextIntent == DeleteHoldIntent.CLEAR_SIDE) {
             performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
         }
-        if (prevIntent == BackspaceHoldIntent.BATCH && nextIntent != BackspaceHoldIntent.BATCH) {
+        if (prevIntent == DeleteHoldIntent.BATCH && nextIntent != DeleteHoldIntent.BATCH) {
             removeCallbacks(batchDelete)
-        } else if (prevIntent != BackspaceHoldIntent.BATCH && nextIntent == BackspaceHoldIntent.BATCH) {
+        } else if (prevIntent != DeleteHoldIntent.BATCH && nextIntent == DeleteHoldIntent.BATCH) {
             removeCallbacks(batchDelete)
             postDelayed(batchDelete, BATCH_DELETE_INTERVAL_MS)
         }
@@ -1034,10 +1051,10 @@ internal class AeviouKeyboard(
     }
 
     private fun moveTouch(x: Float, y: Float) {
-        if (pressedAction?.id == "⌫") {
+        if (isDeleteCellId(pressedAction?.id)) {
             actionLastX = x
             actionLastY = y
-            if (!backspaceGesture.isActive && hypot(x - actionDownX, y - actionDownY) > context.dpF(14f)) {
+            if (!deleteGesture.isActive && hypot(x - actionDownX, y - actionDownY) > context.dpF(14f)) {
                 removeCallbacks(repeatDelete)
                 removeCallbacks(armBatchDelete)
                 batchHoldPending = false
@@ -1088,8 +1105,8 @@ internal class AeviouKeyboard(
         pressedAction = null
         repeatingDelete = false
         batchHoldPending = false
-        backspaceGesture.reset()
-        backspaceHold.begin(composing = false)
+        deleteGesture.reset()
+        deleteHold.begin(composing = false)
         sliding = false
         armedSlide = false
         petals = emptyList()
@@ -1107,34 +1124,27 @@ internal class AeviouKeyboard(
         removeCallbacks(armBatchDelete)
         removeCallbacks(batchDelete)
         val act = pressedAction
-        if (act?.id == "⌫" && backspaceGesture.isActive) {
-            val prevIntent = backspaceGesture.intent
-            val nextIntent = backspaceGesture.update(x, y)
-            if (prevIntent != BackspaceHoldIntent.CLEAR_ALL && nextIntent == BackspaceHoldIntent.CLEAR_ALL) {
+        if (isDeleteCellId(act?.id) && deleteGesture.isActive) {
+            val prevIntent = deleteGesture.intent
+            val nextIntent = deleteGesture.update(y)
+            if (prevIntent != DeleteHoldIntent.CLEAR_SIDE && nextIntent == DeleteHoldIntent.CLEAR_SIDE) {
                 performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
             }
         }
         val didRepeat = repeatingDelete
-        val holdIntent = backspaceGesture.intent
+        val holdIntent = deleteGesture.intent
         pressedAction = null
         repeatingDelete = false
         batchHoldPending = false
-        backspaceGesture.reset()
+        deleteGesture.reset()
         if (act != null) {
             when {
-                holdIntent == BackspaceHoldIntent.CLEAR_ALL -> {
-                    onActionKey("clear-all")
-                }
-                holdIntent == BackspaceHoldIntent.DELETE_BEFORE -> {
+                holdIntent == DeleteHoldIntent.CLEAR_SIDE -> {
                     performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
-                    onActionKey("delete-before-cursor")
+                    onActionKey(if (act.id == "⌦") "delete-after-cursor" else "delete-before-cursor")
                 }
-                holdIntent == BackspaceHoldIntent.DELETE_AFTER -> {
-                    performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
-                    onActionKey("delete-after-cursor")
-                }
-                holdIntent != BackspaceHoldIntent.INACTIVE || didRepeat -> Unit
-                act.id == "⌫" && !backspaceHold.allowsDelete(isComposing()) -> Unit
+                holdIntent != DeleteHoldIntent.INACTIVE || didRepeat -> Unit
+                isDeleteCellId(act.id) && !deleteHoldAllows(act.id, deleteHold, isComposing()) -> Unit
                 act.id == "⌫" && x - actionDownX < -context.dpF(20f) -> onActionKey("delete-word")
                 hitCell(x, y) == act -> onActionKey(act.id)
             }
@@ -1183,8 +1193,8 @@ internal class AeviouKeyboard(
                     val x = e.getX(index)
                     val y = e.getY(index)
                     if (id == gesturePointerId) {
-                        if (pressedAction?.id == "⌫" && backspaceGesture.isActive) {
-                            moveBackspaceGesture(e, index)
+                        if (isDeleteCellId(pressedAction?.id) && deleteGesture.isActive) {
+                            moveDeleteGesture(e, index)
                         } else {
                             moveTouch(x, y)
                         }
@@ -1209,7 +1219,9 @@ internal class AeviouKeyboard(
                 } else if (!touch.moved && hitCell(x, y) == touch.cell) {
                     val cell = touch.cell
                     if (cell.isAction) {
-                        if (cell.id != "⌫" || touch.deleteHold.allowsDelete(isComposing())) onActionKey(cell.id)
+                        if (!isDeleteCellId(cell.id) || deleteHoldAllows(cell.id, touch.deleteHold, isComposing())) {
+                            onActionKey(cell.id)
+                        }
                     } else if (cell.id != "aeiou") {
                         onSyllable(cell.id)
                     }
@@ -1227,13 +1239,13 @@ internal class AeviouKeyboard(
         removeCallbacks(armBatchDelete)
         removeCallbacks(batchDelete)
         batchHoldPending = false
-        backspaceGesture.reset()
+        deleteGesture.reset()
         super.onDetachedFromWindow()
     }
 
     companion object {
-        internal const val CLEAR_ALL_HOLD_MS = HOLD_BATCH_MS
-        private const val CLEAR_ALL_PROGRESS_START_MS = 360L
+        internal const val BATCH_HOLD_MS = HOLD_BATCH_MS
+        private const val BATCH_PROGRESS_START_MS = 360L
         private const val TRAIL_CAPACITY = 48
         private val HEX_COS = FloatArray(6) { i -> cos((PI / 180.0) * (60.0 * i - 30.0)).toFloat() }
         private val HEX_SIN = FloatArray(6) { i -> sin((PI / 180.0) * (60.0 * i - 30.0)).toFloat() }

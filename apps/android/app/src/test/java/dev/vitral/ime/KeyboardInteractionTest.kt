@@ -243,11 +243,11 @@ class KeyboardInteractionTest {
     }
 
     @Test
-    fun clearAllHoldDurationIsOneSecond() {
-        assertEquals(1000L, HOLD_BATCH_MS)
+    fun batchHoldDurationIsOnePointFiveSeconds() {
+        assertEquals(1500L, HOLD_BATCH_MS)
         assertEquals(300L, BATCH_DELETE_INTERVAL_MS)
-        assertEquals(1000L, Key.CLEAR_ALL_HOLD_MS)
-        assertEquals(1000L, AeviouKeyboard.CLEAR_ALL_HOLD_MS)
+        assertEquals(1500L, Key.BATCH_HOLD_MS)
+        assertEquals(1500L, AeviouKeyboard.BATCH_HOLD_MS)
     }
 
     @Test
@@ -296,165 +296,89 @@ class KeyboardInteractionTest {
     }
 
     @Test
-    fun backspaceHoldGestureHandlesBatchSwipeUpDownCancelAndEccentricCircles() {
-        fun newGesture() =
-            BackspaceHoldGesture(
-                swipeUpEnterPx = 20f,
-                swipeUpExitPx = 14f,
-                swipeDownEnterPx = 18f,
-                swipeDownExitPx = 12f,
-                sampleStepPx = 4f,
-                rotateSpanPx = 12f,
-                clearAllSpanPx = 16f,
-            )
+    fun forwardBatchDeleteSliceDeletesSentencesThenParagraphsAndPreservesEmoji() {
+        // Empty and whitespace-only strings
+        assertEquals("", leadingBatchDeleteSlice("", batchStep = 0))
+        assertEquals("", leadingBatchDeleteSlice("", batchStep = 3))
+        assertEquals("   ", leadingBatchDeleteSlice("   ", batchStep = 0))
 
-        // 1. Holding in place stays BATCH
-        val hold = newGesture()
-        hold.begin(100f, 100f)
-        assertEquals(BackspaceHoldIntent.BATCH, hold.intent)
-        assertEquals(BackspaceHoldIntent.BATCH, hold.update(102f, 98f))
+        // First 3 steps (batchStep 0..2) delete by sentence
+        assertEquals("第一句。", leadingBatchDeleteSlice("第一句。第二句。", batchStep = 0))
+        assertEquals("第一句？", leadingBatchDeleteSlice("第一句？第二句！", batchStep = 1))
+        assertEquals("前文；", leadingBatchDeleteSlice("前文；分句；", batchStep = 2))
+        assertEquals("Hello? ", leadingBatchDeleteSlice("Hello? World!", batchStep = 0))
+        assertEquals("first. ", leadingBatchDeleteSlice("first. second;", batchStep = 1))
 
-        // 2. Swipe up enters DELETE_BEFORE, hysteresis holds at 15px, returning < 14px cancels to BATCH
-        assertEquals(BackspaceHoldIntent.DELETE_BEFORE, hold.update(100f, 79f))
-        assertEquals(BackspaceHoldIntent.DELETE_BEFORE, hold.update(100f, 85f))
-        assertEquals(BackspaceHoldIntent.BATCH, hold.update(100f, 87f))
+        // Consecutive punctuation & trailing horizontal spaces are consumed with the sentence
+        assertEquals("第一句！！！   ", leadingBatchDeleteSlice("第一句！！！   第二句。", batchStep = 0))
+        assertEquals("Hello...  ", leadingBatchDeleteSlice("Hello...  World!", batchStep = 2))
 
-        // 3. Swipe down enters DELETE_AFTER, hysteresis holds at 13px, returning < 12px cancels to BATCH
-        assertEquals(BackspaceHoldIntent.DELETE_AFTER, hold.update(100f, 119f))
-        assertEquals(BackspaceHoldIntent.DELETE_AFTER, hold.update(100f, 113f))
-        assertEquals(BackspaceHoldIntent.BATCH, hold.update(100f, 111f))
+        // Newlines terminate sentences/paragraphs cleanly without leaving orphaned blank lines
+        assertEquals("第一句。\n", leadingBatchDeleteSlice("第一句。\n第二句。", batchStep = 0))
+        assertEquals("第一行\r\n", leadingBatchDeleteSlice("第一行\r\n第二行", batchStep = 1))
+        assertEquals("\n第二句。", leadingBatchDeleteSlice("\n第二句。", batchStep = 2))
 
-        // 4. Eccentric CCW circle (center shifted up-left of right-edge Backspace key) -> ROTATING -> CLEAR_ALL
-        val ccw = newGesture()
-        val cx = 75f
-        val cy = 80f
-        val radius = 25f
-        val startAngle = kotlin.math.atan2(100.0 - cy, 100.0 - cx)
-        ccw.begin(
-            (cx + radius * kotlin.math.cos(startAngle)).toFloat(),
-            (cy + radius * kotlin.math.sin(startAngle)).toFloat(),
+        // 4th step onward (batchStep >= 3) deletes whole paragraphs across sentence punctuation
+        assertEquals(
+            "第一句。第二句。\n",
+            leadingBatchDeleteSlice("第一句。第二句。\n第三句。第四句！", batchStep = 3),
         )
-        var sawRotatingCcw = false
-        for (step in 1..36) {
-            val a = startAngle - step * (2.0 * kotlin.math.PI / 36.0)
-            val intent = ccw.update(
-                (cx + radius * kotlin.math.cos(a)).toFloat(),
-                (cy + radius * kotlin.math.sin(a)).toFloat(),
-            )
-            if (intent == BackspaceHoldIntent.ROTATING) sawRotatingCcw = true
-            if (sawRotatingCcw) {
-                // Once rotating, passing above/below anchor must never misfire DELETE_BEFORE/DELETE_AFTER
-                assertTrue(
-                    intent == BackspaceHoldIntent.ROTATING || intent == BackspaceHoldIntent.CLEAR_ALL,
-                )
-            }
-        }
-        assertTrue(sawRotatingCcw)
-        assertEquals(BackspaceHoldIntent.CLEAR_ALL, ccw.intent)
-        // Once unlocked, CLEAR_ALL remains locked regardless of subsequent movement
-        assertEquals(BackspaceHoldIntent.CLEAR_ALL, ccw.update(100f, 100f))
-        assertEquals(BackspaceHoldIntent.CLEAR_ALL, ccw.update(100f, 50f))
-
-        // 5. Eccentric CW circle also unlocks CLEAR_ALL
-        val cw = newGesture()
-        cw.begin(
-            (cx + radius * kotlin.math.cos(startAngle)).toFloat(),
-            (cy + radius * kotlin.math.sin(startAngle)).toFloat(),
+        assertEquals(
+            "第三句。第四句！",
+            leadingBatchDeleteSlice("第三句。第四句！", batchStep = 4),
         )
-        var sawRotatingCw = false
-        for (step in 1..36) {
-            val a = startAngle + step * (2.0 * kotlin.math.PI / 36.0)
-            val intent = cw.update(
-                (cx + radius * kotlin.math.cos(a)).toFloat(),
-                (cy + radius * kotlin.math.sin(a)).toFloat(),
-            )
-            if (intent == BackspaceHoldIntent.ROTATING) sawRotatingCw = true
-        }
-        assertTrue(sawRotatingCw)
-        assertEquals(BackspaceHoldIntent.CLEAR_ALL, cw.intent)
 
-        // 6. Straight vertical back-and-forth shaking never triggers ROTATING or CLEAR_ALL
-        val verticalJitter = newGesture()
-        verticalJitter.begin(100f, 100f)
-        repeat(6) {
-            for (dy in listOf(-8f, -16f, -24f, -32f, -24f, -16f, -8f, 0f, 8f, 16f, 24f, 16f, 8f, 0f)) {
-                val intent = verticalJitter.update(100f + (dy * 0.05f), 100f + dy)
-                assertFalse(intent == BackspaceHoldIntent.ROTATING || intent == BackspaceHoldIntent.CLEAR_ALL)
-            }
-        }
+        // Caps at 400 code points without splitting UTF-16 surrogate pairs (Emoji)
+        val emojis = "😀".repeat(500)
+        val emojiSlice = leadingBatchDeleteSlice(emojis, batchStep = 0)
+        assertEquals(400, emojiSlice.codePointCount(0, emojiSlice.length))
+        assertEquals(800, emojiSlice.length)
+        assertFalse(Character.isHighSurrogate(emojiSlice.last()))
 
-        // 7. Straight horizontal back-and-forth shaking never triggers ROTATING or CLEAR_ALL
-        val horizontalJitter = newGesture()
-        horizontalJitter.begin(100f, 100f)
-        repeat(6) {
-            for (dx in listOf(-8f, -16f, -24f, -32f, -24f, -16f, -8f, 0f, 8f, 16f, 24f, 16f, 8f, 0f)) {
-                val intent = horizontalJitter.update(100f + dx, 100f + (dx * 0.05f))
-                assertFalse(intent == BackspaceHoldIntent.ROTATING || intent == BackspaceHoldIntent.CLEAR_ALL)
-            }
-        }
+        val boundaryEmoji = "a".repeat(399) + "😀x"
+        val boundarySlice = leadingBatchDeleteSlice(boundaryEmoji, batchStep = 0)
+        assertEquals(400, boundarySlice.codePointCount(0, boundarySlice.length))
+        assertTrue(boundarySlice.endsWith("😀"))
+        assertFalse(Character.isHighSurrogate(boundarySlice.last()))
 
-        // 8. Unclosed polyline (left 50 -> up 20 -> right 20 -> down 10 -> left 5) must NEVER trigger CLEAR_ALL
-        fun tracePolyline(g: BackspaceHoldGesture, startX: Float, startY: Float, segments: List<Pair<Float, Float>>, stepPx: Float) {
-            g.begin(startX, startY)
-            var x = startX
-            var y = startY
-            for ((dx, dy) in segments) {
-                val dist = kotlin.math.hypot(dx, dy)
-                val steps = kotlin.math.max(1, kotlin.math.ceil((dist / stepPx).toDouble()).toInt())
-                for (i in 1..steps) {
-                    val nx = x + dx * (i.toFloat() / steps)
-                    val ny = y + dy * (i.toFloat() / steps)
-                    val intent = g.update(nx, ny)
-                    assertFalse("Unclosed polyline must not unlock CLEAR_ALL", intent == BackspaceHoldIntent.CLEAR_ALL)
-                }
-                x += dx
-                y += dy
-            }
-            assertFalse(g.intent == BackspaceHoldIntent.CLEAR_ALL)
-        }
-        val unclosedSegments = listOf(-50f to 0f, 0f to -20f, 20f to 0f, 0f to 10f, -5f to 0f)
-        tracePolyline(newGesture(), 100f, 100f, unclosedSegments, stepPx = 4f)
-        tracePolyline(newGesture(), 100f, 100f, unclosedSegments, stepPx = 5f)
-        tracePolyline(newGesture(), 100f, 100f, unclosedSegments, stepPx = 2f)
+        val leaveEmojiIntact = "a".repeat(400) + "😀"
+        val asciiSlice = leadingBatchDeleteSlice(leaveEmojiIntact, batchStep = 0)
+        assertEquals("a".repeat(400), asciiSlice)
+    }
 
-        // 9. Concentric closed circle (anchor near center, then lead-out to orbit and close) unlocks CLEAR_ALL
-        val concentric = newGesture()
-        concentric.begin(100f, 100f)
-        for (rStep in 1..5) {
-            concentric.update(100f + rStep * 4f, 100f)
-        }
-        for (step in 1..36) {
-            val a = step * (2.0 * kotlin.math.PI / 36.0)
-            concentric.update(
-                (100f + 20f * kotlin.math.cos(a)).toFloat(),
-                (100f + 20f * kotlin.math.sin(a)).toFloat(),
-            )
-        }
-        assertEquals(BackspaceHoldIntent.CLEAR_ALL, concentric.intent)
+    @Test
+    fun deleteHoldGestureHandlesBatchSwipeUpClearSideAndRevertWithHysteresis() {
+        val gesture = DeleteHoldGesture(swipeUpEnterPx = 20f, swipeUpExitPx = 14f)
 
-        // 10. Swiping up/down into hover then jumping straight back to anchor on final frame reverts to BATCH
-        val upRevert = newGesture()
-        upRevert.begin(100f, 100f)
-        assertEquals(BackspaceHoldIntent.DELETE_BEFORE, upRevert.update(100f, 70f))
-        assertEquals(BackspaceHoldIntent.BATCH, upRevert.update(100f, 100f))
+        // 1. Inactive before begin()
+        assertEquals(DeleteHoldIntent.INACTIVE, gesture.intent)
+        assertFalse(gesture.isActive)
+        assertEquals(DeleteHoldIntent.INACTIVE, gesture.update(50f))
 
-        val downRevert = newGesture()
-        downRevert.begin(100f, 100f)
-        assertEquals(BackspaceHoldIntent.DELETE_AFTER, downRevert.update(100f, 130f))
-        assertEquals(BackspaceHoldIntent.BATCH, downRevert.update(100f, 100f))
+        // 2. Holding near anchor stays BATCH
+        gesture.begin(anchorY = 100f)
+        assertTrue(gesture.isActive)
+        assertEquals(DeleteHoldIntent.BATCH, gesture.intent)
+        assertEquals(DeleteHoldIntent.BATCH, gesture.update(90f))
+        assertEquals(DeleteHoldIntent.BATCH, gesture.update(81f))
+        // Downward drift stays BATCH (no swipe-down override)
+        assertEquals(DeleteHoldIntent.BATCH, gesture.update(140f))
 
-        // 11. Large closed circle (radius 90, 128 equal-angle steps) keeps start sample and unlocks CLEAR_ALL
-        val largeCircle = newGesture()
-        val largeRadius = 90f
-        largeCircle.begin(100f + largeRadius, 100f)
-        for (step in 1..128) {
-            val a = step * (2.0 * kotlin.math.PI / 128.0)
-            largeCircle.update(
-                (100f + largeRadius * kotlin.math.cos(a)).toFloat(),
-                (100f + largeRadius * kotlin.math.sin(a)).toFloat(),
-            )
-        }
-        assertEquals(BackspaceHoldIntent.CLEAR_ALL, largeCircle.intent)
+        // 3. Swipe up >= 20px enters CLEAR_SIDE; hysteresis holds at 15px..19px; returning < 14px reverts to BATCH
+        assertEquals(DeleteHoldIntent.CLEAR_SIDE, gesture.update(80f))
+        assertEquals(DeleteHoldIntent.CLEAR_SIDE, gesture.update(86f))
+        assertEquals(DeleteHoldIntent.BATCH, gesture.update(87f))
+
+        // 4. Re-entering CLEAR_SIDE and jumping straight back to anchor reverts to BATCH
+        assertEquals(DeleteHoldIntent.CLEAR_SIDE, gesture.update(70f))
+        assertEquals(DeleteHoldIntent.BATCH, gesture.update(100f))
+
+        // 5. Releasing in CLEAR_SIDE leaves intent at CLEAR_SIDE for caller dispatch, then reset() clears state
+        assertEquals(DeleteHoldIntent.CLEAR_SIDE, gesture.update(75f))
+        assertEquals(DeleteHoldIntent.CLEAR_SIDE, gesture.intent)
+        gesture.reset()
+        assertEquals(DeleteHoldIntent.INACTIVE, gesture.intent)
+        assertFalse(gesture.isActive)
     }
 
     @Test
@@ -690,6 +614,159 @@ class KeyboardInteractionTest {
                 nextInputType = android.text.InputType.TYPE_NULL,
                 nextPackageName = "com.limelight",
                 nextNoPersonalizedLearning = false,
+            )
+        )
+    }
+
+    @Test
+    fun deletedUndoAnchorConfirmsOwnSettlementAndInvalidatesOnCursorMoveOrSelection() {
+        val anchor = DeletedUndoAnchor()
+
+        // Backward delete from offset 10 -> expected offset 6 (awaiting async onUpdateSelection)
+        anchor.record(
+            expectedCursor = 6,
+            currentSelStart = 10,
+            currentSelEnd = 10,
+            snapshotBefore = "hello ",
+            snapshotAfter = "!",
+        )
+        assertEquals(6, anchor.expectedCursor)
+        assertTrue(anchor.awaitingCursor)
+
+        // Delete's own onUpdateSelection settles the anchor.
+        assertTrue(anchor.onSelectionUpdated(candidatesStart = -1, newSelStart = 6, newSelEnd = 6))
+        assertFalse(anchor.awaitingCursor)
+
+        // Live verification succeeds when cursor and surrounding text match.
+        assertTrue(
+            anchor.verifyLive(
+                currentSelStart = 6,
+                currentSelEnd = 6,
+                liveSelStart = 6,
+                liveSelEnd = 6,
+                hasSelectedText = false,
+                liveBefore = "hello ",
+                liveAfter = "!",
+            )
+        )
+
+        // Immediate cursor move (no 400ms grace period) invalidates the anchor.
+        assertFalse(anchor.onSelectionUpdated(candidatesStart = -1, newSelStart = 2, newSelEnd = 2))
+
+        // Re-record and verify non-empty selection or composing also invalidates immediately.
+        anchor.record(
+            expectedCursor = 6,
+            currentSelStart = 6,
+            currentSelEnd = 6,
+            snapshotBefore = "hello ",
+            snapshotAfter = "",
+        )
+        assertFalse(anchor.awaitingCursor)
+        assertFalse(anchor.onSelectionUpdated(candidatesStart = -1, newSelStart = 4, newSelEnd = 6))
+        assertFalse(anchor.onSelectionUpdated(candidatesStart = 6, newSelStart = 6, newSelEnd = 6))
+    }
+
+    @Test
+    fun deletedUndoAnchorVerifyLiveRejectsMovedCursorSelectionMutatedTextOrUnconfirmedFallback() {
+        val anchor = DeletedUndoAnchor()
+        anchor.record(
+            expectedCursor = 6,
+            currentSelStart = 10,
+            currentSelEnd = 10,
+            snapshotBefore = "hello ",
+            snapshotAfter = "end",
+        )
+
+        // ExtractedText shows cursor already moved elsewhere before onUpdateSelection arrived -> reject!
+        assertFalse(
+            anchor.verifyLive(
+                currentSelStart = 10,
+                currentSelEnd = 10,
+                liveSelStart = 2,
+                liveSelEnd = 2,
+                hasSelectedText = false,
+                liveBefore = "he",
+                liveAfter = "llo end",
+            )
+        )
+
+        // Non-empty selection -> reject!
+        assertFalse(
+            anchor.verifyLive(
+                currentSelStart = 6,
+                currentSelEnd = 6,
+                liveSelStart = 6,
+                liveSelEnd = 6,
+                hasSelectedText = true,
+                liveBefore = "hello ",
+                liveAfter = "end",
+            )
+        )
+
+        // Surrounding text changed at same offset (e.g. single forward delete after batch delete) -> reject!
+        assertFalse(
+            anchor.verifyLive(
+                currentSelStart = 6,
+                currentSelEnd = 6,
+                liveSelStart = 6,
+                liveSelEnd = 6,
+                hasSelectedText = false,
+                liveBefore = "hello ",
+                liveAfter = "nd",
+            )
+        )
+
+        // ExtractedText unavailable while awaitingCursor: matching live snapshots allow immediate undo;
+        // mismatched snapshots still reject.
+        assertTrue(
+            anchor.verifyLive(
+                currentSelStart = 10,
+                currentSelEnd = 10,
+                liveSelStart = null,
+                liveSelEnd = null,
+                hasSelectedText = false,
+                liveBefore = "hello ",
+                liveAfter = "end",
+            )
+        )
+        assertFalse(
+            anchor.verifyLive(
+                currentSelStart = 10,
+                currentSelEnd = 10,
+                liveSelStart = null,
+                liveSelEnd = null,
+                hasSelectedText = false,
+                liveBefore = "hello ",
+                liveAfter = "moved",
+            )
+        )
+
+        // Once onUpdateSelection confirms cursor at 6, ExtractedText-less editor can verify via settled cursor + snapshots.
+        assertTrue(anchor.onSelectionUpdated(candidatesStart = -1, newSelStart = 6, newSelEnd = 6))
+        assertTrue(
+            anchor.verifyLive(
+                currentSelStart = 6,
+                currentSelEnd = 6,
+                liveSelStart = null,
+                liveSelEnd = null,
+                hasSelectedText = false,
+                liveBefore = "hello ",
+                liveAfter = "end",
+            )
+        )
+
+        // Reset clears anchor so live verification fails.
+        anchor.reset()
+        assertEquals(-1, anchor.expectedCursor)
+        assertFalse(
+            anchor.verifyLive(
+                currentSelStart = 6,
+                currentSelEnd = 6,
+                liveSelStart = 6,
+                liveSelEnd = 6,
+                hasSelectedText = false,
+                liveBefore = "hello ",
+                liveAfter = "end",
             )
         )
     }

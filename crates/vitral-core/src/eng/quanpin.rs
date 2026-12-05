@@ -20,12 +20,20 @@ pub struct QuanpinCandidate {
     pub(crate) full_span_frecency_bonus: f64,
     pub(crate) spatial_edits: u8,
     pub(crate) spatial_guarded: bool,
+    pub(crate) unsupported_boundaries: u8,
     pub consumed_len: usize,
     pub syllables: Vec<String>,
     pub segments: Vec<String>,
 }
 
 impl QuanpinCandidate {
+    pub(super) fn is_fragmented(&self) -> bool {
+        self.syllables.len() >= 5
+            && self.segments.len() >= 3
+            && self.segments.iter().any(|word| word.chars().count() == 1)
+            && usize::from(self.unsupported_boundaries) * 2 >= self.segments.len() - 1
+    }
+
     fn cap_score(&mut self, cap: f64) {
         let base = self.score - self.full_span_frecency_bonus;
         let capped = self.score.min(cap);
@@ -89,6 +97,7 @@ struct BeamStep {
     state: u8,
     edge: u8,
     spatial_edits: u8,
+    unsupported_boundaries: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -825,6 +834,7 @@ pub(super) fn decode_quanpin_with_touch(
                 full_span_frecency_bonus: 0.0,
                 spatial_edits: 0,
                 spatial_guarded: false,
+                unsupported_boundaries: 0,
                 consumed_len: dag.len,
                 syllables: syllables.map(str::to_owned).collect(),
                 segments: vec![word.to_owned()],
@@ -1608,6 +1618,9 @@ fn decode_from_syllable_dag(
                     state: u8::try_from(state_index).expect("intermediate beam width"),
                     edge: u8::try_from(edge_index).expect("retained word edge limit"),
                     spatial_edits,
+                    unsupported_boundaries: st.step.map_or(0, |step| {
+                        step.unsupported_boundaries.saturating_add(u8::from(gram_score <= 0.0))
+                    }),
                 });
             }
         }
@@ -1680,6 +1693,7 @@ fn decode_from_syllable_dag(
                     full_span_frecency_bonus: 0.0,
                     spatial_edits: 0,
                     spatial_guarded: false,
+                    unsupported_boundaries: 0,
                     consumed_len: n,
                     syllables: edge.reading.owned(&readings),
                     segments: vec![edge.text.to_owned()],
@@ -1748,6 +1762,7 @@ fn decode_from_syllable_dag(
                 full_span_frecency_bonus: 0.0,
                 spatial_edits: 0,
                 spatial_guarded: false,
+                unsupported_boundaries: 0,
                 consumed_len: n,
                 syllables: reading.owned(&readings),
                 segments: vec![word.to_owned()],
@@ -1889,18 +1904,18 @@ fn decode_from_syllable_dag(
         if edge.spatial_edits == 0
             && exact_prefix_edge(edge)
             && edge.end < n
-            && edge.reading.len == 1
-            && edge.text.chars().count() == 1
             && edge.text.chars().all(crate::ret::is_cjk)
             && !seen_texts.contains(edge.text)
         {
             seen_texts.insert(edge.text.to_owned());
             out.push(QuanpinCandidate {
                 text: edge.text.to_owned(),
-                score: edge.lex_score - edge.split_penalty,
+                score: edge.lex_score - edge.split_penalty
+                    - if edge.reading.len > 1 { GAMMA_SEG } else { 0.0 },
                 full_span_frecency_bonus: 0.0,
                 spatial_edits: 0,
                 spatial_guarded: false,
+                unsupported_boundaries: 0,
                 consumed_len: edge.end,
                 syllables: edge.reading.owned(&readings),
                 segments: vec![edge.text.to_owned()],
@@ -1939,6 +1954,7 @@ fn decode_from_syllable_dag(
                     full_span_frecency_bonus: 0.0,
                     spatial_edits: 0,
                     spatial_guarded: false,
+                    unsupported_boundaries: 0,
                     consumed_len: edge.end,
                     syllables: edge.reading.owned(&readings),
                     segments: vec![word.to_owned()],
@@ -2059,6 +2075,7 @@ fn beam_candidate<'a>(
         full_span_frecency_bonus: 0.0,
         spatial_edits: step.spatial_edits,
         spatial_guarded: false,
+        unsupported_boundaries: step.unsupported_boundaries,
         consumed_len,
         syllables: reverse_edges
             .iter()
@@ -2491,6 +2508,7 @@ pub(super) fn append_initial_choices(
             full_span_frecency_bonus: 0.0,
             spatial_edits: 0,
             spatial_guarded: false,
+            unsupported_boundaries: 0,
             consumed_len: initial.len(),
             syllables: vec![syllable.to_owned()],
             segments: vec![word.to_owned()],
@@ -2912,6 +2930,7 @@ mod regression_tests {
                 full_span_frecency_bonus: 3.0,
                 spatial_edits: 0,
                 spatial_guarded: false,
+                unsupported_boundaries: 0,
                 consumed_len: 2,
                 syllables: vec!["ni".into()],
                 segments: vec!["泥".into()],

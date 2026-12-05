@@ -3261,6 +3261,15 @@ impl EngineState {
         let corpus = self.pure_rust.get_corpus();
         let flypy = self.schema == SchemaKind::DoublePinyinFlypy;
         let xiaohe_fuzzy = flypy && self.pure_rust.fuzzy_pinyin;
+        // The decoder owns sentence/prefix diversity. Preserve that layout when
+        // merging personal overlays instead of applying a second fixed head.
+        let prefix_layout = base_pairs.iter()
+            .filter(|c| !matches!(c.item.comment.as_str(), "英文" | "中英"));
+        let sentence_head = prefix_layout.clone().take_while(|c| c.consumed_len == code.len()).count();
+        let selectable_prefixes: HashSet<_> = prefix_layout.skip(sentence_head)
+            .take_while(|c| c.consumed_len < code.len())
+            .map(|c| c.canonical.clone())
+            .collect();
         let leading_weight = base_pairs.iter()
             .filter(|c| c.consumed_len == code.len() && c.spatial_edits == 0)
             .filter_map(|c| corpus.word_weight(&c.canonical))
@@ -3435,54 +3444,11 @@ impl EngineState {
                     .map_or(priority_words, |index| priority_words.max(index + 1));
                 // Keep personal matches and abbreviations ahead of selectable prefixes.
                 let partials = merged.split_off(partial_at);
-                let mut prefixes = Vec::new();
-                let mut singles = Vec::new();
-                let mut remaining = Vec::new();
-                let mut lengths = HashSet::new();
-                for pair in partials {
-                    let CandidateOrigin::PureRust {
-                        consumed_len,
-                        canonical,
-                        ..
-                    } = &pair.1
-                    else {
-                        unreachable!();
-                    };
-                    if canonical.chars().count() > 1
-                        && (flypy || {
-                            let reading: String = pair.0.comment.split_whitespace().collect();
-                            let raw_prefix = code[..*consumed_len].replace(['\'', ' '], "");
-                            let last = pair.0.comment.split_whitespace().last().unwrap_or("");
-                            reading == raw_prefix
-                                && quanpin::valid_quanpin_prefix_boundary(code, *consumed_len, last)
-                        })
-                        && lengths.insert(*consumed_len)
-                    {
-                        prefixes.push(pair);
-                    } else if canonical.chars().count() == 1
-                        && pair.0.comment.split_whitespace().count() == 1
-                        && singles.len() < 2
-                    {
-                        singles.push(pair);
-                    } else {
-                        remaining.push(pair);
-                    }
-                }
-                let head = if prefixes.is_empty() && !flypy {
-                    merged.iter().filter(|(item, origin)| {
-                        corpus.word_weight(origin.canonical()).is_some()
-                            && quanpin::matches_exact_reading(
-                                &item.comment.split_whitespace().map(str::to_owned).collect::<Vec<_>>(),
-                                code, false,
-                            )
-                    }).take(8).count().max(2)
-                } else {
-                    2
-                };
-                let head_count = (priority_count + priority_words.max(head)).min(partial_at);
+                let (prefixes, remaining): (Vec<_>, Vec<_>) = partials.into_iter()
+                    .partition(|(_, origin)| selectable_prefixes.contains(origin.canonical()));
+                let head_count = (priority_count + priority_words.max(sentence_head)).min(partial_at);
                 let rest_full = merged.split_off(head_count);
                 merged.extend(prefixes);
-                merged.extend(singles);
                 merged.extend(rest_full);
                 merged.extend(remaining);
             }
@@ -6643,6 +6609,68 @@ mod personalization_tests {
             assert!(action.candidates.iter().take(3).any(|item| item.text == "早上好"),
                 "{schema:?}: {:?}; abbreviation scores: {:?}", action.candidates,
                 quanpin::ranked_abbreviations("zsh", imp.corpus(), e.pure_rust.get_gram(), None));
+        }
+    }
+
+    #[test]
+    fn manually_composed_unknown_phrases_rank_first_on_the_next_input() {
+        let assets = crate::imp::polyphone::default_assets_dir_candidates().unwrap();
+        for with_grammar in [false, true] {
+            for (code, word, parts) in [
+                ("weiyitiaoliangfa", "位移跳量法", &["位移", "跳", "量", "法"][..]),
+                ("caodabi", "肏大屄", &["肏", "大", "屄"][..]),
+            ] {
+                let (mut e, clip, imp, mut ret) = fixture();
+                e.pure_rust = PureRustEngine::new(Some(&assets));
+                if !with_grammar {
+                    e.pure_rust.set_model_paths(&crate::models::ModelPaths::default());
+                } else {
+                    assert!(e.pure_rust.get_gram().is_some());
+                }
+                e.set_raw_input(code.into());
+                e.process_key_pure_rust(0, &clip, &imp, &mut ret).unwrap();
+                let first_page: Vec<_> = e.current_candidates.iter().take(5)
+                    .map(|c| c.text.as_str()).collect();
+                eprintln!("portable grammar={with_grammar} {code}: {first_page:?}");
+                if code == "weiyitiaoliangfa" {
+                    for prefix in ["唯一", "为宜", "位移"] {
+                        assert!(first_page.contains(&prefix), "{first_page:?}");
+                    }
+                    assert_eq!(e.candidate_origins.iter().take(5).filter(|origin| matches!(
+                        origin, CandidateOrigin::PureRust { consumed_len, .. } if *consumed_len == code.len()
+                    )).count(), 1);
+                }
+                let mut committed = String::new();
+                for part in parts {
+                    let index = loop {
+                        if let Some(index) = e.current_candidates.iter().position(|c| c.text == *part) {
+                            break index;
+                        }
+                        assert!(e.current_page.has_next, "grammar={with_grammar} {}: missing {part}", e.raw_input);
+                        e.process_key_pure_rust('=' as u32, &clip, &imp, &mut ret).unwrap();
+                    };
+                    let selection = e.select_candidate_on_backend(index, &clip, &imp, &mut ret).unwrap();
+                    committed.push_str(selection.as_deref().unwrap());
+                }
+                assert_eq!(committed, word);
+                let learned = &ret.user_phrases[word];
+                eprintln!("grammar={with_grammar} {word}: {learned:?}");
+                assert_eq!(learned.quanpin.replace(' ', ""), code);
+                assert_eq!(learned.count, 1);
+                // Persisted phrase readings must recall independently of the overlay
+                // and remain first across repeated queries without further training.
+                ret = serde_json::from_str(&serde_json::to_string(&ret).unwrap()).unwrap();
+                let decoded = e.pure_rust.query_all_candidates_contextual(
+                    code, e.schema, e.opencc_mode, Some(&imp), Some(&ret), None, None, true,
+                );
+                assert_eq!(decoded[0].canonical, word);
+                for _ in 0..3 {
+                    e.clear_composition_state();
+                    e.set_raw_input(code.into());
+                    e.process_key_pure_rust(0, &clip, &imp, &mut ret).unwrap();
+                    assert_eq!(e.canonical_at(0), Some(word), "grammar={with_grammar}: {:?}", e.current_candidates);
+                }
+            }
         }
     }
 
