@@ -4013,6 +4013,9 @@ impl EngineState {
             return;
         };
         let reading = first.comment.as_str();
+        if inline.is_none() && (reading.contains(' ') || first.text.chars().count() != 1) {
+            return;
+        }
         let mut source: Vec<_> = exact_pairs.filter(|(item, _)| item.comment == reading)
             .cloned().collect();
         // A rare name can be absent from the sentence beam. Reopen its last
@@ -4030,8 +4033,10 @@ impl EngineState {
                 }
             }
         }
-        if source.len() < 3 && inline.is_none() {
-            return;
+        match inline {
+            None if source.len() < 6 => return,
+            Some("") if source.len() < 2 => return,
+            _ => {}
         }
         let words: Vec<_> = source.iter().map(|(item, _)| item.text.clone()).collect();
         let ids = self.resolved_assets_dir.as_deref().map(|path| IdsIndex::load_cached(Some(path)));
@@ -5249,6 +5254,47 @@ mod personalization_tests {
     }
 
     #[test]
+    fn living_inline_clue_requires_semicolon_for_phrases() {
+        let (mut e, clip, imp, mut r) = fixture();
+        for raw in ["nishuidedui", "linyan"] {
+            e.clear_composition_state();
+            type_code(&mut e, raw, &clip, &imp, &mut r);
+            assert!(e.clue_chips.is_empty() && e.clue_source.is_empty(), "{raw}");
+        }
+        type_code(&mut e, ";", &clip, &imp, &mut r);
+        let chip = e.clue_chips.first().unwrap().clone();
+        assert!(chip.match_count < e.clue_source.len());
+        let narrowed = e.apply_clue_chip(&chip.label);
+        assert!(e.raw_input().starts_with("linyan;"));
+        assert!(narrowed.active_clue.is_some());
+        assert_eq!(narrowed.candidates.len(), chip.match_count.min(narrowed.page.page_size));
+        assert_eq!(narrowed.page.has_next, chip.match_count > narrowed.page.page_size);
+        assert!(narrowed.clue_chips.is_empty());
+        assert!(!e.clue_source.is_empty());
+
+        let restored = e.process_key(8, 0, SwipeDir::None, &clip, &imp, &mut r).unwrap();
+        assert_eq!(e.raw_input(), "linyan;");
+        assert!(!restored.clue_chips.is_empty() && !e.clue_source.is_empty());
+        let plain = e.process_key(8, 0, SwipeDir::None, &clip, &imp, &mut r).unwrap();
+        assert_eq!(e.raw_input(), "linyan");
+        assert!(plain.clue_chips.is_empty() && e.clue_source.is_empty());
+    }
+
+    #[test]
+    fn living_inline_clue_candidate_thresholds() {
+        let (mut e, clip, imp, mut r) = fixture();
+        type_code(&mut e, "yan", &clip, &imp, &mut r);
+        let source = e.clue_source.clone();
+        for (raw, count, enabled) in [("yan", 6, true), ("yan", 5, false), ("yan;", 2, true), ("yan;", 1, false)] {
+            e.set_raw_input(raw.into());
+            let mut pairs = source[..count].to_vec();
+            e.prepare_clues(&mut pairs, &r);
+            assert_eq!(!e.clue_chips.is_empty(), enabled, "{raw} {count}");
+            assert_eq!(e.clue_source.len(), if enabled { count } else { 0 });
+        }
+    }
+
+    #[test]
     fn living_inline_clue_filters_before_paging() {
         let (mut e, clip, imp, mut r) = fixture();
         for raw in ["yan;nv", "yan;女", "yan;2", "linyan;nv", "yj;nv"] {
@@ -5257,6 +5303,7 @@ mod personalization_tests {
             type_code(&mut e, raw, &clip, &imp, &mut r);
             let action = e.empty_action(None);
             assert_eq!(action.active_clue.as_deref(), raw.split_once(';').map(|(_, clue)| clue));
+            assert!(action.clue_chips.is_empty() && !e.clue_source.is_empty(), "{raw}");
             assert!(!action.candidates.is_empty(), "{raw}");
             if !raw.ends_with('2') {
                 assert!(action.candidates.iter().all(|c| c.text.ends_with(['嫣', '妍', '嬿'])),

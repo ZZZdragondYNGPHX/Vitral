@@ -297,6 +297,8 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     private var composingStripDark: Boolean? = null
     private var composingStripFont = 0f
     private var stripPreeditView: TextView? = null
+    private var stripClueContainer: LinearLayout? = null
+    private var stripRenderedClues = emptyList<String>()
     private var stripDelimiterView: TextView? = null
     private var stripSplitView: TextView? = null
     private var stripSplitActive: Boolean? = null
@@ -776,6 +778,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         hwComposing = false
         preeditText = ""
         preeditCursorUtf8 = 0
+        clueChips = emptyList()
         enterLabel = resolveEnterLabel(info)
         val inputType = info?.inputType ?: InputType.TYPE_NULL
         rawKeyEditor = !shouldUseHostComposing(inputType)
@@ -2754,6 +2757,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         hwComposing = false
         preeditText = ""
         preeditCursorUtf8 = 0
+        clueChips = emptyList()
         if (resetComposition) Core.run(this, operation = { unpack(VitralNative.processKey(it, 27, 0, 0)) })
         if (next == "lookup" || next == "continuous") {
             hwErrorMessage = ""
@@ -2826,11 +2830,34 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             }
     }
 
+    private fun clueChipView(clue: String, dark: Boolean, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            text = clue
+            textSize = (font - 2.5f).coerceAtLeast(11.5f)
+            typeface = mediumTypeface
+            setTextColor(
+                (if (dark) T.Dark.textSecondaryArgb else T.Light.textSecondaryArgb).toInt()
+            )
+            gravity = Gravity.CENTER
+            setSingleLine(true)
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            background =
+                pillDrawable(
+                    if (dark) 0x18FFFFFFL else 0x0D0F172AL,
+                    T.Radius.candidateActivePillPx,
+                    if (dark) 0x26FFFFFFL else 0x1A0F172AL,
+                )
+            contentDescription = "按「$clue」筛选"
+            isFocusable = true
+            setOnClickListener { onClick() }
+        }
+
     private fun updateComposingStrip() {
         val dark = isDarkTheme
         if (!composingStripActive || composingStripDark != dark || composingStripFont != font) {
             bar.removeAllViews()
             stripCandidateSlots.clear()
+            stripRenderedClues = emptyList()
             composingStripActive = true
             composingStripDark = dark
             composingStripFont = font
@@ -2841,33 +2868,20 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             stripPreeditView = preeditView
             addBarItem(preeditView, marginHorizontalDp = 3)
 
-            for (clue in clueChips) {
-                addBarItem(label("[$clue]", highlight = true) {
-                    if (!sensitive && composing && clue in clueChips)
-                        call("apply-clue-chip", json("clue" to clue)) { applyAction(it) }
-                })
-            }
-            val delimiterView =
-                label("分词'", subtle = true) {
-                    if (canInsertDelimiterAtCursor()) {
-                        processKeyDirect('\''.code) { applyAction(it) }
-                    }
-                }.apply {
-                    setPadding(dp(8), dp(2), dp(8), dp(2))
-                    contentDescription = "插入拼音分词符"
+            val clueContainer =
+                LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    visibility = View.GONE
                 }
-            stripDelimiterView = delimiterView
-            addBarItem(delimiterView, marginHorizontalDp = 2)
-
-            val splitView =
-                label("拆音", subtle = true) {
-                    syllableSplit = !syllableSplit
-                    call("set-syllable-split", json("enabled" to syllableSplit)) {
-                        applyAction(it)
-                    }
-                }.apply { setPadding(dp(8), dp(2), dp(8), dp(2)) }
-            stripSplitView = splitView
-            addBarItem(splitView, marginHorizontalDp = 2)
+            stripClueContainer = clueContainer
+            bar.addView(
+                clueContainer,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                ),
+            )
 
             val container =
                 LinearLayout(this).apply {
@@ -2898,6 +2912,28 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 }.apply { contentDescription = "展开候选词" }
             stripExpandView = expandView
             addBarItem(expandView)
+
+            val delimiterView =
+                label("分词'", subtle = true) {
+                    if (canInsertDelimiterAtCursor()) {
+                        processKeyDirect('\''.code) { applyAction(it) }
+                    }
+                }.apply {
+                    setPadding(dp(8), dp(2), dp(8), dp(2))
+                    contentDescription = "插入拼音分词符"
+                }
+            stripDelimiterView = delimiterView
+            addBarItem(delimiterView, marginHorizontalDp = 2)
+
+            val splitView =
+                label("拆音", subtle = true) {
+                    syllableSplit = !syllableSplit
+                    call("set-syllable-split", json("enabled" to syllableSplit)) {
+                        applyAction(it)
+                    }
+                }.apply { setPadding(dp(8), dp(2), dp(8), dp(2)) }
+            stripSplitView = splitView
+            addBarItem(splitView, marginHorizontalDp = 2)
         }
 
         (bar.parent as? HorizontalScrollView)?.scrollTo(0, 0)
@@ -2910,6 +2946,41 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 preeditView.visibility = View.VISIBLE
             } else {
                 preeditView.visibility = View.GONE
+            }
+        }
+
+        val clueContainer = stripClueContainer
+        if (clueContainer != null) {
+            val showClues =
+                preeditText.endsWith(';') && clueChips.isNotEmpty() && !sensitive && composing
+            if (showClues) {
+                if (stripRenderedClues != clueChips) {
+                    clueContainer.removeAllViews()
+                    for (clue in clueChips) {
+                        val chip =
+                            clueChipView(clue, dark) {
+                                if (!sensitive && composing && clue in clueChips) {
+                                    call("apply-clue-chip", json("clue" to clue)) { applyAction(it) }
+                                }
+                            }
+                        clueContainer.addView(
+                            chip,
+                            LinearLayout.LayoutParams(
+                                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                                )
+                                .apply { setMargins(dp(2), 0, dp(2), 0) },
+                        )
+                    }
+                    stripRenderedClues = clueChips
+                }
+                clueContainer.visibility = View.VISIBLE
+            } else {
+                if (stripRenderedClues.isNotEmpty() || clueContainer.childCount > 0) {
+                    clueContainer.removeAllViews()
+                    stripRenderedClues = emptyList()
+                }
+                clueContainer.visibility = View.GONE
             }
         }
 
@@ -3051,7 +3122,9 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         stripPrevView?.visibility = if (hasPreviousPage) View.VISIBLE else View.GONE
         stripNextView?.visibility = if (hasNextPage) View.VISIBLE else View.GONE
         stripExpandView?.visibility =
-            if (count >= 4 || hasNextPage || hasPreviousPage) View.VISIBLE else View.GONE
+            if (count >= 4 || hasNextPage || hasPreviousPage || clueChips.isNotEmpty())
+                View.VISIBLE
+            else View.GONE
     }
 
     private fun candidates() {
@@ -3709,6 +3782,48 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             }
         scroll.addView(grid)
         body.addView(scroll, LinearLayout.LayoutParams(-1, -1))
+        if (clueChips.isNotEmpty() && !sensitive && composing) {
+            val clueScroll =
+                HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+            val clueRow =
+                LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(3), dp(2), dp(3), dp(6))
+                }
+            val filterLabel =
+                TextView(this).apply {
+                    text = "筛选"
+                    textSize = (font - 3f).coerceAtLeast(11f)
+                    typeface = mediumTypeface
+                    setTextColor(
+                        (if (dark) T.Dark.textSecondaryArgb else T.Light.textSecondaryArgb).toInt()
+                    )
+                    setPadding(dp(2), 0, dp(6), 0)
+                }
+            clueRow.addView(filterLabel)
+            for (clue in clueChips) {
+                val chip =
+                    clueChipView(clue, dark) {
+                        if (!sensitive && composing && clue in clueChips) {
+                            call("apply-clue-chip", json("clue" to clue)) {
+                                applyAction(it)
+                                if (mode == "candidates") showCandidateGrid()
+                            }
+                        }
+                    }
+                clueRow.addView(
+                    chip,
+                    LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                        )
+                        .apply { setMargins(dp(2), 0, dp(2), 0) },
+                )
+            }
+            clueScroll.addView(clueRow)
+            grid.addView(clueScroll, LinearLayout.LayoutParams(-1, -2))
+        }
         val cols = 4
         var idx = 0
         while (idx < shown.length()) {
@@ -6801,10 +6916,9 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 0
             }
         val chips = r.optJSONArray("clue_chips")
-        val nextClues = if (chips == null || sensitive) emptyList() else
-            List(chips.length()) { chips.getJSONObject(it).getString("label") }
-        if (clueChips != nextClues) composingStripActive = false
-        clueChips = nextClues
+        clueChips =
+            if (chips == null || sensitive) emptyList()
+            else List(chips.length()) { chips.getJSONObject(it).getString("label") }
         shown = r.optJSONArray("candidates") ?: JSONArray()
         if (!rawKeyEditor) {
             if (pre.isNotEmpty()) ic.setComposingText(displayPreedit(), 1)
