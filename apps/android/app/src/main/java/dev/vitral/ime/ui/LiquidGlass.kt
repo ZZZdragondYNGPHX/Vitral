@@ -591,6 +591,9 @@ fun GlassTextField(
                         fontFamily = if (secret) FontFamily.Monospace else FontFamily.Default,
                     ),
                 cursorBrush = SolidColor(g.accent),
+                keyboardOptions = if (secret) androidx.compose.foundation.text.KeyboardOptions(
+                    keyboardType = androidx.compose.ui.text.input.KeyboardType.Password
+                ) else androidx.compose.foundation.text.KeyboardOptions.Default,
                 visualTransformation =
                     if (secret) PasswordVisualTransformation() else VisualTransformation.None,
                 modifier = Modifier.fillMaxWidth(),

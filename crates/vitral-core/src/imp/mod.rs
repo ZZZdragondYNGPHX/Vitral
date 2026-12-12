@@ -3,7 +3,7 @@ pub mod polyphone;
 pub mod scel;
 pub mod xiaohe;
 
-use crate::dav::put_lexicon_import_artifact;
+use crate::dav::{put_lexicon_import_with_config, DavConfig};
 use crate::error::VitralError;
 use crate::offline_guard::OfflineGuard;
 use dict_yaml::parse_dict_yaml;
@@ -972,8 +972,16 @@ pub fn compile_lexicon_file(
 }
 
 pub fn finalize_compiled_lexicon_sync(
+    compiled: CompiledLexiconImport,
+    sync_ctx: Option<SyncContext<'_>>,
+) -> ImportReport {
+    finalize_compiled_lexicon_sync_with_key(compiled, sync_ctx, None)
+}
+
+pub fn finalize_compiled_lexicon_sync_with_key(
     mut compiled: CompiledLexiconImport,
     sync_ctx: Option<SyncContext<'_>>,
+    sync_key: Option<&str>,
 ) -> ImportReport {
     let mut sync_artifact_path = None;
     let mut sync_remote_path = None;
@@ -996,16 +1004,25 @@ pub fn finalize_compiled_lexicon_sync(
             }
 
             if let Some(ep) = ctx.koofr_endpoint.filter(|s| !s.trim().is_empty()) {
-                match put_lexicon_import_artifact(
-                    ctx.guard,
-                    ep,
-                    ctx.koofr_username,
-                    ctx.koofr_password,
-                    ctx.koofr_root,
-                    &compiled.filename,
-                    &compiled.cbor_bytes,
-                ) {
+                let cfg = DavConfig {
+                    endpoint: ep.into(),
+                    username: ctx.koofr_username.map(str::to_owned),
+                    password: ctx.koofr_password.map(str::to_owned),
+                    root: ctx.koofr_root.map(str::to_owned),
+                    sync_key: sync_key.map(str::to_owned),
+                };
+                let fallback = crate::sync::encryption_security_level(sync_key)
+                    == crate::sync::EncryptionSecurityLevel::DefaultFallbackKey;
+                let filename = if fallback {
+                    format!("import_{}.fallback.cbor", compiled.short_hex)
+                } else {
+                    compiled.filename.clone()
+                };
+                match put_lexicon_import_with_config(ctx.guard, &cfg, &filename, &compiled.cbor_bytes) {
                     Ok(remote) => {
+                        if fallback {
+                            compiled.warnings.push("云端导入词库使用内置兼容密钥，无法提供用户密钥的保密性".into());
+                        }
                         sync_remote_path = Some(remote);
                     }
                     Err(e @ VitralError::PureOfflineViolation(_)) => {

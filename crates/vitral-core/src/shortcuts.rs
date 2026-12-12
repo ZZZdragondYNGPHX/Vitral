@@ -9,15 +9,19 @@ pub enum ShortcutAction {
     Clipboard,
     Lookup,
     Handwriting,
+    RetroactiveFix,
+    ContinuumAssist,
 }
 
 impl ShortcutAction {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::ToggleLanguage,
         Self::Settings,
         Self::Clipboard,
         Self::Lookup,
         Self::Handwriting,
+        Self::RetroactiveFix,
+        Self::ContinuumAssist,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -26,6 +30,8 @@ impl ShortcutAction {
             Self::Clipboard => "打开剪贴板",
             Self::Lookup => "打开查词",
             Self::Handwriting => "打开手写",
+            Self::RetroactiveFix => "句尾纠错",
+            Self::ContinuumAssist => "手机协同输入",
         }
     }
 }
@@ -42,6 +48,7 @@ pub struct ShortcutBinding {
 pub fn defaults() -> Vec<ShortcutBinding> {
     ShortcutAction::ALL
         .into_iter()
+        .take(5)
         .map(|action| ShortcutBinding {
             action,
             key: if action == ShortcutAction::ToggleLanguage {
@@ -120,4 +127,23 @@ pub fn normalize(bindings: &mut [ShortcutBinding]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcuts_keep_default_bindings_and_round_trip_optional_actions() {
+        let bindings = defaults();
+        assert_eq!(bindings.len(), 5);
+        assert_eq!(bindings[0].key, "Shift");
+        assert_eq!(bindings[1].text, "setting");
+        assert_eq!(serde_json::to_string(&ShortcutAction::ALL).unwrap(),
+            r#"["toggle_language","settings","clipboard","lookup","handwriting","retroactive_fix","continuum_assist"]"#);
+        for action in ShortcutAction::ALL {
+            let encoded = serde_json::to_string(&action).unwrap();
+            assert_eq!(serde_json::from_str::<ShortcutAction>(&encoded).unwrap(), action);
+        }
+    }
 }

@@ -1,5 +1,7 @@
 use crate::error::VitralError;
+use crate::models::{ModelPaths, VoiceRole};
 use crate::offline_guard::OfflineGuard;
+use crate::voice_edit::{self, FactGuardDiff, IncrementalVoiceBuffer, SpeechSpan};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     OnceLock,
@@ -18,8 +20,8 @@ mod sensevoice;
 use serde::{Deserialize, Serialize};
 mod inline;
 pub mod local_llm;
-pub use inline::AiClient;
-pub(crate) use inline::{user_text_prompt, AiChat, InlineRequest, InlineTasks, PrivacyAudit};
+pub(crate) use inline::{user_text_prompt, AiChat};
+pub use inline::{AiClient, InlineEditRequest, InlineRequest, InlineTasks, PrivacyAudit};
 pub use inline::{InlineStart, InlineUpdate};
 #[cfg(feature = "native-voice")]
 mod qwen3_asr;
@@ -189,20 +191,57 @@ impl SpeechRecognizer {
         paths: &crate::models::ModelPaths,
         ctx: &SpeechContext,
     ) -> Result<(String, String), VitralError> {
-        #[cfg(feature = "native-voice")]
-        {
-            if let Some(dir) = &paths.voice_qwen3_asr {
-                return qwen3_asr::transcribe(samples, dir, ctx);
-            }
-            if let Some(dir) = &paths.voice {
-                return sensevoice::transcribe(samples, Some(dir), paths.grammar.as_deref());
-            }
-        }
-        #[cfg(not(feature = "native-voice"))]
-        let _ = (samples, paths, ctx);
+        let (output, _, _) = with_voice_backend(paths, VoiceRole::Final, |id, dir| {
+            transcribe_backend(id, dir, samples, paths, ctx)
+        })?;
+        Ok(output)
+    }
+}
+
+fn transcribe_backend(
+    id: &str,
+    dir: &std::path::Path,
+    samples: &[i16],
+    paths: &ModelPaths,
+    ctx: &SpeechContext,
+) -> Result<(String, String), VitralError> {
+    #[cfg(feature = "native-voice")]
+    if id == crate::models::VOICE_FINAL {
+        qwen3_asr::transcribe(samples, dir, ctx)
+    } else {
+        sensevoice::transcribe(samples, Some(dir), paths.grammar.as_deref())
+    }
+    #[cfg(not(feature = "native-voice"))]
+    {
+        let _ = (id, dir, samples, paths, ctx);
         Err(VitralError::ModelUnavailable(
-            "尚未下载或已禁用离线语音识别模型，请在模型中心下载并启用".into(),
+            "离线语音识别需要 native-voice".into(),
         ))
+    }
+}
+
+fn with_voice_backend<T>(
+    paths: &ModelPaths,
+    role: VoiceRole,
+    mut run: impl FnMut(&str, &std::path::Path) -> Result<T, VitralError>,
+) -> Result<(T, &'static str, Option<String>), VitralError> {
+    let mut routes = paths.voice_backends(role);
+    let (id, dir) = routes.next().ok_or_else(|| {
+        VitralError::ModelUnavailable(
+            "尚未下载或已禁用离线语音识别模型，请在模型中心下载并启用".into(),
+        )
+    })?;
+    match run(id, dir) {
+        Ok(output) => Ok((output, id, None)),
+        Err(first) => {
+            let Some((fallback, dir)) = routes.next() else {
+                return Err(first);
+            };
+            let reason = format!("{id}: {first}");
+            let output = run(fallback, dir)
+                .map_err(|e| VitralError::ModelUnavailable(format!("{reason}；{fallback}: {e}")))?;
+            Ok((output, fallback, Some(reason)))
+        }
     }
 }
 
@@ -212,10 +251,26 @@ pub enum AiMode {
     Translate,
     Polish,
     Summary,
+    Concise,
+    Formal,
+    Casual,
+    FixGrammar,
+    Explain,
+    Custom,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceResult {
+    #[serde(default)]
+    pub session_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_id: Option<u64>,
+    #[serde(default)]
+    pub composition_revision: u64,
+    #[serde(default)]
+    pub is_partial: bool,
+    #[serde(default)]
+    pub limit_reached: bool,
     pub transcript: String,
     #[serde(default)]
     pub raw_transcript: String,
@@ -224,17 +279,48 @@ pub struct VoiceResult {
     pub language: String,
     pub duration_ms: u64,
     pub sample_count: usize,
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub fallback_reason: Option<String>,
+    #[serde(default)]
+    pub rms_level: f32,
+    #[serde(default)]
+    pub spans: Vec<SpeechSpan>,
+    #[serde(default)]
+    pub fact_warnings: Vec<FactGuardDiff>,
+    #[serde(default)]
+    pub applied_corrections: Vec<(String, String)>,
+}
+
+#[derive(Default)]
+pub struct VoiceCleanupOptions<'a> {
+    pub aliases: &'a [(String, String)],
+    pub protected_entities: &'a [String],
+    pub locked_spans: &'a [String],
+    pub correct_terms: bool,
 }
 
 impl VoiceResult {
     pub(crate) fn empty(sample_count: usize) -> Self {
         Self {
+            session_id: 0,
+            commit_id: None,
+            composition_revision: 0,
+            is_partial: false,
+            limit_reached: sample_count >= VoiceSession::MAX_SAMPLES,
             transcript: String::new(),
             raw_transcript: String::new(),
             cleaned: false,
             language: "auto".into(),
             duration_ms: sample_count as u64 / 16,
             sample_count,
+            backend: String::new(),
+            fallback_reason: None,
+            rms_level: 0.0,
+            spans: Vec::new(),
+            fact_warnings: Vec::new(),
+            applied_corrections: Vec::new(),
         }
     }
 
@@ -244,20 +330,75 @@ impl VoiceResult {
         correct: impl FnOnce(&str) -> String,
         polish: impl FnOnce(&str) -> Option<String>,
     ) {
-        let raw_asr = self.transcript.clone();
-        self.transcript = correct(&raw_asr);
-        if mode != "off" {
-            let light = cleanup_spoken_transcript(&self.transcript);
-            if !light.is_empty() {
-                self.transcript = light;
+        self.clean_with_options(mode, &VoiceCleanupOptions::default(), correct, polish);
+    }
+
+    pub fn clean_with_options(
+        &mut self,
+        mode: &str,
+        options: &VoiceCleanupOptions<'_>,
+        correct: impl FnOnce(&str) -> String,
+        polish: impl FnOnce(&str) -> Option<String>,
+    ) {
+        let has_locked_span = self.spans.iter().any(|s| s.locked);
+        if self.raw_transcript.is_empty() && !has_locked_span {
+            self.raw_transcript.clone_from(&self.transcript);
+        }
+        self.fact_warnings.clear();
+        self.applied_corrections.clear();
+        let mut locks = options.locked_spans.to_vec();
+        locks.extend(
+            self.spans
+                .iter()
+                .filter(|s| s.locked)
+                .map(|s| s.text.clone()),
+        );
+        let verify = |a: &str, b: &str| {
+            voice_edit::verify_fact_preservation(a, b, options.protected_entities, &locks)
+        };
+        let source = if has_locked_span {
+            &self.transcript
+        } else {
+            &self.raw_transcript
+        };
+        let filtered = sanitize_asr_transcript(source);
+        self.transcript = if filtered.is_empty() {
+            self.fact_warnings = verify(source, &filtered);
+            if self.fact_warnings.is_empty() {
+                filtered
+            } else {
+                source.clone()
             }
-            if mode == "polish" && !self.transcript.trim().is_empty() {
-                if let Some(text) = polish(&self.transcript).filter(|s| !s.trim().is_empty()) {
+        } else if mode == "off" {
+            filtered
+        } else {
+            let outcome = voice_edit::clean_and_self_correct(
+                &filtered,
+                options.aliases,
+                options.protected_entities,
+                &locks,
+            );
+            self.applied_corrections = outcome.applied_corrections;
+            self.fact_warnings = outcome.fact_warnings;
+            outcome.cleaned_text
+        };
+        if (mode != "off" || options.correct_terms) && !self.transcript.is_empty() {
+            let corrected = correct(&self.transcript);
+            let warnings = verify(&self.transcript, &corrected);
+            if warnings.is_empty() && !corrected.trim().is_empty() {
+                self.transcript = corrected;
+            }
+            self.fact_warnings.extend(warnings);
+        }
+        if mode == "polish" && !self.transcript.is_empty() {
+            if let Some(text) = polish(&self.transcript).filter(|s| !s.trim().is_empty()) {
+                let warnings = verify(&self.transcript, &text);
+                if warnings.is_empty() {
                     self.transcript = text;
                 }
+                self.fact_warnings.extend(warnings);
             }
         }
-        self.raw_transcript = raw_asr;
         self.cleaned = !self.raw_transcript.is_empty() && self.transcript != self.raw_transcript;
     }
 }
@@ -514,6 +655,10 @@ pub struct AiInlineResult {
     pub target_lang: String,
     #[serde(default)]
     pub route: String,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub fact_warnings: Vec<FactGuardDiff>,
 }
 
 #[derive(Default)]
@@ -522,6 +667,13 @@ pub(super) struct AiTextStream {
     output: String,
     delivered: usize,
     thinking: usize,
+    decode_steps: usize,
+}
+
+// The synchronous local decoder returns only text. Observe its stream before
+// whitespace, reasoning and partial UTF-8 tokens are coalesced into UI deltas.
+thread_local! {
+    static LAST_DECODE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl AiTextStream {
@@ -540,6 +692,7 @@ impl AiTextStream {
         stops: &[String],
         on_delta: &mut impl FnMut(&str),
     ) -> bool {
+        self.decode_steps += 1;
         self.pending.push_str(text);
         let mut rest = self.pending.as_str();
         while !rest.is_empty() {
@@ -568,7 +721,11 @@ impl AiTextStream {
         }
         let consumed = self.pending.len() - rest.len();
         self.pending.drain(..consumed);
-        self.emit(stops, on_delta)
+        let stopped = self.emit(stops, on_delta);
+        if stopped {
+            self.decode_steps = 0;
+        }
+        stopped
     }
 
     fn emit(&mut self, stops: &[String], on_delta: &mut impl FnMut(&str)) -> bool {
@@ -609,6 +766,7 @@ impl AiTextStream {
         }
         self.emit(&[], on_delta);
         self.output.truncate(self.delivered);
+        LAST_DECODE_STEPS.set(self.decode_steps);
         self.output
     }
 }
@@ -623,26 +781,86 @@ pub(crate) fn strip_thinking_tags(raw: &str) -> String {
 pub struct VoiceSession {
     pub active: bool,
     pub samples: Vec<i16>,
-    pub model_paths: crate::models::ModelPaths,
+    pub model_paths: ModelPaths,
+    pub session_id: u64,
+    pub spans: Vec<SpeechSpan>,
+    pub rms_level: f32,
+    pub(crate) buffer: IncrementalVoiceBuffer,
 }
 
 impl VoiceSession {
+    pub const MAX_SAMPLES: usize = 300 * 16_000;
+
     pub fn start(&mut self) {
+        self.cancel();
+        self.session_id = self.session_id.wrapping_add(1);
         self.active = true;
-        self.samples.clear();
+    }
+
+    pub fn cancel(&mut self) {
+        self.active = false;
+        self.samples = Vec::new();
+        self.spans.clear();
+        self.rms_level = 0.0;
+        // The full recording is kept in samples for final ASR. Only the
+        // rolling preview window is needed for pause tracking.
+        self.buffer = IncrementalVoiceBuffer::new(15);
     }
 
     pub fn push_pcm(&mut self, pcm: &[i16]) -> Result<(), VitralError> {
         if !self.active {
             return Err(VitralError::NotInitialized);
         }
-        self.samples.extend_from_slice(pcm);
+        self.push_pcm_with_rms(pcm);
         Ok(())
+    }
+
+    pub fn push_pcm_with_rms(&mut self, samples: &[i16]) -> f32 {
+        if !self.active {
+            return 0.0;
+        }
+        let available = Self::MAX_SAMPLES.saturating_sub(self.samples.len());
+        let accepted = &samples[..samples.len().min(available)];
+        let needed = self.samples.len() + accepted.len();
+        if needed > self.samples.capacity() {
+            let capacity = needed
+                .max(2 * self.samples.capacity())
+                .min(Self::MAX_SAMPLES);
+            self.samples.reserve_exact(capacity - self.samples.len());
+        }
+        self.samples.extend_from_slice(accepted);
+        self.rms_level = self.buffer.push_pcm(accepted);
+        for span in self.spans.iter_mut().rev().take_while(|s| !s.stable) {
+            span.stable = span.end_ms <= self.buffer.stable_until_ms();
+        }
+        self.rms_level
+    }
+
+    pub fn upsert_span(&mut self, session_id: u64, span: SpeechSpan) -> bool {
+        if !self.active
+            || self.session_id != session_id
+            || span.end_ms > self.samples.len() as u64 / 16
+            || !self.buffer.upsert_span(span)
+        {
+            return false;
+        }
+        self.spans.clear();
+        self.spans.extend_from_slice(self.buffer.stable_prefix());
+        self.spans.extend_from_slice(self.buffer.revisable_tail());
+        true
     }
 
     pub fn stop(&mut self) -> Result<VoiceResult, VitralError> {
         let samples = self.finish()?;
-        recognize_pcm(&samples, &self.model_paths, &SpeechContext::default())
+        let result = recognize_with_spans(
+            &samples,
+            &self.model_paths,
+            &SpeechContext::default(),
+            VoiceRole::Final,
+            &self.spans,
+        )?;
+        self.spans.clone_from(&result.spans);
+        Ok(result)
     }
 
     pub(crate) fn preview_slice(&self) -> &[i16] {
@@ -658,6 +876,8 @@ impl VoiceSession {
             return Err(VitralError::NotInitialized);
         }
         self.active = false;
+        self.buffer = IncrementalVoiceBuffer::new(15);
+        self.rms_level = 0.0;
         Ok(std::mem::take(&mut self.samples))
     }
 }
@@ -737,51 +957,120 @@ fn speech_chunk_end(samples: &[i16]) -> usize {
 
 pub(crate) fn sanitize_asr_transcript(raw: &str) -> String {
     let text = raw.trim();
-    let content: Vec<_> = text.chars().filter(|c| c.is_alphanumeric()).collect();
-    let repeated = (1..=3).any(|len| {
-        content.len() >= 6 * len && content.chunks(len).all(|part| part == &content[..len])
-    });
-    if content.is_empty() || repeated {
-        String::new()
+    if text.chars().any(char::is_alphanumeric) {
+        voice_edit::filter_asr_hallucination(text).0
     } else {
-        text.to_owned()
+        String::new()
     }
 }
 
 pub(crate) fn recognize_pcm(
     samples: &[i16],
-    paths: &crate::models::ModelPaths,
+    paths: &ModelPaths,
     ctx: &SpeechContext,
 ) -> Result<VoiceResult, VitralError> {
-    let mut result = VoiceResult::empty(samples.len());
-    let mut remaining = samples;
-    while !remaining.is_empty() {
-        let (chunk, rest) = remaining.split_at(speech_chunk_end(remaining));
-        remaining = rest;
-        let Some(chunk) = trim_silence_vad(chunk) else {
-            continue;
-        };
-        let (text, lang) = SpeechRecognizer::transcribe(chunk, paths, ctx)?;
-        let text = sanitize_asr_transcript(&text);
-        if !text.is_empty() {
-            if result
-                .transcript
-                .ends_with(|c: char| c.is_ascii_alphanumeric())
-                && text.starts_with(|c: char| c.is_ascii_alphanumeric())
-            {
-                result.transcript.push(' ');
-            }
-            result.transcript.push_str(&text);
-            if result.language == "auto" {
-                result.language = lang;
+    recognize_pcm_for_role(samples, paths, ctx, VoiceRole::Final)
+}
+
+pub fn recognize_pcm_for_role(
+    samples: &[i16],
+    paths: &ModelPaths,
+    ctx: &SpeechContext,
+    role: VoiceRole,
+) -> Result<VoiceResult, VitralError> {
+    recognize_with_spans(samples, paths, ctx, role, &[])
+}
+
+fn append_speech(text: &mut String, segment: &str) {
+    if text.ends_with(|c: char| c.is_ascii_alphanumeric())
+        && segment.starts_with(|c: char| c.is_ascii_alphanumeric())
+    {
+        text.push(' ');
+    }
+    text.push_str(segment);
+}
+
+fn recognize_with_spans(
+    samples: &[i16],
+    paths: &ModelPaths,
+    ctx: &SpeechContext,
+    role: VoiceRole,
+    spans: &[SpeechSpan],
+) -> Result<VoiceResult, VitralError> {
+    // Decode both sides of a locked span independently. A preview need not
+    // cover the entire utterance, including speech recorded after the lock.
+    let mut chunks = Vec::new();
+    let mut pos = 0;
+    for locked in spans.iter().filter(|s| s.locked).map(Some).chain([None]) {
+        let next = locked.map_or(samples.len(), |s| {
+            (s.start_ms.saturating_mul(16)).min(samples.len() as u64) as usize
+        });
+        while pos < next {
+            let start = pos;
+            pos += speech_chunk_end(&samples[start..next]);
+            if let Some(pcm) = trim_silence_vad(&samples[start..pos]) {
+                chunks.push((start, pos, Some(pcm), None));
             }
         }
+        if let Some(span) = locked {
+            let end = span.end_ms.saturating_mul(16).min(samples.len() as u64) as usize;
+            if end <= pos || pos != next {
+                return Err(VitralError::InvalidArgument(
+                    "锁定语音片段的时间范围无效".into(),
+                ));
+            }
+            chunks.push((pos, end, trim_silence_vad(&samples[pos..end]), Some(span)));
+            pos = end;
+        }
     }
-    result.transcript = sanitize_asr_transcript(&result.transcript);
+    let mut result = VoiceResult::empty(samples.len());
+    result.rms_level = voice_edit::compute_rms_level(samples);
+    let decoded = if chunks.iter().any(|(_, _, speech, _)| speech.is_some()) {
+        // Retry the entire utterance so a failed later chunk cannot mix two
+        // backends or duplicate a previously decoded prefix.
+        let (decoded, backend, reason) = with_voice_backend(paths, role, |id, dir| {
+            chunks
+                .iter()
+                .map(|(_, _, speech, _)| match speech {
+                    Some(pcm) => transcribe_backend(id, dir, pcm, paths, ctx),
+                    None => Ok((String::new(), "auto".into())),
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        result.backend = backend.into();
+        result.fallback_reason = reason;
+        decoded
+    } else {
+        vec![(String::new(), "auto".into()); chunks.len()]
+    };
+    let mut next_id = spans.iter().map(|s| s.id).max().unwrap_or(0);
+    for ((start, end, _, locked), (text, lang)) in chunks.into_iter().zip(decoded) {
+        append_speech(&mut result.raw_transcript, &text);
+        if result.language == "auto" {
+            result.language = lang;
+        }
+        if let Some(span) = locked {
+            append_speech(&mut result.transcript, &span.text);
+            result.spans.push(span.clone());
+        } else if !text.is_empty() {
+            append_speech(&mut result.transcript, &text);
+            next_id = next_id.wrapping_add(1);
+            result.spans.push(SpeechSpan {
+                id: next_id,
+                text,
+                start_ms: start as u64 / 16,
+                end_ms: end as u64 / 16,
+                stable: role == VoiceRole::Final,
+                ..Default::default()
+            });
+        }
+    }
+    if !result.spans.iter().any(|s| s.locked) {
+        result.transcript = sanitize_asr_transcript(&result.raw_transcript);
+    }
     if result.transcript.is_empty() {
         result.language = "auto".into();
     }
-    result.raw_transcript.clone_from(&result.transcript);
     Ok(result)
 }
 
@@ -791,7 +1080,32 @@ pub fn run_ai_inline(
     text: &str,
     target_lang: &str,
 ) -> Result<AiInlineResult, VitralError> {
-    AiClient::default().run(guard, mode, text, target_lang)
+    let config = crate::eng::EngineConfig::default();
+    let assets = crate::eng::resolve_assets_dir(&config.assets_dir);
+    let paths = ModelPaths::from_config(&config, assets.as_deref())?;
+    let client = AiClient::from(&config);
+    let local_model = paths
+        .local_llm
+        .as_ref()
+        .filter(|m| client.uses_local(guard, Some(m)));
+    if local_model.is_none() && !client.has_remote_endpoint() {
+        return Err(VitralError::ModelUnavailable(
+            "未找到已启用的本地 Qwen 模型，请在模型中心启用模型，或使用已配置 ai_endpoint 的 AiClient".into(),
+        ));
+    }
+    client.run_inline(
+        AiChat {
+            guard,
+            local_model,
+            activity: None,
+        },
+        InlineRequest {
+            mode,
+            text,
+            target_lang,
+            app_tone: None,
+        },
+    )
 }
 
 pub(crate) fn clear_model_cache() {
@@ -1083,11 +1397,17 @@ mod qwen_tests {
             "。，？！…「」",
             "嗯嗯嗯嗯嗯嗯",
             "你好，你好，你好，你好，你好，你好。",
-            "abc abc abc abc abc abc!",
         ] {
             assert!(sanitize_asr_transcript(raw).is_empty(), "{raw:?}");
         }
-        for raw in ["嗯嗯嗯嗯嗯", "今天想想，明天再说。", "重复 重复 重复 重复 重复 重复 完毕"] {
+        for raw in [
+            "111111",
+            "AAAAAA",
+            "abc abc abc abc abc abc!",
+            "嗯嗯嗯嗯嗯",
+            "今天想想，明天再说。",
+            "重复 重复 重复 重复 重复 重复 完毕",
+        ] {
             assert_eq!(sanitize_asr_transcript(raw), raw);
         }
         assert_eq!(sanitize_asr_transcript("  你好，Vitral！ \n"), "你好，Vitral！");
@@ -1392,6 +1712,157 @@ mod p1_tests {
     use super::*;
 
     #[test]
+    fn voice_roles_retry_only_available_routes() {
+        use crate::models::{VOICE_FINAL, VOICE_PREVIEW};
+        let paths = ModelPaths {
+            voice: Some("preview".into()),
+            voice_qwen3_asr: Some("final".into()),
+            ..Default::default()
+        };
+        for (role, first, fallback) in [
+            (VoiceRole::Final, VOICE_FINAL, VOICE_PREVIEW),
+            (VoiceRole::Preview, VOICE_PREVIEW, VOICE_FINAL),
+        ] {
+            let mut tried = Vec::new();
+            let (text, actual, reason) = with_voice_backend(&paths, role, |backend, _| {
+                tried.push(backend.to_owned());
+                if backend == first {
+                    Err(VitralError::ModelUnavailable("加载失败".into()))
+                } else {
+                    Ok("原话")
+                }
+            })
+            .unwrap();
+            assert_eq!(tried, [first, fallback]);
+            assert_eq!((text, actual), ("原话", fallback));
+            assert!(reason.unwrap().contains(first));
+        }
+    }
+
+    #[cfg(all(feature = "native-voice", target_os = "linux"))]
+    #[test]
+    fn failed_qwen_load_retries_real_sensevoice_audio() {
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let mut paths = ModelPaths::bundled(Some(&assets));
+        paths.voice_qwen3_asr = Some("/missing-vitral-qwen3-asr-test".into());
+        let wav = include_bytes!("../../../tests/fixtures/audio/mandarin_short_16k.wav");
+        let pcm: Vec<_> = wav[44..]
+            .chunks_exact(2)
+            .map(|frame| i16::from_le_bytes([frame[0], frame[1]]))
+            .collect();
+        let result = recognize_pcm(&pcm, &paths, &SpeechContext::default()).unwrap();
+        assert_eq!(result.backend, crate::models::VOICE_PREVIEW);
+        assert!(result
+            .fallback_reason
+            .unwrap()
+            .contains(crate::models::VOICE_FINAL));
+        assert!(!result.raw_transcript.is_empty());
+        assert!(result.spans[0].stable && result.rms_level > 0.);
+    }
+
+    #[test]
+    fn locked_preview_survives_final_recognition_and_cleanup() {
+        let mut session = VoiceSession::default();
+        session.start();
+        session.push_pcm(&[0; 3200]).unwrap();
+        let span = SpeechSpan {
+            id: 17,
+            start_ms: 20,
+            end_ms: 100,
+            locked: true,
+            text: "会议定在周三不对改成周四".into(),
+            ..Default::default()
+        };
+        assert!(session.upsert_span(session.session_id, span.clone()));
+        let mut result = session.stop().unwrap();
+        assert!(result.spans[0].locked);
+        result.clean("light", str::to_owned, |_| None);
+        assert_eq!(result.transcript, span.text);
+        assert!(result.raw_transcript.is_empty());
+        assert_eq!(result.fact_warnings[0].kind, "locked_span");
+    }
+
+    #[test]
+    fn microphone_level_limit_cancel_and_late_spans() {
+        let mut session = VoiceSession::default();
+        session.start();
+        let id = session.session_id;
+        assert_eq!(session.push_pcm_with_rms(&[16384; 320]), 0.5);
+        let span = SpeechSpan {
+            id: 1,
+            end_ms: 20,
+            text: "原话".into(),
+            ..Default::default()
+        };
+        assert!(session.upsert_span(id, span.clone()));
+        assert_eq!(session.push_pcm_with_rms(&[0; 4800]), 0.);
+        assert!(session.spans[0].stable);
+        assert!(!session.upsert_span(id, span.clone()));
+        session.push_pcm_with_rms(&vec![1; VoiceSession::MAX_SAMPLES + 1]);
+        assert_eq!(session.samples.len(), VoiceSession::MAX_SAMPLES);
+        session.push_pcm(&[1]).unwrap();
+        assert_eq!(session.samples.len(), VoiceSession::MAX_SAMPLES);
+        session.cancel();
+        assert!(session.samples.is_empty() && session.spans.is_empty());
+        assert!(session.buffer.pcm_window().is_empty());
+        assert_eq!(session.push_pcm_with_rms(&[i16::MIN]), 0.);
+        assert!(session.finish().is_err());
+        session.start();
+        assert!(!session.upsert_span(id, span));
+    }
+
+    #[test]
+    fn guarded_voice_cleanup_keeps_raw_and_rejects_unsafe_edits() {
+        for (raw, expected) in [
+            ("111111", "111111"),
+            ("ABCABCABCABCABCABC", "ABCABCABCABCABCABC"),
+            ("嗯嗯嗯嗯嗯嗯", ""),
+        ] {
+            let mut v = VoiceResult::empty(0);
+            v.raw_transcript = raw.into();
+            v.transcript = sanitize_asr_transcript(raw);
+            v.clean("light", str::to_owned, |_| None);
+            assert_eq!(v.raw_transcript, raw);
+            assert_eq!(v.transcript, expected);
+        }
+        let mut v = VoiceResult::empty(0);
+        v.transcript = "会议定在周三不对改成周四，通知林言，不要发300元，原样XYZ".into();
+        let options = VoiceCleanupOptions {
+            aliases: &[("林言".into(), "林妍".into())],
+            protected_entities: &["林妍".into()],
+            locked_spans: &["XYZ".into()],
+            ..Default::default()
+        };
+        v.clean_with_options("polish", &options, str::to_owned, |_| {
+            Some("周五通知林岩，要发500元，原样ABC".into())
+        });
+        assert_eq!(v.transcript, "会议定在周四，通知林妍，不要发300元，原样XYZ");
+        assert_eq!(v.applied_corrections.len(), 2);
+        for kind in [
+            "date",
+            "money",
+            "negation",
+            "protected_entity",
+            "locked_span",
+        ] {
+            assert!(v.fact_warnings.iter().any(|d| d.kind == kind), "{kind}");
+        }
+        let mut locked = VoiceResult::empty(0);
+        locked.transcript = "定在周三不对改成周四".into();
+        locked.clean_with_options(
+            "light",
+            &VoiceCleanupOptions {
+                locked_spans: &["周三".into()],
+                ..Default::default()
+            },
+            str::to_owned,
+            |_| None,
+        );
+        assert_eq!(locked.transcript, locked.raw_transcript);
+        assert!(locked.applied_corrections.is_empty());
+    }
+
+    #[test]
     fn cleanup_removes_only_clear_fillers_and_stutters() {
         for (raw, expected) in [
             (
@@ -1487,9 +1958,16 @@ mod p1_tests {
                 |raw| phonetic_correct_transcript(raw, &retention, None),
                 |_| panic!("unexpected polish"),
             );
-            assert_eq!(result.transcript, "明天联系维创讨论项目");
+            assert_eq!(
+                result.transcript,
+                if mode == "off" {
+                    "明天联系伟创讨论项目"
+                } else {
+                    "明天联系维创讨论项目"
+                }
+            );
             assert_eq!(result.raw_transcript, "明天联系伟创讨论项目");
-            assert!(result.cleaned);
+            assert_eq!(result.cleaned, mode != "off");
         }
     }
 

@@ -3,7 +3,6 @@ package dev.vitral.ime
 import org.json.JSONObject
 
 internal const val MAX_SHORTCUT_CODE_LENGTH = 16
-internal const val ACTION_CLIPBOARD_SEARCH = "dev.vitral.ime.CLIPBOARD_SEARCH"
 
 internal fun clipboardImageExtension(header: ByteArray): String? {
     fun startsWith(vararg bytes: Int): Boolean =
@@ -180,36 +179,19 @@ internal fun filterClipboardItems(
     }
 }
 
-private val SEGMENT_REGEX =
-    Regex(
-        "https?://[^\\s]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}|[A-Za-z0-9_./:-]+|[\\u4E00-\\u9FFF]+|[^\\s\\u4E00-\\u9FFFA-Za-z0-9]+",
-    )
+internal fun entityValues(result: JSONObject): List<String> {
+    val entities = result.optJSONArray("entities") ?: return emptyList()
+    return List(entities.length()) { entities.getJSONObject(it).optString("normalized") }
+        .filter { it.isNotBlank() }.distinct()
+}
 
-/** Big-Bang clipboard segmenter: keeps URLs/emails/codes/numbers intact and splits long CJK runs cleanly. */
-internal fun tokenizeClipboardSegments(text: String, maxSegments: Int = 48): List<String> {
-    val bounded = text.take(1500)
-    val result = ArrayList<String>()
-    for (match in SEGMENT_REGEX.findAll(bounded)) {
-        if (result.size >= maxSegments) break
-        val token = match.value.trim()
-        if (token.isEmpty()) continue
-        val allCjk = token.all { it in '\u4E00'..'\u9FFF' }
-        if (allCjk && token.length > 4) {
-            var idx = 0
-            while (idx < token.length && result.size < maxSegments) {
-                val rem = token.length - idx
-                val step =
-                    when {
-                        rem <= 4 -> rem
-                        rem == 5 -> 2
-                        else -> 3
-                    }
-                result.add(token.substring(idx, idx + step))
-                idx += step
-            }
-        } else {
-            result.add(token)
-        }
-    }
-    return result
+internal fun clipboardFragments(text: String, entities: List<String>): List<String> =
+    (entities + text.take(1500).splitToSequence(' ', '\n', '\t', '\r').filter { it.isNotBlank() }.take(48))
+        .distinct().take(48)
+
+internal fun editQuery(current: String, key: String): String = when (key) {
+    "⌫", "⌫-repeat" -> if (current.isEmpty()) "" else current.take(current.offsetByCodePoints(current.length, -1))
+    "清空" -> ""
+    "空格" -> (current + " ").take(160)
+    else -> if (key.codePointCount(0, key.length) == 1 && current.length + key.length <= 160) current + key else current
 }

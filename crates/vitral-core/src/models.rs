@@ -263,7 +263,27 @@ pub struct ModelPaths {
     pub voice_qwen3_asr: Option<PathBuf>,
     pub local_llm: Option<LocalLlmModel>,
 }
+pub const VOICE_PREVIEW: &str = "voice-sensevoice-small";
+pub const VOICE_FINAL: &str = "voice-qwen3-asr-0.6b";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceRole {
+    Preview,
+    Final,
+}
+
 impl ModelPaths {
+    pub fn voice_backends(&self, role: VoiceRole) -> impl Iterator<Item = (&'static str, &Path)> {
+        let mut routes = [
+            (VOICE_PREVIEW, self.voice.as_deref()),
+            (VOICE_FINAL, self.voice_qwen3_asr.as_deref()),
+        ];
+        if role == VoiceRole::Final {
+            routes.reverse();
+        }
+        routes.into_iter().filter_map(|(id, dir)| Some((id, dir?)))
+    }
+
     pub fn resolve(
         store: Option<&Path>,
         assets: Option<&Path>,
@@ -316,17 +336,13 @@ impl ModelPaths {
         });
         Self {
             local_llm,
-            voice_qwen3_asr: complete_dir("voice-qwen3-asr-0.6b"),
+            voice_qwen3_asr: complete_dir(VOICE_FINAL),
             grammar: file("wanxiang-grammar", "rime/wanxiang-lts-zh-hans.gram"),
             handwriting: file("handwriting-cnn", "handwriting/hw_model.int8.onnx")
                 .and_then(|p| p.parent().map(Path::to_path_buf)),
             reranker: file("reranker-rbt3", "reranker/model_int8.onnx")
                 .and_then(|p| p.parent().map(Path::to_path_buf)),
-            voice: file(
-                "voice-sensevoice-small",
-                "voice/sensevoice-small/model.int8.onnx",
-            )
-            .and_then(|p| p.parent().map(Path::to_path_buf)),
+            voice: complete_dir(VOICE_PREVIEW),
         }
     }
     pub fn bundled(assets: Option<&Path>) -> Self {
@@ -425,7 +441,144 @@ pub struct ModelState {
     pub bundled: bool,
     pub enabled: bool,
     pub active: bool,
+    #[serde(default)]
+    pub readiness: ModelReadiness,
+    #[serde(default)]
+    pub readiness_error: Option<String>,
     pub download: Option<Download>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelReadiness {
+    #[default]
+    NotInstalled,
+    Verified,
+    Loadable,
+    SelfChecked,
+    Warmed,
+}
+
+#[derive(Clone)]
+struct Health {
+    files: Vec<(PathBuf, String, SystemTime)>,
+    readiness: ModelReadiness,
+    error: Option<String>,
+}
+
+fn verify_file(path: &Path, file: &ModelFile, check: impl Fn() -> Result<()>) -> Result<()> {
+    let mut input = fs::File::open(path).map_err(io)?;
+    let mut hash = Sha256::new();
+    let mut size = 0;
+    let mut buf = [0u8; 65536];
+    loop {
+        check()?;
+        let len = input.read(&mut buf).map_err(io)?;
+        if len == 0 {
+            break;
+        }
+        size += len as u64;
+        hash.update(&buf[..len]);
+    }
+    if size != file.size || !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(&file.sha256) {
+        return Err(VitralError::Integrity(format!(
+            "{} 大小或 SHA-256 不匹配",
+            file.rel_path
+        )));
+    }
+    Ok(())
+}
+
+fn probe_model(
+    id: &str,
+    paths: &ModelPaths,
+    target: ModelReadiness,
+    last: &mut ModelReadiness,
+) -> Result<()> {
+    use crate::ai::{local_engine, local_llm::LocalLlmRequest, SpeechContext, SpeechRecognizer};
+    use crate::hw::onnx_models::HwOnnxBundle;
+    let unavailable =
+        || VitralError::ModelUnavailable(format!("{id} 无法加载，请检查运行时及模型文件"));
+    let probe = || -> Result<bool> {
+        match id {
+            "wanxiang-grammar" => {
+                let gram = crate::eng::gram::RimeGramDb::open_cached(
+                    paths.grammar.as_deref().ok_or_else(unavailable)?,
+                )?;
+                Ok(gram.root_state().is_some()
+                    && gram.lookup("我", "知道").is_some_and(f64::is_finite))
+            }
+            "handwriting-cnn" | "reranker-rbt3" => {
+                let hw = HwOnnxBundle::load_paths(paths);
+                if id == "handwriting-cnn" {
+                    if !hw.has_hw_onnx() {
+                        return Err(unavailable());
+                    }
+                    Ok(hw
+                        .classify_directmap_batch(&[0.; 3 * 48 * 48], 1, 1)
+                        .is_some_and(|batch| {
+                            batch
+                                .first()
+                                .and_then(|v| v.first())
+                                .is_some_and(|v| v.prob.is_finite())
+                        }))
+                } else {
+                    if !hw.has_reranker_onnx() {
+                        return Err(unavailable());
+                    }
+                    Ok(hw.encode_rbt3_context(&['你', '好']).is_some())
+                }
+            }
+            VOICE_PREVIEW | VOICE_FINAL => {
+                // Probe one backend in isolation. A fallback must never make a
+                // broken primary appear healthy.
+                let mut selected = paths.clone();
+                if id == VOICE_PREVIEW {
+                    selected.voice_qwen3_asr = None;
+                } else {
+                    selected.voice = None;
+                }
+                let (text, lang) = SpeechRecognizer::transcribe(
+                    &[0; 16_000],
+                    &selected,
+                    &SpeechContext::default(),
+                )?;
+                Ok(!lang.is_empty() && !text.contains('\u{fffd}'))
+            }
+            "llm-qwen3-0.6b" | "llm-qwen3-1.7b" => {
+                let model = paths
+                    .local_llm
+                    .as_ref()
+                    .filter(|m| m.id == id)
+                    .ok_or_else(unavailable)?;
+                let text = local_engine().generate(
+                    model,
+                    &LocalLlmRequest {
+                        prompt: "Reply with OK".into(),
+                        max_new_tokens: 8,
+                        ..Default::default()
+                    },
+                )?;
+                Ok(!text.trim().is_empty() && !text.contains('\u{fffd}'))
+            }
+            _ => Err(unavailable()),
+        }
+    };
+    let valid = probe()?;
+    *last = ModelReadiness::Loadable;
+    if target >= ModelReadiness::SelfChecked {
+        if !valid {
+            return Err(VitralError::ModelUnavailable(format!("{id} 自检输出无效")));
+        }
+        *last = ModelReadiness::SelfChecked;
+    }
+    if target == ModelReadiness::Warmed {
+        if !probe()? {
+            return Err(VitralError::ModelUnavailable(format!("{id} 预热失败")));
+        }
+        *last = ModelReadiness::Warmed;
+    }
+    Ok(())
 }
 #[derive(Debug, Serialize)]
 pub struct ModelsState {
@@ -446,6 +599,7 @@ struct Inner {
     progress: Mutex<BTreeMap<String, Download>>,
     jobs: Mutex<BTreeMap<String, Job>>,
     operations: Mutex<()>,
+    health: Mutex<BTreeMap<String, Health>>,
 }
 #[derive(Clone)]
 pub struct ModelManager {
@@ -469,6 +623,7 @@ impl ModelManager {
                 progress: Mutex::new(BTreeMap::new()),
                 jobs: Mutex::new(BTreeMap::new()),
                 operations: Mutex::new(()),
+                health: Mutex::new(BTreeMap::new()),
             }),
         })
     }
@@ -500,11 +655,113 @@ impl ModelManager {
             .as_ref()
             .is_some_and(|p| m.files.iter().all(|f| p.join(&f.rel_path).is_file()))
     }
+
+    fn health(&self, m: &Model, root: &Path) -> Result<Health> {
+        let mut files = Vec::with_capacity(m.files.len());
+        for f in &m.files {
+            let path = root.join(&f.rel_path);
+            let meta = fs::metadata(&path).map_err(io)?;
+            if !meta.is_file() || meta.len() != f.size {
+                return Err(VitralError::Integrity(format!("{} 大小不匹配", f.rel_path)));
+            }
+            files.push((path, f.sha256.clone(), meta.modified().map_err(io)?));
+        }
+        let mut health = self.inner.health.lock();
+        if let Some(cached) = health.get(&m.id).filter(|entry| entry.files == files) {
+            return Ok(cached.clone());
+        }
+        let verified = m
+            .files
+            .iter()
+            .try_for_each(|f| verify_file(&root.join(&f.rel_path), f, || Ok(())));
+        let report = Health {
+            files,
+            readiness: if verified.is_ok() {
+                ModelReadiness::Verified
+            } else {
+                ModelReadiness::NotInstalled
+            },
+            error: verified.err().map(|e| e.to_string()),
+        };
+        health.insert(m.id.clone(), report.clone());
+        Ok(report)
+    }
+
+    /// Explicitly exercise the selected model. Normal state queries never load
+    /// ONNX sessions. A failed probe retains only the last successful stage.
+    pub fn check_readiness(&self, id: &str, target: ModelReadiness) -> Result<ModelState> {
+        let _op = self.inner.operations.lock();
+        let model = self.model(id)?;
+        let mut state = self.model_state(model, total_ram_mb());
+        if target <= ModelReadiness::Verified || state.readiness == ModelReadiness::NotInstalled {
+            return Ok(state);
+        }
+        if !state.enabled {
+            state.readiness_error = Some("模型已停用".into());
+            return Ok(state);
+        }
+        let paths = self.paths();
+        let mut last = ModelReadiness::Verified;
+        let result = probe_model(id, &paths, target, &mut last);
+        state.readiness = last;
+        state.readiness_error = result.err().map(|e| e.to_string());
+        state.active = state.readiness_error.is_none();
+        if let Some(report) = self.inner.health.lock().get_mut(id) {
+            report.readiness = last;
+            report.error.clone_from(&state.readiness_error);
+        }
+        Ok(state)
+    }
+
+    fn model_state(&self, model: Model, total: u64) -> ModelState {
+        let installed = self.installed(&model);
+        let bundled = self.bundled(&model);
+        let enabled = self
+            .inner
+            .state
+            .lock()
+            .enabled
+            .get(&model.id)
+            .copied()
+            .unwrap_or(installed || bundled);
+        let root = if installed {
+            Some(&self.inner.root)
+        } else {
+            self.inner.assets.as_ref().filter(|_| bundled)
+        };
+        let (readiness, readiness_error) = match root.map(|p| self.health(&model, p)) {
+            Some(Ok(h)) => (h.readiness, h.error),
+            Some(Err(err)) => (ModelReadiness::NotInstalled, Some(err.to_string())),
+            None => {
+                let partial = model.files.iter().any(|f| {
+                    self.inner.root.join(&f.rel_path).exists()
+                        || self
+                            .inner
+                            .assets
+                            .iter()
+                            .any(|p| p.join(&f.rel_path).exists())
+                });
+                (
+                    ModelReadiness::NotInstalled,
+                    partial.then(|| "模型文件不完整或大小不匹配".into()),
+                )
+            }
+        };
+        ModelState {
+            fit: ram_fit(total, &model).into(),
+            installed,
+            bundled,
+            enabled,
+            active: enabled && readiness >= ModelReadiness::Verified && readiness_error.is_none(),
+            readiness,
+            readiness_error,
+            download: self.inner.progress.lock().get(&model.id).cloned(),
+            model,
+        }
+    }
     pub fn models_state(&self) -> ModelsState {
         let total = total_ram_mb();
         let catalog = self.inner.catalog.read().clone();
-        let s = self.inner.state.lock();
-        let progress = self.inner.progress.lock();
         ModelsState {
             total_ram_mb: total,
             ram_tier: ram_tier(total).into(),
@@ -512,24 +769,7 @@ impl ModelManager {
             models: catalog
                 .models
                 .into_iter()
-                .map(|m| {
-                    let installed = self.installed(&m);
-                    let bundled = self.bundled(&m);
-                    let enabled = s
-                        .enabled
-                        .get(&m.id)
-                        .copied()
-                        .unwrap_or(installed || bundled);
-                    ModelState {
-                        fit: ram_fit(total, &m).into(),
-                        installed,
-                        bundled,
-                        enabled,
-                        active: (installed || bundled) && enabled,
-                        download: progress.get(&m.id).cloned(),
-                        model: m,
-                    }
-                })
+                .map(|m| self.model_state(m, total))
                 .collect(),
         }
     }
@@ -549,10 +789,24 @@ impl ModelManager {
             s.enabled = previous;
             return Err(e);
         }
+        if !enabled {
+            if let Some(report) = self.inner.health.lock().get_mut(id) {
+                if report.readiness >= ModelReadiness::Verified {
+                    report.readiness = ModelReadiness::Verified;
+                    report.error = None;
+                }
+            }
+        }
         Ok(())
     }
     fn disable_peers(&self, model: &Model, state: &mut State) {
         for peer in &self.inner.catalog.read().models {
+            if matches!(
+                (model.id.as_str(), peer.id.as_str()),
+                (VOICE_PREVIEW, VOICE_FINAL) | (VOICE_FINAL, VOICE_PREVIEW)
+            ) {
+                continue;
+            }
             if peer.capability == model.capability && peer.id != model.id {
                 state.enabled.insert(peer.id.clone(), false);
             }
@@ -606,6 +860,7 @@ impl ModelManager {
         s.enabled.remove(id);
         atomic_json(&self.inner.root.join("state.json"), &*s)?;
         self.inner.progress.lock().remove(id);
+        self.inner.health.lock().remove(id);
         Ok(())
     }
     pub fn start_download(
@@ -704,30 +959,7 @@ impl ModelManager {
             let part = tmp.join(format!("{idx}.part"));
             let mut last_error = invalid("无下载地址");
             let mut verified = false;
-            let verify = || -> Result<()> {
-                let mut input = fs::File::open(&part).map_err(io)?;
-                let mut hash = Sha256::new();
-                let mut size = 0;
-                let mut buf = [0u8; 65536];
-                loop {
-                    check()?;
-                    let len = input.read(&mut buf).map_err(io)?;
-                    if len == 0 {
-                        break;
-                    }
-                    size += len as u64;
-                    hash.update(&buf[..len]);
-                }
-                if size != f.size
-                    || !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(&f.sha256)
-                {
-                    return Err(VitralError::Integrity(format!(
-                        "{} 大小或 SHA-256 不匹配",
-                        f.rel_path
-                    )));
-                }
-                Ok(())
-            };
+            let verify = || verify_file(&part, f, check);
             'mirrors: for url in &f.urls {
                 for retry in 0..=3 {
                     check()?;
@@ -999,6 +1231,108 @@ mod tests {
         assert_eq!(ram_fit(4096, m), "recommended");
         assert_eq!(ram_fit(2048, m), "compatible");
         assert_eq!(ram_fit(2047, m), "exceeds_ram");
+    }
+    #[test]
+    fn voice_roles_coexist_on_enable_and_download() {
+        let t = Temp::new();
+        let bytes = b"model".to_vec();
+        let (url, server) = serve(bytes.clone(), 1);
+        let mut catalog = fixture(
+            vec![url],
+            &format!("{:x}", Sha256::digest(&bytes)),
+            bytes.len() as u64,
+        );
+        catalog.models[0].id = VOICE_FINAL.into();
+        catalog.models[0].capability = "voice".into();
+        let mut preview = catalog.models[0].clone();
+        preview.id = VOICE_PREVIEW.into();
+        preview.files[0].rel_path = "preview.bin".into();
+        catalog.models.push(preview);
+        let manager = manager(&t, &catalog);
+        fs::create_dir_all(&manager.inner.root).unwrap();
+        fs::write(manager.inner.root.join("preview.bin"), bytes).unwrap();
+        manager.set_enabled(VOICE_PREVIEW, true).unwrap();
+        manager
+            .start_download(VOICE_FINAL, &OfflineGuard::new(false), || Ok(()))
+            .unwrap();
+        assert_eq!(wait(&manager, VOICE_FINAL).status, "completed");
+        server.join().unwrap();
+        for id in [VOICE_PREVIEW, VOICE_FINAL] {
+            manager.set_enabled(id, true).unwrap();
+            assert!(manager
+                .models_state()
+                .models
+                .iter()
+                .all(|s| s.active && s.readiness == ModelReadiness::Verified));
+        }
+        manager.set_enabled(VOICE_PREVIEW, false).unwrap();
+        assert!(manager.models_state().models[0].active);
+        assert!(!manager.models_state().models[1].active);
+    }
+
+    #[test]
+    fn readiness_rejects_same_size_corruption_and_records_probe_errors() {
+        let t = Temp::new();
+        let catalog = fixture(
+            vec!["https://example.org".into()],
+            &format!("{:x}", Sha256::digest(b"good")),
+            4,
+        );
+        let m = manager(&t, &catalog);
+        let path = m.inner.root.join("test/model.bin");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        assert_eq!(
+            m.models_state().models[0].readiness,
+            ModelReadiness::NotInstalled
+        );
+        fs::write(&path, "evil").unwrap();
+        let bad = &m.models_state().models[0];
+        assert!(bad.installed && !bad.active);
+        assert!(bad.readiness_error.as_deref().unwrap().contains("SHA-256"));
+        fs::write(&path, "good").unwrap();
+        let m = manager(&t, &catalog);
+        let checked = m
+            .check_readiness("test-model", ModelReadiness::Warmed)
+            .unwrap();
+        assert_eq!(checked.readiness, ModelReadiness::Verified);
+        assert!(!checked.active);
+        assert!(checked.readiness_error.is_some());
+        assert_eq!(
+            m.models_state().models[0].readiness_error,
+            checked.readiness_error
+        );
+        for (stage, expected) in [
+            (ModelReadiness::NotInstalled, "not_installed"),
+            (ModelReadiness::Verified, "verified"),
+            (ModelReadiness::Loadable, "loadable"),
+            (ModelReadiness::SelfChecked, "self_checked"),
+            (ModelReadiness::Warmed, "warmed"),
+        ] {
+            assert_eq!(serde_json::to_value(stage).unwrap(), expected);
+        }
+    }
+
+    #[cfg(all(feature = "native-onnx", target_os = "linux"))]
+    #[test]
+    fn check_readiness_runs_a_bundled_model_and_resets_on_disable() {
+        let t = Temp::new();
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let m = ModelManager::new(&t.config(), Some(&assets)).unwrap();
+        let id = "handwriting-cnn";
+        for stage in [
+            ModelReadiness::Verified,
+            ModelReadiness::Loadable,
+            ModelReadiness::SelfChecked,
+            ModelReadiness::Warmed,
+        ] {
+            let state = m.check_readiness(id, stage).unwrap();
+            assert_eq!(state.readiness, stage, "{:?}", state.readiness_error);
+            assert!(state.active && state.readiness_error.is_none());
+        }
+        m.set_enabled(id, false).unwrap();
+        let state = m.check_readiness(id, ModelReadiness::Warmed).unwrap();
+        assert_eq!(state.readiness, ModelReadiness::Verified);
+        assert!(!state.active && state.readiness_error.is_some());
     }
     #[test]
     fn qwen_catalog_ram_and_complete_paths() {
@@ -1674,7 +2008,11 @@ mod tests {
             fs::write(assets.join("handwriting").join(f), b"[]").unwrap();
         }
         let core = crate::VitralCore::init(&serde_json::to_string(&cfg).unwrap()).unwrap();
-        assert!(core.models_state().models[1].active);
+        let report = &core.models_state().models[1];
+        assert!(report.enabled && report.bundled);
+        assert!(!report.active);
+        assert_eq!(report.readiness, ModelReadiness::NotInstalled);
+        assert!(report.readiness_error.is_some());
         let before =
             crate::hw::onnx_models::HwOnnxBundle::load_paths(&core.input.lock().engine.model_paths);
         core.models_set_enabled("handwriting-cnn", false).unwrap();

@@ -21,7 +21,7 @@ from vitral_e2e.tokens import (
     assert_prototype_reconciled_values,
 )
 
-# All 41 frozen C-ABI symbols declared in crates/vitral-ffi/include/vitral_core.h
+# All 43 frozen C-ABI symbols declared in crates/vitral-ffi/include/vitral_core.h
 EXPECTED_FFI_SYMBOLS: tuple[str, ...] = (
     "vitral_abi_version",
     "vitral_init",
@@ -35,6 +35,7 @@ EXPECTED_FFI_SYMBOLS: tuple[str, ...] = (
     "vitral_free_result",
     "vitral_on_app_focus",
     "vitral_process_key",
+    "vitral_process_text_char",
     "vitral_process_touch_key",
     "vitral_select_candidate",
     "vitral_pin_candidate",
@@ -60,13 +61,14 @@ EXPECTED_FFI_SYMBOLS: tuple[str, ...] = (
     "vitral_relay_poll_inbox",
     "vitral_relay_cleanup_orphans",
     "vitral_voice_start",
+    "vitral_voice_cancel",
     "vitral_voice_push_pcm",
     "vitral_voice_stop",
     "vitral_ai_inline",
     "vitral_restore_from_koofr",
 )
 
-# All 39 camelCase JNI entrypoints declared in crates/vitral-jni/src/lib.rs
+# All 43 camelCase JNI entrypoints declared in crates/vitral-jni/src/lib.rs
 EXPECTED_JNI_METHODS: tuple[str, ...] = (
     "abiVersion",
     "nativeInit",
@@ -78,6 +80,8 @@ EXPECTED_JNI_METHODS: tuple[str, ...] = (
     "reloadAssets",
     "onAppFocus",
     "processKey",
+    "processTextChar",
+    "processBatchSyllables",
     "processTouchKey",
     "selectCandidate",
     "pinCandidate",
@@ -103,7 +107,9 @@ EXPECTED_JNI_METHODS: tuple[str, ...] = (
     "relayPollInbox",
     "relayCleanupOrphans",
     "voiceStart",
+    "voiceCancel",
     "voicePushPcm",
+    "voicePushPcmWithRms",
     "voiceStop",
     "aiInline",
     "restoreFromKoofr",
@@ -565,7 +571,7 @@ def test_f04_ffi_header_declares_frozen_abi_v1_symbols(vitral_target: VitralTarg
     m = re.search(r'extern "C" \{(.*?)#ifdef __cplusplus', header, re.S)
     assert m is not None, 'extern "C" block missing in vitral_core.h'
     declared = re.findall(r"\b(vitral_\w+)\s*\(", m.group(1))
-    assert len(declared) == len(EXPECTED_FFI_SYMBOLS) == 41
+    assert len(declared) == len(EXPECTED_FFI_SYMBOLS) == 43
     assert set(declared) == set(EXPECTED_FFI_SYMBOLS)
 
 
@@ -686,7 +692,7 @@ def test_f04_jni_exports_all_38_camelcase_methods_and_v1_2_hooks(
         r'pub extern "system" fn (Java_dev_vitral_ime_core_VitralNative_\w+)',
         text,
     )
-    assert len(found_syms) == 39, f"Expected 39 JNI exports, found {len(found_syms)}"
+    assert len(found_syms) == 43, f"Expected 43 JNI exports, found {len(found_syms)}"
     assert all("_1" not in sym for sym in found_syms), (
         f"Underscore-mangled JNI symbol detected: {[s for s in found_syms if '_1' in s]}"
     )

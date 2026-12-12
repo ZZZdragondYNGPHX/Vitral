@@ -12,8 +12,9 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct QuanpinCandidate {
+    pub(crate) scoped_sources: Vec<crate::memory::TermSourceRef>,
     pub text: String,
     pub score: f64,
     // Whole-word history helps the beam explore, then the reranker applies its own boost.
@@ -72,6 +73,7 @@ impl Reading {
 
 #[derive(Debug, Clone)]
 struct WordEdge<'a> {
+    source: Option<&'a crate::memory::TermSourceRef>,
     start: usize,
     end: usize,
     text: &'a str,
@@ -482,13 +484,12 @@ fn build_xiaohe_syllable_paths(raw_input: &str) -> SyllableDag {
         } else {
             // Trailing single keystroke (incomplete 2nd key of Xiaohe pair)
             let prefix = &letters[i..i + 1];
-            let mut matches: Vec<_> = rev
-                .iter()
-                .filter(|(code, _)| code.starts_with(prefix))
-                .filter_map(|(code, syls)| syls.first().map(|&syl| (code, syl)))
-                .collect();
-            matches.sort_by(|a, b| a.0.cmp(b.0));
-            for (_, syllable) in matches.into_iter().take(6) {
+            // Retain all finals until the dictionary and grammar can score them.
+            let mut matches: Vec<_> = rev.iter().filter(|(code, _)| code.starts_with(prefix))
+                .flat_map(|(_, syllables)| syllables.iter().copied()).collect();
+            matches.sort_unstable();
+            matches.dedup();
+            for syllable in matches {
                 syl_edges[i].push((i + 1, Cow::Borrowed(syllable), 4.0, 0));
             }
             if syl_edges[i].is_empty() {
@@ -504,6 +505,32 @@ fn build_xiaohe_syllable_paths(raw_input: &str) -> SyllableDag {
         edges: syl_edges,
         barriers: Vec::new(),
         exact_end,
+    }
+}
+
+/// A one-key edge moves from the even to the odd pair alignment. Only
+/// complete pairs follow it, so one path can recover at most one omission.
+fn add_xiaohe_missing_key_paths(dag: &mut SyllableDag, code: &str, level: TypoCorrectionLevel) {
+    if !matches!(level, TypoCorrectionLevel::Standard | TypoCorrectionLevel::Aggressive)
+        || !(5..=48).contains(&dag.len) || dag.len % 2 == 0
+        || !code.bytes().all(|b| b.is_ascii_lowercase())
+    {
+        return;
+    }
+    let rev = xiaohe_reverse_map();
+    for start in (1..dag.len).step_by(2).rev() {
+        let Some(syllables) = rev.get(&code[start..start + 2]) else { break };
+        for &syllable in syllables {
+            dag.edges[start].push((start + 2, Cow::Borrowed(syllable), 0.0, 0));
+        }
+        let key = code.as_bytes()[start - 1];
+        let mut choices: Vec<_> = rev.iter().filter(|(pair, _)| pair.as_bytes().contains(&key))
+            .flat_map(|(_, syllables)| syllables.iter().copied()).collect();
+        choices.sort_unstable();
+        choices.dedup();
+        for syllable in choices {
+            dag.edges[start - 1].push((start, Cow::Borrowed(syllable), 8.0, 0));
+        }
     }
 }
 
@@ -709,6 +736,13 @@ fn join_ascii<'a>(buffer: &'a mut [u8], left: &str, right: &str) -> &'a str {
     std::str::from_utf8(&buffer[..end]).expect("ASCII syllable")
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct DecodeContext<'a> {
+    pub left: &'a str,
+    pub right: &'a str,
+    pub terms: &'a [(String, String, f64, crate::memory::TermSourceRef)],
+}
+
 /// Long-Context Quanpin Decoder (`F06`):
 /// Character-Offset Syllable DAG + Joint Lattice Score ($\log P_{uni} + GramScore + Frecency - \gamma_{seg} - \beta_{split}$)
 /// + Pruned Viterbi Forward Beam + Top-K N-Best Extraction.
@@ -765,7 +799,7 @@ pub(super) fn decode_quanpin_context(
 ) -> Vec<QuanpinCandidate> {
     decode_quanpin_with_touch(
         raw_input, corpus, gram, imported, retention, top_k, fuzzy, syllable_split,
-        left_context, correction_level, None,
+        DecodeContext { left: left_context, ..Default::default() }, correction_level, None,
     )
 }
 
@@ -779,7 +813,7 @@ pub(super) fn decode_quanpin_with_touch(
     top_k: usize,
     fuzzy: FuzzyPairs,
     syllable_split: bool,
-    left_context: &str,
+    context: DecodeContext<'_>,
     correction_level: TypoCorrectionLevel,
     touch_hints: Option<&[TouchKeyHint]>,
 ) -> Vec<QuanpinCandidate> {
@@ -804,7 +838,7 @@ pub(super) fn decode_quanpin_with_touch(
         imported,
         retention,
         DecodeTarget::WithPrefixes(top_k.max(1), protected_input),
-        left_context,
+        context,
         &mut incoming,
     );
     let compact: String = raw_input
@@ -829,6 +863,7 @@ pub(super) fn decode_quanpin_with_touch(
                 continue;
             };
             candidates.push(QuanpinCandidate {
+                scoped_sources: vec![],
                 text: word.to_owned(),
                 score,
                 full_span_frecency_bonus: 0.0,
@@ -843,7 +878,7 @@ pub(super) fn decode_quanpin_with_touch(
     }
     append_corrections(
         &mut candidates, &dag, raw_input, false, syllable_split, corpus, gram, imported,
-        retention, left_context, correction_level, exact, &mut incoming,
+        retention, context, correction_level, exact, &mut incoming,
     );
     if syllable_split {
         let forced_full_split = canonical_syllable_set().contains(compact.as_str())
@@ -893,8 +928,8 @@ pub(super) fn decode_xiaohe_context(
     correction_level: TypoCorrectionLevel,
 ) -> Vec<QuanpinCandidate> {
     decode_xiaohe_with_touch(
-        raw_input, corpus, gram, imported, retention, top_k, fuzzy, left_context,
-        correction_level, None,
+        raw_input, corpus, gram, imported, retention, top_k, fuzzy,
+        DecodeContext { left: left_context, ..Default::default() }, correction_level, None,
     )
 }
 
@@ -907,7 +942,7 @@ pub(super) fn decode_xiaohe_with_touch(
     retention: Option<&RetentionEngine>,
     top_k: usize,
     fuzzy: FuzzyPairs,
-    left_context: &str,
+    context: DecodeContext<'_>,
     correction_level: TypoCorrectionLevel,
     touch_hints: Option<&[TouchKeyHint]>,
 ) -> Vec<QuanpinCandidate> {
@@ -919,6 +954,7 @@ pub(super) fn decode_xiaohe_with_touch(
     let exact = add_touch_syllables(
         &mut dag, raw_input, touch_hints, correction_level, true, false,
     ).then(|| exact_word_match(raw_input, true, corpus, imported, retention));
+    add_xiaohe_missing_key_paths(&mut dag, raw_input, correction_level);
     let protected_input = exact.filter(ExactWordMatch::protects_spatial).map(|_| raw_input);
     let mut incoming = Vec::new();
     let mut candidates = decode_from_syllable_dag(
@@ -930,12 +966,12 @@ pub(super) fn decode_xiaohe_with_touch(
         imported,
         retention,
         DecodeTarget::WithPrefixes(top_k.max(1), protected_input),
-        left_context,
+        context,
         &mut incoming,
     );
     append_corrections(
         &mut candidates, &dag, raw_input, true, false, corpus, gram, imported,
-        retention, left_context, correction_level, exact, &mut incoming,
+        retention, context, correction_level, exact, &mut incoming,
     );
     for candidate in &mut candidates {
         candidate.consumed_len = raw_offset(raw_input, candidate.consumed_len);
@@ -987,7 +1023,7 @@ fn decode_from_syllable_dag(
     imported: Option<&ImportedLexiconIndex>,
     retention: Option<&RetentionEngine>,
     target: DecodeTarget<'_>,
-    left_context: &str,
+    context: DecodeContext<'_>,
     incoming: &mut Vec<Vec<BeamStep>>,
 ) -> Vec<QuanpinCandidate> {
     let (top_k, protected_input) = match target {
@@ -1019,6 +1055,7 @@ fn decode_from_syllable_dag(
     let imported = imported.filter(|index| !index.is_empty());
     let imported_chars = imported.map_or(0, ImportedLexiconIndex::max_hotword_chars);
     let max_word_syls = imported_chars
+        .max(context.terms.iter().map(|(word, _, _, _)| word.chars().count()).max().unwrap_or(0))
         .max(retention.map_or(0, |r| r.max_user_phrase_syllables()))
         .clamp(6, MAX_WORD_SYLLABLES);
     let mut word_edges: Vec<Vec<WordEdge>> = vec![Vec::new(); n];
@@ -1078,6 +1115,24 @@ fn decode_from_syllable_dag(
                 };
                 let mut added_for_span = 0usize;
 
+                if !context.terms.is_empty() && spatial_edits == 0 && cur_pen < 1.0 {
+                    compact.clear();
+                    compact.extend(cur_syls.iter().copied());
+                    for (text, reading, boost, source) in context.terms {
+                        if reading != &compact || retention.is_some_and(|r| r.erased_words.contains(text)) {
+                            continue;
+                        }
+                        edges_from_start.push(WordEdge {
+                            source: Some(source),
+                            start, end: cur_pos, text, reading: path_reading(&mut readings),
+                            lex_score: 12.0 + 6.0 * (len - 1) as f64 + boost,
+                            split_penalty: cur_pen + cur_zero_pen,
+                            zero_split_penalty: cur_zero_pen, is_imported: true, spatial_edits,
+                        });
+                        added_for_span += 1;
+                    }
+                }
+
                 // Imported hotwords first (highest priority boost + full multi-char length bonus)
                 if let Some(imp) = imported {
                     compact.clear();
@@ -1100,6 +1155,7 @@ fn decode_from_syllable_dag(
                             + 10.0
                             + ((w_chars.saturating_sub(1)) as f64) * 7.5;
                         edges_from_start.push(WordEdge {
+                            source: None,
                             start,
                             end: cur_pos,
                             text: &e.text,
@@ -1154,6 +1210,7 @@ fn decode_from_syllable_dag(
                                 raw_ln + ((w_chars - 1) as f64) * 6.0
                             };
                             edges_from_start.push(WordEdge {
+                                source: None,
                                 start,
                                 end: cur_pos,
                                 text: word,
@@ -1218,6 +1275,7 @@ fn decode_from_syllable_dag(
                                 Reading::store(&mut readings, reading.split_whitespace())
                             });
                             edges_from_start.push(WordEdge {
+                                source: None,
                                 start,
                                 end: cur_pos,
                                 text: word,
@@ -1254,6 +1312,7 @@ fn decode_from_syllable_dag(
                             0.5_f64.powf(age_sec / retention.half_life_sec.max(1.0))
                         };
                         edges_from_start.push(WordEdge {
+                            source: None,
                             start,
                             end: cur_pos,
                             text: &phrase.word,
@@ -1279,6 +1338,7 @@ fn decode_from_syllable_dag(
                         .find(|(w, _)| !retention.is_some_and(|r| r.erased_words.contains(*w)))
                     {
                         edges_from_start.push(WordEdge {
+                            source: None,
                             start,
                             end: cur_pos,
                             text: word,
@@ -1293,6 +1353,7 @@ fn decode_from_syllable_dag(
                     }
                     if added_for_span == 0 {
                         edges_from_start.push(WordEdge {
+                            source: None,
                             start,
                             end: cur_pos,
                             text: prefix,
@@ -1473,7 +1534,7 @@ fn decode_from_syllable_dag(
                 for ch in paths
                     .reverse_edges(state.step)
                     .flat_map(|edge| edge.text.chars().rev())
-                    .chain(left_context.chars().rev())
+                    .chain(context.left.chars().rev())
                     .take(4)
                 {
                     len += 1;
@@ -1537,6 +1598,16 @@ fn decode_from_syllable_dag(
                     0.0
                 }
             });
+            let right_bonus = if edge.end == n && !context.right.is_empty() {
+                gram.map_or(0.0, |g| {
+                    context.right.char_indices().map(|(i, ch)| &context.right[..i + ch.len_utf8()])
+                        .filter_map(|after| {
+                            let score = g.lookup(edge.text, after)?;
+                            let len = word_chars + after.chars().count();
+                            Some((score - 11.2 - 2.8 * len.saturating_sub(2) as f64 + 1.5).clamp(0.0, 6.0))
+                        }).fold(0.0, f64::max)
+                })
+            } else { 0.0 };
             let edge_first_syl = edge.reading.syllables(&readings)[0];
             let boundary_unbarred =
                 zero_split_penalty > 0.0 && barrier_at.is_some_and(|b| !b[edge.start]);
@@ -1606,7 +1677,7 @@ fn decode_from_syllable_dag(
                     0.0
                 };
                 let step_score =
-                    edge.lex_score + gram_score + frecency_bonus + contextual_split_bonus
+                    edge.lex_score + gram_score + right_bonus + frecency_bonus + contextual_split_bonus
                         - GAMMA_SEG
                         - edge.split_penalty
                         - cross_zero_pen;
@@ -1688,6 +1759,7 @@ fn decode_from_syllable_dag(
             if !seen_texts.contains(edge.text) {
                 seen_texts.insert(edge.text.to_owned());
                 out.push(QuanpinCandidate {
+                    scoped_sources: edge.source.cloned().into_iter().collect(),
                     text: edge.text.to_owned(),
                     score: edge.lex_score - GAMMA_SEG - edge.split_penalty,
                     full_span_frecency_bonus: 0.0,
@@ -1753,6 +1825,7 @@ fn decode_from_syllable_dag(
         }
         if seen_texts.insert(word.to_owned()) {
             out.push(QuanpinCandidate {
+                scoped_sources: vec![],
                 text: word.to_owned(),
                 score: if zero_split {
                     (floor + raw_ln - max_raw_ln - BETA_ZERO_SPLIT).min(zero_floor)
@@ -1909,6 +1982,7 @@ fn decode_from_syllable_dag(
         {
             seen_texts.insert(edge.text.to_owned());
             out.push(QuanpinCandidate {
+                scoped_sources: edge.source.cloned().into_iter().collect(),
                 text: edge.text.to_owned(),
                 score: edge.lex_score - edge.split_penalty
                     - if edge.reading.len > 1 { GAMMA_SEG } else { 0.0 },
@@ -1949,6 +2023,7 @@ fn decode_from_syllable_dag(
         {
             if seen_texts.insert(word.to_owned()) {
                 out.push(QuanpinCandidate {
+                    scoped_sources: vec![],
                     text: word.to_owned(),
                     score: floor + (weight as f64 + 1.0).ln() - max_raw_ln,
                     full_span_frecency_bonus: 0.0,
@@ -2070,6 +2145,7 @@ fn beam_candidate<'a>(
     let text = std::mem::take(text);
     seen_texts.insert(text.clone());
     Some(QuanpinCandidate {
+        scoped_sources: reverse_edges.iter().filter_map(|e| e.source.cloned()).collect(),
         text,
         score: step.score,
         full_span_frecency_bonus: 0.0,
@@ -2234,10 +2310,16 @@ pub(super) fn exact_word_match(
     retention: Option<&RetentionEngine>,
 ) -> ExactWordMatch {
     let mut exact = ExactWordMatch::default();
+    let now = RetentionEngine::now_epoch_ms();
     visit_exact_words(code, flypy, corpus, imported, retention, |word, _, weight, count| {
-        exact.weight = exact.weight.max(weight).max(1 + u64::from(count));
-        exact.personal |= count >= 3 || retention.is_some_and(|r| {
-            r.pinned_words.contains(word) || r.frecency.get(word).is_some_and(|&score| score >= 3.0)
+        let effective = retention.and_then(|r| {
+            let phrase = r.user_phrases.get(word)?;
+            let age = if phrase.updated_ms == 0 { 0 } else { now.saturating_sub(phrase.updated_ms) };
+            Some(f64::from(count) * (-r.lambda() * age as f64 / 1000.0).exp())
+        }).unwrap_or_default();
+        exact.weight = exact.weight.max(weight).max(1 + effective as u64);
+        exact.personal |= effective >= 3.0 || retention.is_some_and(|r| {
+            r.pinned_words.contains(word) || r.decayed_score_at(word, now) >= 3.0
         });
     });
     exact
@@ -2254,7 +2336,7 @@ fn append_corrections(
     gram: Option<&RimeGramDb>,
     imported: Option<&ImportedLexiconIndex>,
     retention: Option<&RetentionEngine>,
-    left_context: &str,
+    context: DecodeContext<'_>,
     level: TypoCorrectionLevel,
     exact: Option<ExactWordMatch>,
     incoming: &mut Vec<Vec<BeamStep>>,
@@ -2294,7 +2376,7 @@ fn append_corrections(
     {
         let recovered = decode_from_syllable_dag(
             &edit.dag, !flypy, syllable_split, corpus, gram, imported, retention,
-            DecodeTarget::Correction, left_context, incoming,
+            DecodeTarget::Correction, context, incoming,
         );
         for mut candidate in recovered {
             if candidate.consumed_len != edit.dag.len
@@ -2503,6 +2585,7 @@ pub(super) fn append_initial_choices(
     }
     candidates.extend(choices.into_iter().map(|(word, (weight, syllable))| {
         QuanpinCandidate {
+            scoped_sources: vec![],
             text: word.to_owned(),
             score: (weight as f64).ln_1p() * 0.72 - INITIAL_PENALTY,
             full_span_frecency_bonus: 0.0,
@@ -2723,7 +2806,7 @@ fn ranked_correction_codes(code: &str, flypy: bool, length_edits: bool) -> Vec<(
     ranked
 }
 
-fn legal_quanpin(text: &str) -> bool {
+pub(super) fn legal_quanpin(text: &str) -> bool {
     let mut normalized = [0; 49];
     let mut code = text;
     if text.as_bytes().contains(&b'v') {
@@ -2799,7 +2882,7 @@ mod regression_tests {
             ("woyaoquka", "我要去", "wo yao qu", 7),
         ] {
             let candidates = decode_quanpin_with_touch(
-                code, &corpus, None, Some(&imported), None, 40, FuzzyPairs::NONE, false, "",
+                code, &corpus, None, Some(&imported), None, 40, FuzzyPairs::NONE, false, DecodeContext::default(),
                 TypoCorrectionLevel::Standard, None,
             );
             assert!(candidates.iter().any(|c| c.text == word && c.consumed_len == end
@@ -2834,7 +2917,7 @@ mod regression_tests {
             .collect();
         for level in [TypoCorrectionLevel::Standard, TypoCorrectionLevel::Aggressive] {
             let candidates = decode_quanpin_with_touch(
-                "aishi", &corpus, None, None, None, 40, FuzzyPairs::NONE, false, "", level, Some(&hints),
+                "aishi", &corpus, None, None, None, 40, FuzzyPairs::NONE, false, DecodeContext::default(), level, Some(&hints),
             );
             assert_eq!(candidates[0].text, "碍事", "{candidates:?}");
             assert!(candidates.iter().all(|c| !matches!(c.text.as_str(), "起诉" | "爱啊" | "唉阿姨")), "{candidates:?}");
@@ -2862,7 +2945,7 @@ mod regression_tests {
                 TouchKeyHint::new(primary, [Some(SpatialAlt { ch, penalty: 1.0 }), None])
             }).collect();
             let candidates = decode_quanpin_with_touch(
-                code, &corpus, None, None, None, 40, FuzzyPairs::ALL, false, "",
+                code, &corpus, None, None, None, 40, FuzzyPairs::ALL, false, DecodeContext::default(),
                 TypoCorrectionLevel::Standard, Some(&hints),
             );
             let exact_floor = candidates.iter().filter(|c| {
@@ -2905,7 +2988,7 @@ mod regression_tests {
         let corpus = RimeDictCorpus::load_or_fallback(None);
         let candidates = decode_from_syllable_dag(
             &dag, true, false, &corpus, None, None, None,
-            DecodeTarget::WithPrefixes(40, None), "", &mut Vec::new(),
+            DecodeTarget::WithPrefixes(40, None), DecodeContext::default(), &mut Vec::new(),
         );
         assert!(candidates.iter().any(|c| c.spatial_edits == 2));
         assert!(candidates.iter().all(|c| c.spatial_edits <= 2 && c.syllables != ["ni", "hao", "si"]));
@@ -2925,6 +3008,7 @@ mod regression_tests {
     fn score_cap_only_removes_the_bonus_that_survives() {
         for cap in [12.0_f64, 9.0, 7.0] {
             let mut candidate = QuanpinCandidate {
+                scoped_sources: vec![],
                 text: "泥".into(),
                 score: 11.0,
                 full_span_frecency_bonus: 3.0,
@@ -3028,24 +3112,40 @@ mod regression_tests {
     }
 
     #[test]
-    fn xiaohe_odd_key_completions_follow_stable_code_order() {
-        // ba, bb, bc, bd, bf, bg are the first six b-prefixed codes.
-        let expected = vec![
-            (3, Cow::Borrowed("ba"), 4.0, 0),
-            (3, Cow::Borrowed("bin"), 4.0, 0),
-            (3, Cow::Borrowed("bao"), 4.0, 0),
-            (3, Cow::Borrowed("bai"), 4.0, 0),
-            (3, Cow::Borrowed("ben"), 4.0, 0),
-            (3, Cow::Borrowed("beng"), 4.0, 0),
-        ];
-        assert_eq!(build_xiaohe_syllable_paths("nib").edges[2], expected);
-        assert_eq!(
-            build_xiaohe_syllable_paths("b").edges[0],
-            expected
-                .iter()
-                .map(|(_, syl, p, edits)| (1, syl.clone(), *p, *edits))
-                .collect::<Vec<_>>()
-        );
+    fn xiaohe_odd_key_completions_rank_all_finals() {
+        let assets = crate::imp::polyphone::default_assets_dir_candidates().unwrap();
+        let corpus = RimeDictCorpus::load_or_fallback(Some(&assets));
+        for code in ["b", "nib"] {
+            let dag = build_xiaohe_syllable_paths(code);
+            let tail = dag.edges.last().unwrap();
+            assert!(tail.len() > 6);
+            assert!(tail.iter().any(|(_, s, _, _)| s == "bu"));
+        }
+        let choices = decode_xiaohe_long_context("b", &corpus, None, None, None, 40);
+        assert!(choices.iter().take(6).any(|c| c.text == "不"), "{choices:?}");
+    }
+
+    #[test]
+    fn xiaohe_missing_key_recovers_multiple_word_edges() {
+        let corpus = RimeDictCorpus::load_or_fallback(None);
+        let raw = crate::imp::xiaohe::pinyin_phrase_to_xiaohe("wo yao da ka");
+        for index in [2, 3, 4, 5] {
+            let mut code = raw.clone();
+            code.remove(index);
+            let choices = decode_xiaohe_long_context(&code, &corpus, None, None, None, 40);
+            assert!(choices.iter().any(|c| c.text == "我要打卡" && c.consumed_len == code.len()
+                && c.segments.len() > 1), "{code}: {:?}", choices.iter().take(10).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn stale_frecency_does_not_protect_exact_readings() {
+        let corpus = RimeDictCorpus::load_or_fallback(None);
+        let mut retention = RetentionEngine::with_half_life(1.0);
+        retention.record_selection_at("你好", 1, 100.0);
+        assert!(!exact_word_match("nihao", false, &corpus, None, Some(&retention)).personal);
+        retention.pin_word("你好");
+        assert!(exact_word_match("nihao", false, &corpus, None, Some(&retention)).personal);
     }
 
     #[test]
@@ -3068,8 +3168,7 @@ mod regression_tests {
                     None,
                     None,
                     Some(&retention),
-                    DecodeTarget::WithPrefixes(5, None),
-                    "",
+                    DecodeTarget::WithPrefixes(5, None), DecodeContext::default(),
                     &mut Vec::new(),
                 );
                 assert_eq!(
@@ -3150,8 +3249,7 @@ mod regression_tests {
             None,
             10,
             FuzzyPairs::NONE,
-            false,
-            "",
+            false, DecodeContext::default(),
             TypoCorrectionLevel::Standard,
             Some(&hints),
         );

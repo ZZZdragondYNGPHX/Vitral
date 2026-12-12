@@ -187,15 +187,26 @@ class ClipboardPanelStateTest {
         assertTrue(preview.length <= 101)
         assertTrue(preview.endsWith("…"))
 
-        val segs = tokenizeClipboardSegments("快递单号 SF1234567890 链接 https://vitral.dev/a")
+        val segs = clipboardFragments("快递单号 SF1234567890 链接 https://vitral.dev/a", listOf("SF1234567890", "https://vitral.dev/a"))
         assertTrue("SF1234567890" in segs)
         assertTrue("https://vitral.dev/a" in segs)
         assertTrue("快递单号" in segs)
 
-        val singleAscii = tokenizeClipboardSegments("A 组 7 号")
+        val singleAscii = clipboardFragments("A 组 7 号", emptyList())
         assertTrue("A" in singleAscii)
         assertTrue("7" in singleAscii)
         assertTrue("组" in singleAscii)
         assertTrue("号" in singleAscii)
+    }
+
+    @Test
+    fun coreEntitiesKeepTheirRankingAndChineseIsNeverCutIntoTriples() {
+        val text = "上海市浦东新区世纪大道一号"
+        assertEquals(listOf("123456", text), clipboardFragments(text, listOf("123456", text, "123456")))
+        val ocr = ClipboardItemSnapshot("ocr", "", false, null, kind = "image", ocrText = "检索文字")
+        assertEquals(listOf(ocr), filterClipboardItems(listOf(ocr), "文字"))
+        assertEquals("/tpl ", editQuery("/tpl 😀", "⌫"))
+        assertEquals("=1", editQuery("=1", "⌫-hold-begin"))
+        assertEquals("", editQuery("/ocr", "清空"))
     }
 }

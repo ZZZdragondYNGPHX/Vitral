@@ -35,6 +35,10 @@ object VitralNative {
     @JvmStatic
     external fun processKey(handle: Long, keycode: Int, modifiers: Int, swipeDir: Int): String
 
+    @JvmStatic external fun processTextChar(handle: Long, codepoint: Int, modifiers: Int, swipeDir: Int): String
+
+    @JvmStatic external fun processBatchSyllables(handle: Long, syllablesJson: String): String
+
     @JvmStatic
     external fun processTouchKey(
         handle: Long,
@@ -115,6 +119,10 @@ object VitralNative {
     @JvmStatic external fun voiceStart(handle: Long): Int
 
     @JvmStatic external fun voicePushPcm(handle: Long, pcm: ShortArray, len: Int): Int
+
+    @JvmStatic external fun voicePushPcmWithRms(handle: Long, pcm: ShortArray, len: Int): String
+
+    @JvmStatic external fun voiceCancel(handle: Long): String
 
     @JvmStatic external fun voiceStop(handle: Long): String
 

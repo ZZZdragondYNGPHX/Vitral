@@ -1,6 +1,6 @@
 use crate::error::VitralError;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +182,19 @@ pub(crate) fn validate_timestamp(timestamp_ms: u64) -> Result<(), VitralError> {
     Ok(())
 }
 
+// Allow normal network/clock jitter and the logical +1 ms used by promote().
+const MAX_CLOCK_SKEW_MS: u64 = 5_000;
+
+pub(crate) fn clamp_future_timestamp(entry: &mut ClipboardEntry) -> bool {
+    let now = crate::ret::RetentionEngine::now_epoch_ms();
+    if entry.timestamp_ms > now.saturating_add(MAX_CLOCK_SKEW_MS) {
+        entry.timestamp_ms = now;
+        true
+    } else {
+        false
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardEntry {
     #[serde(default, skip_serializing_if = "ClipboardKind::is_text")]
@@ -238,28 +251,63 @@ pub struct ClipboardState {
 }
 
 /// Entry IDs changed on this device since its last successful WebDAV write.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RingChanges {
     changed: std::collections::BTreeSet<String>,
     removed: std::collections::BTreeSet<String>,
     #[serde(default)]
     fresh_images: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    fresh_text: Option<BTreeSet<String>>,
+    #[serde(default)]
+    pub(crate) deleted_tombstones: BTreeMap<String, u64>,
+}
+
+#[test]
+fn legacy_offline_text_survives_first_merge_but_metadata_edits_do_not_revive_it() {
+    let mut changes: RingChanges = serde_json::from_str(r#"{"changed":["a"],"removed":[]}"#).unwrap();
+    let original = ClipboardEntry { id:"a".into(), content:"offline".into(), ..Default::default() };
+    let local = std::slice::from_ref(&original);
+    assert_eq!(changes.merge(vec![], local, 10, &Default::default()), local);
+    changes.record(local, local);
+    assert_eq!(changes.merge(vec![], local, 10, &Default::default()), local);
+    let mut current = RingChanges::default();
+    let edited = [ClipboardEntry { pinned:true, ..original.clone() }];
+    current.record(local, &edited);
+    assert!(current.merge(vec![], &edited, 10, &Default::default()).is_empty());
+}
+
+impl Default for RingChanges {
+    fn default() -> Self {
+        Self {
+            changed: BTreeSet::new(), removed: BTreeSet::new(), fresh_images: BTreeSet::new(),
+            fresh_text: Some(BTreeSet::new()), deleted_tombstones: BTreeMap::new(),
+        }
+    }
 }
 
 impl RingChanges {
     pub fn record(&mut self, before: &[ClipboardEntry], after: &[ClipboardEntry]) {
+        // Pre-v2 journals only tracked changed IDs. Preserve them through the first merge.
+        let fresh_text = self.fresh_text.get_or_insert_with(|| self.changed.clone());
         for previous in before {
             if !after.iter().any(|e| e.id == previous.id) {
                 self.changed.remove(&previous.id);
                 self.fresh_images.remove(&previous.id);
+                fresh_text.remove(&previous.id);
+                if previous.kind != ClipboardKind::Image {
+                    self.deleted_tombstones.insert(previous.id.clone(), crate::ret::RetentionEngine::now_epoch_ms());
+                }
                 self.removed.insert(previous.id.clone());
             }
         }
         for current in after {
-            if current.kind == ClipboardKind::Image
-                && !before.iter().any(|entry| entry.id == current.id)
-            {
-                self.fresh_images.insert(current.id.clone());
+            if !before.iter().any(|entry| entry.id == current.id) {
+                if current.kind == ClipboardKind::Image {
+                    self.fresh_images.insert(current.id.clone());
+                } else {
+                    fresh_text.insert(current.id.clone());
+                }
             }
             if !before.contains(current) {
                 self.removed.remove(&current.id);
@@ -281,7 +329,7 @@ impl RingChanges {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.changed.is_empty() && self.removed.is_empty()
+        self.changed.is_empty() && self.removed.is_empty() && self.deleted_tombstones.is_empty()
     }
 
     pub fn merge(
@@ -293,9 +341,15 @@ impl RingChanges {
     ) -> Vec<ClipboardEntry> {
         let mut result: Vec<_> = local
             .iter()
-            .filter(|e| self.changed.contains(&e.id))
+            .filter(|e| self.changed.contains(&e.id) && !self.deleted_tombstones.contains_key(&e.id))
             .filter_map(|entry| {
-                if entry.kind != ClipboardKind::Image || fresh_image_ids.contains(&entry.id) {
+                if entry.kind != ClipboardKind::Image {
+                    // Metadata edits and promotions never recreate a missing history ID.
+                    return (self.fresh_text.as_ref().is_none_or(|ids| ids.contains(&entry.id))
+                        || cloud.iter().any(|remote| remote.id == entry.id && remote.kind == entry.kind))
+                        .then(|| entry.clone());
+                }
+                if fresh_image_ids.contains(&entry.id) {
                     return Some(entry.clone());
                 }
                 let mut remote = cloud.iter().find(|remote| remote.id == entry.id)?.clone();
@@ -318,7 +372,8 @@ impl RingChanges {
         result.extend(
             cloud
                 .into_iter()
-                .filter(|e| !self.removed.contains(&e.id) && !self.changed.contains(&e.id)),
+                .filter(|e| !self.removed.contains(&e.id) && !self.changed.contains(&e.id)
+                    && !self.deleted_tombstones.contains_key(&e.id)),
         );
         // OCR is portable metadata keyed by image content. Overlay only onto
         // objects still present remotely; a metadata edit cannot revive a deletion.
@@ -493,6 +548,7 @@ impl ClipboardManager {
     }
 
     pub(crate) fn push_ring_entry(&mut self, mut entry: ClipboardEntry) {
+        clamp_future_timestamp(&mut entry);
         if let Some(media) = &mut entry.media { media.sanitize_sources(); }
         entry.shortcut_code = normalize_shortcut(entry.shortcut_code.as_deref()).ok().flatten();
         if self.ring.iter().any(|e| e.id == entry.id) {
@@ -512,7 +568,10 @@ impl ClipboardManager {
 
     pub fn current(&self) -> &ClipboardCurrent { &self.current }
 
-    pub fn restore_current(&mut self, state: ClipboardCurrent) {
+    pub fn restore_current(&mut self, mut state: ClipboardCurrent) {
+        if let Some(entry) = &mut state.current_copy {
+            clamp_future_timestamp(entry);
+        }
         self.current = state;
         self.refresh_quick_paste();
     }
@@ -523,13 +582,20 @@ impl ClipboardManager {
             self.current.dismissed_copy_id.as_deref() != Some(e.id.as_str())).cloned();
     }
 
+    fn install_current(&mut self, entry: ClipboardEntry) {
+        self.current.current_copy = Some(entry);
+        self.current.dismissed_copy_id = None;
+        self.refresh_quick_paste();
+    }
+
     pub fn observe_current(&mut self, mut entry: ClipboardEntry) -> bool {
+        if clamp_future_timestamp(&mut entry) && self.current.current_copy.is_some() {
+            return false;
+        }
         if let Some(media) = &mut entry.media { media.sanitize_sources(); }
         entry.shortcut_code = normalize_shortcut(entry.shortcut_code.as_deref()).ok().flatten();
         if self.current.current_copy.as_ref().is_none_or(|old| copy_order(&entry) > copy_order(old)) {
-            self.current.current_copy = Some(entry);
-            self.current.dismissed_copy_id = None;
-            self.refresh_quick_paste();
+            self.install_current(entry);
             return true;
         }
         false
@@ -724,7 +790,7 @@ impl ClipboardManager {
             .iter()
             .position(|e| e.id == item_id)
             .expect("existing clipboard entry");
-        let ring_ts = timestamp_ms.max(self.ring[pos].timestamp_ms);
+        let mut ring_ts = timestamp_ms.max(self.ring[pos].timestamp_ms);
         let previous_ts = self
             .current
             .current_copy
@@ -732,8 +798,12 @@ impl ClipboardManager {
             .map_or(0, |entry| entry.timestamp_ms);
         let event_base = ring_ts.max(previous_ts);
         validate_timestamp(event_base)?;
-        let event_ts = event_base + 1;
-        validate_timestamp(event_ts)?;
+        validate_timestamp(event_base + 1)?;
+        let now = crate::ret::RetentionEngine::now_epoch_ms();
+        if ring_ts > now.saturating_add(MAX_CLOCK_SKEW_MS) {
+            ring_ts = now;
+        }
+        let event_ts = ring_ts.max(previous_ts).saturating_add(1);
         let mut entry = self.ring.remove(pos).expect("existing clipboard entry");
         entry.timestamp_ms = ring_ts;
         self.ring.push_front(entry.clone());
@@ -745,10 +815,7 @@ impl ClipboardManager {
             entry.html_content = None;
             entry.content_sha256 = Some(crate::sync::sha256_hex(entry.content.as_bytes()));
         }
-        assert!(
-            self.observe_current(entry.clone()),
-            "promoted copy must advance current"
-        );
+        self.install_current(entry.clone());
         Ok(entry)
     }
 
@@ -914,6 +981,52 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn clipboard_text_deletions_win_over_offline_metadata_edits() {
+        let original = ClipboardEntry {
+            id: "old".into(), content: "original".into(), timestamp_ms: 10, ..Default::default()
+        };
+        let mut offline = original.clone();
+        offline.group = Some("offline".into());
+        offline.pinned = true;
+        offline.timestamp_ms = 123;
+        let before = std::slice::from_ref(&original);
+        let after = std::slice::from_ref(&offline);
+        let mut a = RingChanges::default();
+        a.record(before, &[]);
+        let a = serde_json::from_value::<RingChanges>(serde_json::to_value(a).unwrap()).unwrap();
+        assert!(a.deleted_tombstones.contains_key("old"));
+        assert!(a.merge(after.to_vec(), &[], 10, &Default::default()).is_empty());
+        let mut b = RingChanges::default();
+        b.record(before, after);
+        assert!(b.merge(vec![], after, 10, &Default::default()).is_empty());
+        assert_eq!(b.merge(before.to_vec(), after, 10, &Default::default()), after);
+        let mut fresh = RingChanges::default();
+        fresh.record(&[], before);
+        fresh.record(before, after);
+        assert_eq!(fresh.merge(vec![], after, 10, &Default::default()), after);
+    }
+
+    #[test]
+    fn clipboard_future_clock_cannot_prevent_a_new_local_copy() {
+        let mut manager = ClipboardManager::new(10);
+        let now = crate::ret::RetentionEngine::now_epoch_ms();
+        let drifted = ClipboardEntry {
+            id: "remote".into(), content: "future".into(),
+            timestamp_ms: now + 3_600_000, ..Default::default()
+        };
+        manager.restore_current(ClipboardCurrent {
+            current_copy: Some(drifted.clone()), ..Default::default()
+        });
+        let accepted = manager.current().current_copy.as_ref().unwrap().timestamp_ms;
+        assert!(accepted <= crate::ret::RetentionEngine::now_epoch_ms());
+        manager.push(ClipboardPayload {
+            id: Some("local".into()), content:"new".into(), timestamp_ms:accepted+1, ..Default::default()
+        });
+        assert!(!manager.observe_current(drifted));
+        assert_eq!(manager.current().current_copy.as_ref().unwrap().id, "local");
+    }
+
+    #[test]
     fn clipboard_promoted_synced_image_keeps_order_without_reviving_deletions() {
         let media: ClipboardMedia = serde_json::from_value(json!({
             "sha256":"a".repeat(64),"mime":"image/png","width":1,"height":1,"byte_len":10
@@ -1060,7 +1173,7 @@ mod tests {
         let mut local = original.clone();
         local.media.as_mut().unwrap().ocr_text = Some("recognized".into());
         let mut changes = RingChanges::default();
-        changes.record(&[original.clone()], &[local.clone()]);
+        changes.record(std::slice::from_ref(&original), std::slice::from_ref(&local));
         assert!(changes
             .merge(vec![], &[local.clone()], 10, &Default::default())
             .is_empty());
@@ -1135,7 +1248,7 @@ mod tests {
         local.group = Some("local group".into());
         local.timestamp_ms = 99;
         let mut changes = RingChanges::default();
-        changes.record(&[original.clone()], &[local.clone()]);
+        changes.record(std::slice::from_ref(&original), std::slice::from_ref(&local));
         assert!(changes
             .merge(vec![], &[local.clone()], 10, &Default::default())
             .is_empty());

@@ -32,3 +32,12 @@ add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/themes/Vitral/theme.conf"
     DEPENDS theme.py "${VITRAL_ROOT}/tokens/design-tokens.json")
 add_custom_target(vitral-themes ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/themes/Vitral/theme.conf" "${CMAKE_CURRENT_BINARY_DIR}/themes/Vitral-Light/theme.conf")
 install(DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/themes/" DESTINATION "${FCITX_INSTALL_PKGDATADIR}/themes")
+
+if(BUILD_TESTING)
+    enable_testing()
+    add_executable(vitral-editor-test tests/editor.cpp)
+    target_compile_features(vitral-editor-test PRIVATE cxx_std_20)
+    target_include_directories(vitral-editor-test PRIVATE src)
+    target_link_libraries(vitral-editor-test PRIVATE Fcitx5::Core Qt6::Core)
+    add_test(NAME vitral-editor COMMAND vitral-editor-test)
+endif()

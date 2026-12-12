@@ -151,12 +151,18 @@ class SettingsActivity : ComponentActivity() {
             }
         }
 
+    private var pairingCode by mutableStateOf("")
+    private val scanCode = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == RESULT_OK && !Core.settings(this).optBoolean("pure_offline"))
+            pairingCode = result.data?.getStringExtra("SCAN_RESULT").orEmpty().take(16384)
+    }
     private val recorder = Microphone()
     private var recording by mutableStateOf(false)
     private var devices by mutableStateOf(listOf<JSONObject>())
     private var destination = ""
-    private val received = mutableStateListOf<File>()
-    private var exportItem: File? = null
+    private data class InboxItem(val file: File, val name: String, val transferId: String? = null, val size: Long = file.length())
+    private val received = mutableStateListOf<InboxItem>()
+    private var exportItem: InboxItem? = null
     private val export =
         registerForActivityResult(
             ActivityResultContracts.CreateDocument("application/octet-stream")
@@ -166,11 +172,18 @@ class SettingsActivity : ComponentActivity() {
                 Core.run(
                     this,
                     true,
-                    {
+                    { handle ->
+                        check(file.file.length() == file.size) { "暂存文件大小已变化" }
                         requireNotNull(contentResolver.openOutputStream(uri)).use { out ->
-                            file.inputStream().use { it.copyTo(out) }
+                            file.file.inputStream().use { check(it.copyTo(out) == file.size) { "文件写入不完整" } }
                         }
-                        check(file.delete())
+                        // Never acknowledge a staged transfer before the destination has closed successfully.
+                        if (file.transferId == null) check(file.file.delete())
+                        else {
+                            val args = json("transfer_id" to file.transferId)
+                            val ack = unpack(PlatformCommands.execute(handle, "relay-discard-staged", args.toString()))
+                            check((ack as JSONObject).getBoolean("discarded")) { "已保存，暂存副本未清理" }
+                        }
                     },
                 ) { result ->
                     result
@@ -227,6 +240,187 @@ class SettingsActivity : ComponentActivity() {
             }.getOrDefault(false)
     }
 
+    @Composable
+    private fun ModelReadiness(model: JSONObject, refresh: () -> Unit) {
+        val id = model.getString("id")
+        var checking by remember(id) { mutableStateOf(false) }
+        val role = when {
+            id.startsWith("voice-sensevoice") -> "SenseVoice 预览 · "
+            id.startsWith("voice-qwen3-asr") -> "Qwen3-ASR 定稿 · "
+            else -> ""
+        }
+        val stage = when (model.optString("readiness")) {
+            "verified" -> "已校验"
+            "loadable" -> "可加载"
+            "self_checked" -> "自检通过"
+            "warmed" -> "已预热"
+            else -> "未安装"
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(role + stage, fontSize = 13.sp, modifier = Modifier.weight(1f))
+            GlassButton(if (checking) "自检中…" else "自检并预热", onClick = {
+                checking = true
+                Core.call(this@SettingsActivity, "models-check-readiness",
+                    json("id" to id, "target" to "warmed"), background = true) { result ->
+                    checking = false
+                    result.onFailure { showToast(it.message.orEmpty()) }
+                    refresh()
+                }
+            }, enabled = !checking && model.optBoolean("enabled") && (model.optBoolean("installed") || model.optBoolean("bundled")))
+        }
+        if (!model.isNull("readiness_error")) Text(model.getString("readiness_error"), fontSize = 12.sp)
+    }
+
+    @Composable
+    private fun MemoryPanel(cleared: () -> Unit) {
+        var terms by remember { mutableStateOf(emptyList<JSONObject>()) }
+        var word by remember { mutableStateOf("") }
+        var reading by remember { mutableStateOf("") }
+        var scope by remember { mutableStateOf("global") }
+        var owner by remember { mutableStateOf("") }
+        var editing by remember { mutableStateOf<JSONObject?>(null) }
+        var confirmClear by remember { mutableStateOf(false) }
+        var saving by remember { mutableStateOf(false) }
+        fun refresh() {
+            Core.call(this, "memory-state", background = true) { result ->
+                result.onSuccess {
+                    val all = (it as JSONObject).getJSONObject("terms")
+                    terms = all.keys().asSequence().map(all::getJSONObject)
+                        .filterNot { term -> term.optBoolean("deleted") }.toList()
+                }.onFailure { showToast(it.message.orEmpty()) }
+            }
+        }
+        fun save(command: String, args: JSONObject) {
+            saving = true
+            Core.call(this, command, args, background = true) { result ->
+                saving = false
+                result.onSuccess {
+                    if (command == "personalization-clear") cleared()
+                    word = ""
+                    reading = ""
+                    editing = null
+                    confirmClear = false
+                    refresh()
+                    showToast("个人记忆已更新")
+                }.onFailure { showToast(it.message.orEmpty()) }
+            }
+        }
+        LaunchedEffect(Unit) { refresh() }
+        GlassPanel {
+            GlassSectionHeader("个人记忆", "按全局、应用或项目管理术语")
+            GlassTextField(word, { word = it }, "术语")
+            GlassTextField(reading, { reading = it }, "读音（可选，多个读音用逗号隔开）")
+            if (editing == null) {
+                GlassSegmentedControl(listOf("global" to "全局", "app" to "应用", "project" to "项目"),
+                    scope, { scope = it })
+                if (scope != "global") GlassTextField(owner, { owner = it }, if (scope == "app") "应用包名" else "项目名")
+            }
+            Row {
+                GlassButton(if (editing == null) "添加术语" else "保存修改", onClick = {
+                    val term = editing?.let { JSONObject(it.toString()).apply { remove("updated_at_ms") } }
+                        ?: json("id" to java.util.UUID.randomUUID().toString(),
+                            "scope" to if (scope == "global") scope else json(scope to owner.trim()))
+                    term.put("canonical", word.trim()).put("source", "manual_entry")
+                        .put("readings", JSONArray(reading.split(',', '，').map { it.trim() }.filter { it.isNotEmpty() }))
+                    save("memory-upsert-term", json("term" to term))
+                }, enabled = !saving && word.isNotBlank() && (editing != null || scope == "global" || owner.isNotBlank()))
+                if (editing != null) GlassButton("取消", { editing = null; word = ""; reading = "" })
+            }
+            terms.forEach { term ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    val target = term.optJSONObject("scope")
+                    val location = when {
+                        target == null -> "全局"
+                        target.has("app") -> "应用 · " + target.getString("app")
+                        else -> "项目 · " + target.optString("project")
+                    }
+                    Text(term.getString("canonical") + " · " + location, modifier = Modifier.weight(1f))
+                    GlassButton("编辑", {
+                        editing = term
+                        word = term.getString("canonical")
+                        val readings = term.getJSONArray("readings")
+                        reading = (0 until readings.length()).joinToString(", ") { readings.getString(it) }
+                    }, enabled = !saving)
+                    GlassButton("删除", { save("memory-delete-term", json("id" to term.getString("id"))) },
+                        style = GlassButtonStyle.DangerGhost, enabled = !saving)
+                }
+            }
+            GlassButton(if (confirmClear) "确认清空全部学习习惯和画像" else "清空全部学习习惯", {
+                if (confirmClear) save("personalization-clear", JSONObject()) else confirmClear = true
+            }, style = GlassButtonStyle.DangerGhost, enabled = !saving)
+            if (confirmClear) GlassButton("取消清空", { confirmClear = false })
+        }
+    }
+
+    @Composable
+    private fun ContinuumPanel() {
+        var phone by remember { mutableStateOf("") }
+        var paired by remember { mutableStateOf(emptyList<JSONObject>()) }
+        var candidate by remember { mutableStateOf<ContinuumOffer?>(null) }
+        val focus = androidx.compose.ui.platform.LocalFocusManager.current
+        fun refresh() {
+            Core.call(this, "continuum-state") { result ->
+                result.onSuccess {
+                    val state = it as JSONObject
+                    phone = state.getString("device_id")
+                    val devices = state.getJSONArray("grants")
+                    paired = List(devices.length()) { i -> devices.getJSONObject(i) }.filterNot { it.getBoolean("revoked") }
+                }.onFailure { showToast(it.message.orEmpty()) }
+            }
+        }
+        LaunchedEffect(Unit) { refresh() }
+        DisposableEffect(Unit) { onDispose { pairingCode = "" } }
+        GlassPanel {
+            GlassSectionHeader("协同输到电脑 · Continuum", "在电脑上授权此手机，再导入电脑签发的会话码。确认后从键盘工具栏开始。")
+            androidx.compose.foundation.text.selection.SelectionContainer { Text("本机 ID · $phone", fontSize = 12.sp) }
+            paired.forEach { device ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(device.getString("device_name"), modifier = Modifier.weight(1f))
+                    GlassButton("解除配对", {
+                        val id = device.getString("device_id")
+                        ContinuumOffer.pending?.takeIf { it.computer == id }?.stop()
+                        Core.call(this@SettingsActivity, "continuum-revoke-device", json("device_id" to id)) {
+                            it.onFailure { error -> showToast(error.message.orEmpty()) }
+                            refresh()
+                        }
+                    })
+                }
+            }
+            GlassTextField(pairingCode, { pairingCode = it.take(16384); candidate = null },
+                "一次性会话票据", "粘贴电脑签发的 ticket 或完整 JSON", secret = true)
+            Row {
+                GlassButton("扫码导入", {
+                    val scan = Intent("com.google.zxing.client.android.SCAN").putExtra("SCAN_MODE", "QR_CODE_MODE")
+                    candidate = null
+                    runCatching { scanCode.launch(scan) }.onFailure { showToast("未找到兼容的扫码应用，请输入会话码") }
+                })
+                GlassButton("核对会话码", {
+                    focus.clearFocus()
+                    candidate = ContinuumOffer.parse(pairingCode, phone)
+                    pairingCode = ""
+                    if (candidate == null) showToast("授权无效、已过期或不属于本机")
+                }, enabled = pairingCode.isNotBlank() && phone.isNotEmpty())
+            }
+            candidate?.let { offer ->
+                Text(offer.name + " · " + offer.computer + " · " + continuumModes[offer.capability])
+                Text(offer.baseUrl, fontSize = 12.sp)
+                GlassButton("确认本次协同", {
+                    if (!offer.live) {
+                        showToast("会话已过期")
+                        candidate = null
+                        return@GlassButton
+                    }
+                    if (offer.phone != phone || Core.settings(this@SettingsActivity).optBoolean("pure_offline")) return@GlassButton
+                    ContinuumOffer.pending?.stop()
+                    ContinuumOffer.pending = offer
+                    android.os.Handler(mainLooper).postDelayed({ offer.stop() }, offer.expires - System.currentTimeMillis())
+                    candidate = null
+                    showToast("请在键盘工具中打开「协同输到电脑」")
+                })
+            }
+        }
+    }
+
     private fun safeName(name: String?) =
         name?.substringAfterLast('/')?.takeUnless { it.isBlank() || it == "." || it == ".." }
             ?: "Vitral.bin"
@@ -244,40 +438,36 @@ class SettingsActivity : ComponentActivity() {
 
     private fun readInbox() {
         busy = true
-        Core.run(
-            this,
-            true,
-            { handle ->
-                val response = unpack(VitralNative.relayPollInbox(handle)) as JSONObject
-                val items = response.getJSONArray("received_items")
-                for (i in 0 until items.length()) {
-                    val item = items.getJSONObject(i)
-                    val folder = File(inboxDir, java.util.UUID.randomUUID().toString())
-                    check(folder.mkdirs())
-                    val file =
-                        File(
-                            folder,
-                            safeName(
-                                item.optString("file_name").takeUnless { it == "null" } ?: "文本.txt"
-                            ),
-                        )
-                    val bytes = item.getJSONArray("raw_bytes")
-                    file.outputStream().buffered().use { output ->
-                        for (j in 0 until bytes.length()) output.write(bytes.getInt(j))
-                    }
-                }
-                items.length()
-            },
-        ) { result ->
+        Core.call(this, "relay-poll-staged", background = true) { result ->
             busy = false
             refreshInbox()
-            showToast(result.fold({ "已接收 ${it} 项" }, { it.message.orEmpty() }))
+            result.onSuccess { showToast("已接收 " + (it as JSONObject).getJSONArray("files").length() + " 项") }
+                .onFailure { showToast(it.message.orEmpty()) }
         }
     }
 
     private fun refreshInbox() {
-        received.clear()
-        received.addAll(inboxDir.walkTopDown().filter { it.isFile }.toList())
+        Core.run(this, true, { handle ->
+            val response = unpack(PlatformCommands.execute(handle, "relay-list-staged", "{}")) as JSONObject
+            val items = response.getJSONArray("files")
+            val root = File(noBackupFilesDir, "relay-staged").canonicalFile
+            buildList {
+                // Existing unsaved downloads remain accessible after an upgrade.
+                inboxDir.walkTopDown().filter { it.isFile }.forEach { add(InboxItem(it, it.name)) }
+                for (i in 0 until items.length()) {
+                    val item = items.getJSONObject(i)
+                    val file = File(item.getString("local_path")).canonicalFile
+                    check(file.parentFile == root && file.isFile) { "暂存文件不可用" }
+                    add(InboxItem(file, safeName(item.getString("file_name")), item.getString("transfer_id"),
+                        item.getLong("size_bytes")))
+                }
+            }
+        }) { result ->
+            result.onSuccess { files ->
+                received.clear()
+                received.addAll((files as List<*>).filterIsInstance<InboxItem>())
+            }.onFailure { showToast(it.message.orEmpty()) }
+        }
     }
 
     override fun onResume() {
@@ -315,44 +505,6 @@ class SettingsActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        if (intent.action == ACTION_CLIPBOARD_SEARCH) {
-            val prefs = getSharedPreferences("vitral", 0)
-            val field = android.widget.EditText(this).apply {
-                hint = "内容、文件名或图片文字"
-                setSingleLine(true)
-                setText(prefs.getString("clipboard_search_query", ""))
-                setSelection(text.length)
-                imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
-            }
-            fun returnToClipboard(query: String?) {
-                prefs.edit().apply {
-                    if (query != null) putString("clipboard_search_query", query)
-                    putString("clipboard_search_return_package", intent.getStringExtra("return_package"))
-                }.apply()
-                finish()
-            }
-            val dialog = android.app.AlertDialog.Builder(this)
-                .setTitle("搜索剪贴板")
-                .setView(field)
-                .setPositiveButton("搜索") { _, _ -> returnToClipboard(field.text.toString()) }
-                .setNeutralButton("清空") { _, _ -> returnToClipboard("") }
-                .setNegativeButton("取消") { _, _ -> returnToClipboard(null) }
-                .setOnCancelListener { returnToClipboard(null) }
-                .create()
-            field.setOnEditorActionListener { _, action, _ ->
-                if (action == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) {
-                    returnToClipboard(field.text.toString())
-                    dialog.dismiss()
-                    true
-                } else false
-            }
-            dialog.setOnShowListener {
-                field.requestFocus()
-                dialog.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE)
-            }
-            dialog.show()
-            return
-        }
         requestedTab = intent.getIntExtra("tab", 0).coerceIn(0, 3)
         requestedModelGroup = intent.getStringExtra("model_group")
         requestedModelCap = intent.getStringExtra("model_cap")
@@ -592,7 +744,7 @@ class SettingsActivity : ComponentActivity() {
                 Core.save(this@SettingsActivity, merged) { result ->
                     result.onSuccess {
                         textFieldsDirty = config.keys().asSequence().any { key ->
-                            config.opt(key).toString() != merged.opt(key).toString()
+                            config.opt(key)?.toString() != merged.opt(key)?.toString()
                         }
                         onSaved()
                     }.onFailure {
@@ -1359,26 +1511,27 @@ class SettingsActivity : ComponentActivity() {
                                                 },
                                             )
                                             GlassButton(
-                                                text = "清空习惯",
+                                                text = "仅清空画像",
                                                 style = GlassButtonStyle.DangerGhost,
                                                 enabled = !busy,
                                                 onClick = {
                                                     busy = true
                                                     Core.call(
                                                         this@SettingsActivity,
-                                                        "personalization-clear",
+                                                        "profile-clear",
                                                         background = true,
                                                     ) { r ->
                                                         busy = false
                                                         r.onSuccess {
-                                                            profileState = null
-                                                            showToast("已清空个人习惯与画像")
+                                                            profileState = it as? JSONObject
+                                                            showToast("已清空画像")
                                                         }.onFailure { showToast(it.message.orEmpty()) }
                                                     }
                                                 },
                                             )
                                         }
                                     }
+                                    MemoryPanel { profileState = null }
                                 }
 
                                 1 -> {
@@ -1554,6 +1707,7 @@ class SettingsActivity : ComponentActivity() {
                                             showDivider = false,
                                             onCheckedChange = {
                                                 offline = it
+                                                if (it) ContinuumOffer.pending?.stop()
                                                 Core.call(
                                                     this@SettingsActivity,
                                                     "set-pure-offline",
@@ -1739,6 +1893,8 @@ class SettingsActivity : ComponentActivity() {
                                         }
                                     }
 
+                                    if (!offline) ContinuumPanel()
+
                                     // Air Transfer
                                     GlassPanel {
                                         GlassSectionHeader(
@@ -1907,7 +2063,7 @@ class SettingsActivity : ComponentActivity() {
                                                 "grammar" to CapDef("grammar", "中文语法模型", "提升全拼与双拼长句切分及语境排序"),
                                                 "reranker" to CapDef("reranker", "语义重排模型", "连续手写模糊字位重排与语义增强"),
                                                 "handwriting" to CapDef("handwriting", "离线手写识别", "单字查音与连续手写联句（含生僻字索引）"),
-                                                "voice" to CapDef("voice", "离线语音转写", "按硬件档位选择轻快均衡或高精多语方言"),
+                                                "voice" to CapDef("voice", "离线语音转写", "SenseVoice 实时预览和 Qwen3-ASR 定稿可同时启用"),
                                                 "local_llm" to CapDef("local_llm", "本地 Qwen3 推理", "按内存档位选择低 / 中 / 高精端侧预测与 AI"),
                                             )
                                         val allModels = (0 until models.length()).map { models.getJSONObject(it) }
@@ -2150,6 +2306,7 @@ class SettingsActivity : ComponentActivity() {
                                                             desc,
                                                             trailing = { GlassPillBadge(statusText, badgeFg, badgeBg) },
                                                         )
+                                                        ModelReadiness(m) { refreshModels() }
                                                         Row(
                                                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                                                             verticalAlignment = Alignment.CenterVertically,

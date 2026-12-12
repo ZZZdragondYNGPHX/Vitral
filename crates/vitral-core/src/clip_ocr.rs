@@ -1,8 +1,137 @@
 //! Local-only OCR. No network or shell interpolation is used by either backend.
-use crate::{clip::normalize_ocr_text, error::VitralError};
+use crate::{
+    clip::{normalize_ocr_text, MAX_OCR_BYTES},
+    error::VitralError,
+};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+/// Coordinates are image pixels. A zero-sized box denotes unavailable geometry.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OcrBlock {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    /// Normalized to 0..=1 when provided by the OCR backend.
+    pub confidence: Option<f32>,
+    pub reading_order: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OcrResult {
+    pub text: String,
+    pub blocks: Vec<OcrBlock>,
+    pub truncated: bool,
+}
+
+impl OcrResult {
+    pub fn from_text(text: &str) -> Self {
+        let normalized = normalize_ocr_text(text).unwrap_or_default();
+        let blocks = normalized
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .enumerate()
+            .map(|(reading_order, line)| OcrBlock {
+                text: line.into(),
+                reading_order,
+                ..Default::default()
+            })
+            .collect();
+        Self {
+            text: normalized,
+            blocks,
+            truncated: text.trim().len() > MAX_OCR_BYTES,
+        }
+    }
+
+    fn append(&mut self, mut block: OcrBlock, separator: &str) {
+        let text = block.text.trim();
+        if text.is_empty() || self.truncated {
+            return;
+        }
+        let separator = if self.text.is_empty() { "" } else { separator };
+        let room = MAX_OCR_BYTES.saturating_sub(self.text.len() + separator.len());
+        let mut end = text.len().min(room);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.truncated = end < text.len();
+        if end == 0 {
+            return;
+        }
+        block.text = text[..end].to_owned();
+        block.reading_order = self.blocks.len();
+        self.text.push_str(separator);
+        self.text.push_str(&block.text);
+        self.blocks.push(block);
+    }
+
+    pub fn from_tesseract_tsv(tsv: &str) -> Self {
+        let mut result = Self::default();
+        let mut previous = None;
+        for line in tsv.lines() {
+            if result.truncated {
+                break;
+            }
+            let columns: Vec<_> = line.splitn(12, '\t').collect();
+            if columns.len() != 12 || columns[0] != "5" || columns[11].trim().is_empty() {
+                continue;
+            }
+            let line_id = [columns[1], columns[2], columns[3], columns[4]];
+            let same_line = previous.replace(line_id) == Some(line_id);
+            let cjk = |ch: char| crate::ret::is_cjk(ch) || matches!(ch, '\u{3000}'..='\u{303f}' | '\u{ff01}'..='\u{ff60}');
+            let separator = if !same_line {
+                "\n"
+            } else if result.text.ends_with(cjk) && columns[11].starts_with(cjk) {
+                ""
+            } else {
+                " "
+            };
+            let coord = |index: usize| columns[index].parse::<u32>().unwrap_or(0) as f32;
+            result.append(
+                OcrBlock {
+                    text: columns[11].to_owned(),
+                    x: coord(6),
+                    y: coord(7),
+                    width: coord(8),
+                    height: coord(9),
+                    confidence: columns[10]
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|c| (0.0..=100.0).contains(c))
+                        .map(|c| c / 100.0),
+                    reading_order: 0,
+                },
+                separator,
+            );
+        }
+        result
+    }
+
+    pub fn from_winrt_lines(jsonl: &str) -> Result<Self, VitralError> {
+        let mut result = Self::default();
+        for line in jsonl.lines().filter(|line| !line.trim().is_empty()) {
+            if result.truncated {
+                break;
+            }
+            let block = serde_json::from_str(line)
+                .map_err(|e| VitralError::Parse(format!("invalid WinRT OCR line: {e}")))?;
+            result.append(block, "\n");
+        }
+        Ok(result)
+    }
+}
+
 pub fn extract_text_from_png(blob_path: &Path) -> Result<String, VitralError> {
+    extract_structured_ocr(blob_path).map(|result| result.text)
+}
+
+pub fn extract_structured_ocr(blob_path: &Path) -> Result<OcrResult, VitralError> {
     let metadata = std::fs::symlink_metadata(blob_path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             VitralError::NotFound("local OCR image not found".into())
@@ -42,9 +171,11 @@ pub fn extract_text_from_png(blob_path: &Path) -> Result<String, VitralError> {
     }
     let path =
         std::path::absolute(blob_path).map_err(|error| VitralError::Io(error.to_string()))?;
-    let text = extract_platform(&path)?;
-    normalize_ocr_text(&text)
-        .ok_or_else(|| VitralError::InvalidArgument("OCR returned no text".into()))
+    let result = extract_platform(&path)?;
+    if result.text.is_empty() {
+        return Err(VitralError::InvalidArgument("OCR returned no text".into()));
+    }
+    Ok(result)
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -56,7 +187,9 @@ mod process {
         time::{Duration, Instant},
     };
 
-    pub(super) fn run(command: &mut Command) -> Result<(ExitStatus, String, String), VitralError> {
+    pub(super) fn run(
+        command: &mut Command,
+    ) -> Result<(ExitStatus, String, String, bool), VitralError> {
         let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -72,7 +205,7 @@ mod process {
                     VitralError::Io(error.to_string())
                 }
             })?;
-        fn drain(mut reader: impl Read) -> std::io::Result<Vec<u8>> {
+        fn drain(mut reader: impl Read, limit: usize) -> std::io::Result<Vec<u8>> {
             let mut output = Vec::new();
             let mut buffer = [0; 4096];
             loop {
@@ -80,7 +213,7 @@ mod process {
                 if read == 0 {
                     break;
                 }
-                let keep = read.min(crate::clip::MAX_OCR_BYTES.saturating_sub(output.len()));
+                let keep = read.min(limit.saturating_sub(output.len()));
                 output.extend_from_slice(&buffer[..keep]);
             }
             Ok(output)
@@ -88,8 +221,9 @@ mod process {
         // Drain both pipes concurrently so a verbose engine cannot block before exit.
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
-        let out = std::thread::spawn(move || drain(stdout));
-        let err = std::thread::spawn(move || drain(stderr));
+        const MAX_LAYOUT_BYTES: usize = 1024 * 1024;
+        let out = std::thread::spawn(move || drain(stdout, MAX_LAYOUT_BYTES + 1));
+        let err = std::thread::spawn(move || drain(stderr, MAX_OCR_BYTES));
         let deadline = Instant::now() + Duration::from_secs(15);
         let status = loop {
             match child.try_wait() {
@@ -127,15 +261,23 @@ mod process {
                 Err(error) => Err(VitralError::InvalidUtf8(format!("OCR output: {error}"))),
             }
         };
-        Ok((status, decode(stdout)?, decode(stderr)?))
+        let truncated = stdout
+            .as_ref()
+            .is_ok_and(|bytes| bytes.len() > MAX_LAYOUT_BYTES);
+        let mut stdout = decode(stdout)?;
+        if truncated {
+            stdout.truncate(stdout.rfind('\n').unwrap_or(stdout.len()));
+        }
+        Ok((status, stdout, decode(stderr)?, truncated))
     }
 
-    pub(super) fn tesseract(path: &Path) -> Result<String, VitralError> {
+    pub(super) fn tesseract(path: &Path) -> Result<OcrResult, VitralError> {
         static LANGUAGE: std::sync::OnceLock<Result<String, VitralError>> =
             std::sync::OnceLock::new();
         let language = LANGUAGE
             .get_or_init(|| {
-                let (status, stdout, stderr) = run(Command::new("tesseract").arg("--list-langs"))?;
+                let (status, stdout, stderr, _) =
+                    run(Command::new("tesseract").arg("--list-langs"))?;
                 if !status.success() {
                     return Err(VitralError::ModelUnavailable(format!(
                         "无法读取本机 OCR 语言包：{stderr}"
@@ -153,25 +295,31 @@ mod process {
             })
             .as_ref()
             .map_err(Clone::clone)?;
-        let (status, stdout, stderr) = run(Command::new("tesseract")
+        let (status, stdout, stderr, truncated) = run(Command::new("tesseract")
             .arg(path)
-            .args(["stdout", "-l", language, "--psm", "6"]))?;
+            .args(["stdout", "-l", language, "--psm", "6", "tsv"]))?;
         if !status.success() {
             return Err(VitralError::Io(format!(
                 "tesseract OCR failed ({status}): {stderr}"
             )));
         }
-        Ok(stdout)
+        let mut result = if stdout.starts_with("level\tpage_num\t") {
+            OcrResult::from_tesseract_tsv(&stdout)
+        } else {
+            OcrResult::from_text(&stdout)
+        };
+        result.truncated |= truncated;
+        Ok(result)
     }
 }
 
 #[cfg(target_os = "linux")]
-fn extract_platform(path: &Path) -> Result<String, VitralError> {
+fn extract_platform(path: &Path) -> Result<OcrResult, VitralError> {
     process::tesseract(path)
 }
 
 #[cfg(windows)]
-fn extract_platform(path: &Path) -> Result<String, VitralError> {
+fn extract_platform(path: &Path) -> Result<OcrResult, VitralError> {
     // The image path is data in an environment variable, never PowerShell source.
     const SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
@@ -204,7 +352,25 @@ try {
         $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
         try {
             $result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-            [Console]::Write(($result.Lines | ForEach-Object { $_.Text }) -join "`n")
+            foreach ($line in $result.Lines) {
+                $box = @{ text = $line.Text }
+                if ($line.Words.Count -gt 0) {
+                    $left = $top = [double]::MaxValue
+                    $right = $bottom = 0.0
+                    foreach ($word in $line.Words) {
+                        $r = $word.BoundingRect
+                        $left = [Math]::Min($left, [double]$r.X)
+                        $top = [Math]::Min($top, [double]$r.Y)
+                        $right = [Math]::Max($right, [double]($r.X + $r.Width))
+                        $bottom = [Math]::Max($bottom, [double]($r.Y + $r.Height))
+                    }
+                    $box.x = $left
+                    $box.y = $top
+                    $box.width = $right - $left
+                    $box.height = $bottom - $top
+                }
+                [Console]::WriteLine((ConvertTo-Json -Compress -InputObject $box))
+            }
         } finally { $bitmap.Dispose() }
     } finally { $stream.Dispose() }
 } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
@@ -222,11 +388,15 @@ try {
             .env("VITRAL_OCR_IMAGE_PATH", path),
     );
     match result {
-        Ok((status, text, _)) if status.success() => Ok(text),
-        Ok((status, _, error)) if status.code() != Some(42) => Err(VitralError::Io(format!(
+        Ok((status, text, _, truncated)) if status.success() => {
+            let mut result = OcrResult::from_winrt_lines(&text)?;
+            result.truncated |= truncated;
+            Ok(result)
+        }
+        Ok((status, _, error, _)) if status.code() != Some(42) => Err(VitralError::Io(format!(
             "WinRT OCR failed ({status}): {error}"
         ))),
-        Ok((_, _, winrt_error)) => process::tesseract(path).map_err(|error| match error {
+        Ok((_, _, winrt_error, _)) => process::tesseract(path).map_err(|error| match error {
             VitralError::ModelUnavailable(message) => {
                 VitralError::ModelUnavailable(format!("WinRT OCR 不可用：{winrt_error}；{message}"))
             }
@@ -238,7 +408,7 @@ try {
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn extract_platform(_: &Path) -> Result<String, VitralError> {
+fn extract_platform(_: &Path) -> Result<OcrResult, VitralError> {
     Err(VitralError::ModelUnavailable(
         "此平台尚无本机 OCR 后端".into(),
     ))
@@ -286,6 +456,47 @@ pub(crate) fn english_test_png() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_ocr_tsv_preserves_geometry_confidence_and_reading_order() {
+        let result = OcrResult::from_tesseract_tsv(concat!(
+            "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n",
+            "4\t1\t1\t1\t1\t0\t10\t20\t32\t15\t-1\t\n",
+            "5\t1\t1\t1\t1\t1\t10\t20\t15\t15\t95.5\t你\n",
+            "5\t1\t1\t1\t1\t2\t27\t20\t15\t15\t-1\t好\n",
+            "5\t1\t1\t1\t2\t1\t10\t40\t40\t15\t90\tHi\n",
+            "5\t1\t1\t1\t2\t2\t56\t40\t60\t15\t99\tthere\n",
+        ));
+        assert_eq!(result.text,"你好\nHi there");
+        assert_eq!(result.blocks.len(),4);
+        assert_eq!(result.blocks[0].confidence,Some(0.955));
+        assert_eq!(result.blocks[1].confidence,None);
+        let last = &result.blocks[3];
+        assert_eq!((last.x,last.y,last.width,last.height,last.reading_order),(56.,40.,60.,15.,3));
+        assert!(!result.truncated);
+    }
+
+    #[test]
+    fn clipboard_ocr_winrt_and_fallback_lines_have_consistent_utf8_limits() {
+        let lines = r#"{"text":"一","x":10.5,"y":3,"width":20,"height":9}
+{"text":"二","x":9,"y":19,"width":21,"height":12}"#;
+        let result = OcrResult::from_winrt_lines(lines).unwrap();
+        assert_eq!(result.text,"一\n二");
+        assert_eq!(result.blocks[0].x,10.5);
+        assert_eq!(result.blocks[0].confidence,None);
+        assert_eq!(result.blocks[1].reading_order,1);
+        assert!(OcrResult::from_winrt_lines("invalid").is_err());
+        let long = "汉".repeat(MAX_OCR_BYTES);
+        let fallback = OcrResult::from_text(&format!(" 开始\n\n{long} "));
+        let line = serde_json::json!({"text":long});
+        let winrt = OcrResult::from_winrt_lines(&line.to_string()).unwrap();
+        for output in [&fallback,&winrt] {
+            assert!(output.truncated && output.text.len() <= MAX_OCR_BYTES);
+            assert!(output.text.ends_with('汉'));
+            assert!(output.text.ends_with(&output.blocks.last().unwrap().text));
+        }
+        assert_eq!(fallback.blocks[1].reading_order,1);
+    }
     struct Temp(std::path::PathBuf);
     impl Drop for Temp {
         fn drop(&mut self) {

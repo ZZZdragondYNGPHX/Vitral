@@ -47,6 +47,7 @@ pub(super) struct MissingScores(Vec<Vec<char>>);
 
 #[cfg(feature = "native-onnx")]
 pub(crate) struct Pending {
+    pub(super) snapshot_revision: u64,
     pub(super) model_paths: ModelPaths,
     pub(super) cache_generation: u64,
     pub(super) pool: Pool,
@@ -129,6 +130,18 @@ impl Pool {
             chars,
             base_scores,
         })
+    }
+
+    /// Compute the winning display index without changing the frozen page.
+    #[cfg(feature = "native-onnx")]
+    pub(super) fn upgrade_index(&self, cache: &Cache) -> Option<usize> {
+        let mut upgrade = None;
+        self.apply_cached(cache, |dest, source| {
+            if dest == 0 {
+                upgrade = Some(source);
+            }
+        }).ok()?;
+        upgrade
     }
 
     pub(super) fn apply_cached(
@@ -671,12 +684,21 @@ mod tests {
                 .unwrap();
             engine.set_current_candidates(entries);
             Pending {
+                snapshot_revision: engine.snapshot_revision,
                 model_paths: engine.model_paths.clone(),
                 cache_generation,
                 pool,
                 missing,
             }
         };
+
+        let task = queue(&mut engine, "current-model");
+        engine.apply_neural_rerank(task, vec![-4.0, -1.0]);
+        assert_eq!(engine.current_candidates[0].text, "他跑的很快");
+        let suggestion = engine.take_upgrade_suggestion().unwrap();
+        assert_eq!(suggestion.text, "他跑得很快");
+        assert_eq!(suggestion.candidate_id, engine.current_candidates[1].candidate_id);
+        assert!(engine.take_upgrade_suggestion().is_none());
 
         let task = queue(&mut engine, "first-model");
         engine.clear_composition_state();

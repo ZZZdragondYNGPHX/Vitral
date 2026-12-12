@@ -42,6 +42,10 @@
           <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="3" width="8" height="4" rx="1.2"/><path d="M16 5h2a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2"/><path d="M9 12h6M9 16h4"/></svg>
           <span>词库与剪贴板</span>
         </button>
+        <button type="button" data-tab="memory">
+          <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 20a8 8 0 0 1 16 0"/><path d="M18 4.5a3 3 0 0 1 2 5"/></svg>
+          <span>个人记忆</span>
+        </button>
         <button type="button" data-tab="cloud">
           <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.5 19H9a5 5 0 0 1-.8-9.94A6.5 6.5 0 0 1 20.6 11a4 4 0 0 1-3.1 8z"/></svg>
           <span>同步与闪传</span>
@@ -77,25 +81,44 @@
 
       <!-- ================= TAB 1: INPUT & APPEARANCE ================= -->
       <section id="input">
-        <article class="preview-stage">
+        <article class="preview-stage" id="sandbox-stage">
           <div class="preview-stage-top">
-            <span class="stage-label">候选面板实时预览</span>
-            <span class="stage-hint">点击候选体验高亮 · 调整下方字号与主题即时反馈</span>
+            <div class="title-with-badge">
+              <span class="stage-label">活句实时演练沙盒</span>
+              <span class="badge is-ok" id="sandbox-isolation-badge">隔离运行 · 不污染个人词频与记忆</span>
+            </div>
+            <span class="stage-hint">直连核心引擎演练中英分段、偏旁收束、离线算力与光标命令 · 同步预览候选字号与主题</span>
           </div>
+
+          <div class="sandbox-controls">
+            <div class="sandbox-presets" role="group" aria-label="快捷演练样例">
+              <button type="button" class="chip-btn is-active" data-sandbox-preset="yongRustchongxie" data-sandbox-schema="rime_ice">中英分段 yongRustchongxie</button>
+              <button type="button" class="chip-btn" data-sandbox-preset="yan;nv" data-sandbox-schema="rime_ice">84 字偏旁收束 yan;nv</button>
+              <button type="button" class="chip-btn" data-sandbox-preset="=(1280+360)*0.85" data-sandbox-schema="rime_ice">算力与财务大写 =(1280+360)*0.85</button>
+              <button type="button" class="chip-btn" data-sandbox-preset="/camel hello_world" data-sandbox-schema="rime_ice">光标命令 /camel hello_world</button>
+              <button type="button" class="chip-btn" data-sandbox-retro="1">句尾回改 交给林言确认</button>
+            </div>
+            <div class="sandbox-input-row">
+              <input id="sandbox-input" type="text" value="yongRustchongxie" spellcheck="false" autocomplete="off" aria-label="活句沙盒演练输入" placeholder="试打 yongRustchongxie、yan;nv、=(1280+360)*0.85 或 /camel hello_world…">
+              <button type="button" class="btn-mini" id="btn-sandbox-run">立即演练</button>
+            </div>
+          </div>
+
+          <div id="sandbox-segments" class="sandbox-chip-row" aria-label="词法分段" hidden></div>
+          <div id="sandbox-clues" class="sandbox-chip-row" aria-label="偏旁线索收束芯片" hidden></div>
+
           <div class="preview-canvas">
-            <div class="preview-preedit" id="preview-preedit">jr<span class="caret"></span></div>
-            <div class="capsule" id="preview-capsule" aria-label="候选字号预览">
-              <button type="button" class="cand is-active" data-idx="0"><small>1</small>今日</button>
-              <button type="button" class="cand" data-idx="1"><small>2</small>近日</button>
-              <button type="button" class="cand" data-idx="2"><small>3</small>尽日</button>
-              <button type="button" class="cand" data-idx="3"><small>4</small>金日</button>
-              <button type="button" class="cand" data-idx="4"><small>5</small>紧日</button>
+            <div class="preview-preedit" id="preview-preedit">yongRustchongxie<span class="caret"></span></div>
+            <div class="capsule" id="preview-capsule" aria-label="候选字号与实时结果预览">
+              <button type="button" class="cand is-active" data-idx="0"><small>1</small>用 Rust 重写</button>
               <span class="capsule-nav" aria-hidden="true"><span>‹</span><span>›</span></span>
             </div>
+            <div id="sandbox-result-note" class="sandbox-note" hidden></div>
           </div>
           <div class="preview-tips">
             <span><kbd>Ctrl</kbd> + <kbd>1–5</kbd> 置顶候选词</span>
             <span><kbd>Alt</kbd> + <kbd>1–5</kbd> 抹除误造词</span>
+            <span><kbd>;;</kbd> 插入先留空后回填槽位</span>
             <span><kbd>Enter</kbd> 提交原始字母串</span>
           </div>
         </article>
@@ -364,7 +387,22 @@
         <article class="card">
           <div class="card-head">
             <h2>外观与视觉</h2>
-            <span class="card-sub">保存后即时应用到系统候选面板与悬浮状态胶囊</span>
+            <span class="card-sub">保存后同步至核心配置，并按各平台宿主渲染管线生效</span>
+          </div>
+
+          <div id="appearance-apply-status" class="status-trio" aria-label="配置与宿主生效状态">
+            <div class="status-cell">
+              <span class="status-cell-label">配置持久化</span>
+              <strong id="status-saved-state">已保存至本机配置</strong>
+            </div>
+            <div class="status-cell">
+              <span class="status-cell-label">核心引擎加载</span>
+              <strong id="status-core-state">检测中…</strong>
+            </div>
+            <div class="status-cell">
+              <span class="status-cell-label">宿主渲染生效</span>
+              <strong id="status-host-state">读取平台渲染机制中…</strong>
+            </div>
           </div>
 
           <div class="row">
@@ -494,6 +532,96 @@
           </div>
         </article>
 
+        <article class="card" id="templates-card">
+          <div class="card-head row-head">
+            <div>
+              <div class="title-with-badge">
+                <h2>参数化动态模板</h2>
+                <span class="badge is-accent">/tpl 光标命令直达</span>
+              </div>
+              <span class="card-sub">支持 <code>${var}</code> 变量（自动填充日期/时间/剪贴板实体）与 <code>$|$</code> 光标落点，保存后可在任意输入框通过 <code>/tpl</code> 秒级展开</span>
+            </div>
+            <div class="btn-cluster">
+              <button type="button" class="btn-ghost" id="btn-tpl-refresh">刷新</button>
+              <button type="button" class="btn-ghost" id="btn-tpl-reset">新建模板</button>
+            </div>
+          </div>
+
+          <ul id="templates-list" class="template-list" aria-label="已保存动态模板"></ul>
+          <div id="templates-empty" class="empty-state compact">暂无参数化模板，可在下方创建并实时试渲染</div>
+
+          <div class="template-editor" id="template-editor">
+            <div class="profile-grid">
+              <label class="profile-field">
+                <span>模板名称</span>
+                <input id="tpl-name" type="text" placeholder="例如：快递寄件确认">
+              </label>
+              <label class="profile-field">
+                <span>触发简码（配合 /tpl）</span>
+                <input id="tpl-trigger" type="text" spellcheck="false" placeholder="例如：ship 或 meeting">
+              </label>
+            </div>
+            <div class="profile-grid">
+              <label class="profile-field">
+                <span>限定应用（留空表示全局）</span>
+                <input id="tpl-scope-app" type="text" placeholder="例如：wechat, thunderbird">
+              </label>
+              <label class="profile-field">
+                <span>标签（逗号分隔）</span>
+                <input id="tpl-tags" type="text" placeholder="例如：办公, 物流">
+              </label>
+            </div>
+            <div class="profile-field">
+              <span>点击插入动态变量或光标落点</span>
+              <div class="tpl-var-chips" id="tpl-var-chips">
+                <button type="button" class="chip-btn" data-tpl-insert="${date}">${date} 日期</button>
+                <button type="button" class="chip-btn" data-tpl-insert="${iso_date}">${iso_date}</button>
+                <button type="button" class="chip-btn" data-tpl-insert="${time}">${time} 时间</button>
+                <button type="button" class="chip-btn" data-tpl-insert="${weekday}">${weekday}</button>
+                <button type="button" class="chip-btn" data-tpl-insert="${clipboard}">${clipboard}</button>
+                <button type="button" class="chip-btn" data-tpl-insert="${phone}">${phone} 电话</button>
+                <button type="button" class="chip-btn" data-tpl-insert="${email}">${email} 邮箱</button>
+                <button type="button" class="chip-btn" data-tpl-insert="${address}">${address} 地址</button>
+                <button type="button" class="chip-btn" data-tpl-insert="${recipient}">${recipient} 收件人</button>
+                <button type="button" class="chip-btn" data-tpl-insert="${tracking}">${tracking} 快递单号</button>
+                <button type="button" class="chip-btn" data-tpl-insert="${money}">${money} 金额</button>
+                <button type="button" class="chip-btn" data-tpl-insert="${uuid}">${uuid}</button>
+                <button type="button" class="chip-btn is-active" data-tpl-insert="$|$">$|$ 光标落点</button>
+              </div>
+            </div>
+            <label class="profile-field">
+              <span>模板正文</span>
+              <textarea id="tpl-body" rows="3" placeholder="例如：收件人：${recipient}（${phone}）&#10;地址：${address}&#10;备注：$|$"></textarea>
+            </label>
+
+            <div class="tpl-test-panel">
+              <div class="tpl-test-head">
+                <span class="shortcut-field-label">实时试渲染测试环境</span>
+                <button type="button" class="btn-mini" id="btn-tpl-fill-clip">填入最近剪贴板文本</button>
+              </div>
+              <input id="tpl-test-clipboard" type="text" placeholder="可选：输入测试剪贴板文本（如含手机号、地址、快递单号）用于自动解析变量">
+              <div id="tpl-vars-inputs" class="profile-grid" hidden></div>
+            </div>
+
+            <div class="actions">
+              <button type="button" class="btn-accent-soft" id="btn-tpl-save">保存模板</button>
+              <button type="button" class="btn-ghost" id="btn-tpl-render">结合剪贴板试渲染</button>
+            </div>
+
+            <div class="result-card" id="tpl-preview-box" hidden>
+              <div class="result-head">
+                <div class="title-with-badge">
+                  <span>模板渲染预览</span>
+                  <span class="badge is-accent" id="tpl-cursor-badge"></span>
+                </div>
+                <button type="button" class="btn-mini" id="btn-tpl-copy-preview">复制渲染文本</button>
+              </div>
+              <div id="tpl-preview-rendered" class="tpl-rendered-view"></div>
+              <div id="tpl-preview-meta" class="help"></div>
+            </div>
+          </div>
+        </article>
+
         <article class="card">
           <div class="card-head">
             <div class="title-with-badge">
@@ -572,6 +700,167 @@
         </article>
       </section>
 
+      <!-- ================= TAB 3.5: SCOPED MEMORY & STYLE FINGERPRINT ================= -->
+      <section id="memory" hidden>
+        <article class="card">
+          <div class="card-head row-head">
+            <div>
+              <div class="title-with-badge">
+                <h2>当前活跃项目与应用作用域绑定</h2>
+                <span class="badge is-accent" id="memory-active-project-badge">全局默认（未选项目）</span>
+              </div>
+              <span class="card-sub">不同项目术语严格隔离（如设计项目「林妍」与法务群「林言」互不污染）；切换项目即时同步拼音、手写、语音热词与 AI 保护名单</span>
+            </div>
+            <button type="button" class="btn-ghost" id="btn-memory-refresh">刷新记忆状态</button>
+          </div>
+
+          <div class="row">
+            <div class="row-copy">
+              <label for="memory-active-project-input">当前活跃项目</label>
+              <p class="help">手动切换当前工作项目，或在下方将常用应用自动绑定到指定项目</p>
+              <div id="memory-project-chips" class="clip-filter-chips" style="margin-top:8px" hidden></div>
+            </div>
+            <div class="row-ctrl">
+              <input id="memory-active-project-input" type="text" placeholder="例如：Vitral-v1 或 设计评审">
+              <button type="button" class="btn-accent-soft" id="btn-memory-set-project">切换项目</button>
+              <button type="button" class="btn-ghost" id="btn-memory-clear-project">清除</button>
+            </div>
+          </div>
+
+          <div class="row lan-friends-row">
+            <div class="row-copy">
+              <label for="memory-app-bind-app">应用 → 项目自动绑定</label>
+              <p class="help">切入指定应用时自动激活对应项目术语作用域</p>
+              <div class="friend-add-bar">
+                <input id="memory-app-bind-app" type="text" placeholder="应用标识（如 code, figma, slack）">
+                <input id="memory-app-bind-proj" type="text" placeholder="目标项目名">
+                <button type="button" class="btn-accent-soft" id="btn-memory-bind-app">绑定</button>
+              </div>
+              <ul id="memory-bindings-list" class="friend-list"></ul>
+              <p id="memory-bindings-empty" class="help">尚未配置应用项目绑定</p>
+            </div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head row-head">
+            <div>
+              <h2>分作用域专名术语与别名纠偏</h2>
+              <span class="card-sub">一次纠偏全模态生效（拼音词图 · 手写重排 · 离线语音热词与同音替换 · AI 实体保护）；锁定词条永不被统计覆盖</span>
+            </div>
+            <div class="clip-filter-chips" id="memory-scope-filters" role="group" aria-label="术语作用域筛选">
+              <button type="button" class="chip-btn is-active" data-memory-scope="all" aria-pressed="true">全部</button>
+              <button type="button" class="chip-btn" data-memory-scope="global" aria-pressed="false">全局</button>
+              <button type="button" class="chip-btn" data-memory-scope="app" aria-pressed="false">应用</button>
+              <button type="button" class="chip-btn" data-memory-scope="project" aria-pressed="false">项目</button>
+            </div>
+          </div>
+
+          <div class="memory-form">
+            <div class="profile-grid">
+              <label class="profile-field">
+                <span>规范专名 / 正确写法</span>
+                <input id="mem-term-canonical" type="text" placeholder="例如：林妍 或 Vitral">
+              </label>
+              <label class="profile-field">
+                <span>拼音读音（逗号分隔）</span>
+                <input id="mem-term-readings" type="text" placeholder="例如：lin yan">
+              </label>
+            </div>
+            <div class="profile-grid">
+              <label class="profile-field">
+                <span>常见误识别名（逗号分隔）</span>
+                <input id="mem-term-aliases" type="text" placeholder="例如：林言, 临颜">
+              </label>
+              <div class="profile-field">
+                <span>作用域</span>
+                <div class="scope-picker">
+                  <div class="select-wrap compact">
+                    <select id="mem-term-scope-type" aria-label="术语作用域类型">
+                      <option value="global">全局</option>
+                      <option value="app">指定应用</option>
+                      <option value="project">指定项目</option>
+                    </select>
+                    <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                  </div>
+                  <input id="mem-term-scope-val" type="text" placeholder="应用或项目名" hidden>
+                </div>
+              </div>
+            </div>
+            <div class="memory-form-foot">
+              <label class="model-toggle">
+                <input id="mem-term-locked" class="switch" type="checkbox" checked>
+                <span>锁定词条（永不被自动统计降权或覆盖）</span>
+              </label>
+              <button type="button" class="btn-accent-soft" id="btn-mem-term-save">添加 / 更新术语</button>
+            </div>
+          </div>
+
+          <ul id="memory-terms-list" class="clip-list" style="margin-top:12px"></ul>
+          <div id="memory-terms-empty" class="empty-state compact" style="margin-top:10px">暂无分作用域专名术语</div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <h2>授权个人知识条目（Memory Facts）</h2>
+            <span class="card-sub">显式授权保存的常用项目背景、地址或抬头信息，支持在候选栏通过 <code>/mem</code> 毫秒检索</span>
+          </div>
+
+          <div class="memory-form">
+            <div class="profile-grid">
+              <label class="profile-field">
+                <span>条目标题</span>
+                <input id="mem-fact-title" type="text" placeholder="例如：公司开票抬头 或 常用会议室">
+              </label>
+              <div class="profile-field">
+                <span>作用域</span>
+                <div class="scope-picker">
+                  <div class="select-wrap compact">
+                    <select id="mem-fact-scope-type" aria-label="知识条目作用域类型">
+                      <option value="global">全局</option>
+                      <option value="app">指定应用</option>
+                      <option value="project">指定项目</option>
+                    </select>
+                    <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                  </div>
+                  <input id="mem-fact-scope-val" type="text" placeholder="应用或项目名" hidden>
+                </div>
+              </div>
+            </div>
+            <label class="profile-field">
+              <span>条目内容</span>
+              <textarea id="mem-fact-content" rows="2" placeholder="输入经你明确授权记录的简明信息…"></textarea>
+            </label>
+            <div class="memory-form-foot">
+              <input id="mem-fact-tags" type="text" placeholder="标签（逗号分隔，如：财务, 办公）" style="flex:1;min-width:180px">
+              <button type="button" class="btn-accent-soft" id="btn-mem-fact-save">保存知识条目</button>
+            </div>
+          </div>
+
+          <ul id="memory-facts-list" class="clip-list" style="margin-top:12px"></ul>
+          <div id="memory-facts-empty" class="empty-state compact" style="margin-top:10px">暂无授权个人知识条目</div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <div class="title-with-badge">
+              <h2>应用风格指纹（脱敏统计与手工语气覆盖）</h2>
+              <span class="badge is-ok">零原文落盘</span>
+            </div>
+            <span class="card-sub">仅保存各应用句长、中英混排比例、标点与礼貌词的脱敏滑动均值；<strong>手工设定的应用语气永不被自动统计覆盖</strong>。</span>
+          </div>
+
+          <div class="friend-add-bar" style="margin-top:0;margin-bottom:12px">
+            <input id="mem-tone-app" type="text" placeholder="应用标识（如 thunderbird, wechat, code）">
+            <input id="mem-tone-val" type="text" placeholder="手工语气（如：正式礼貌邮件、简短直接技术沟通）">
+            <button type="button" class="btn-accent-soft" id="btn-mem-tone-save">设定手工语气</button>
+          </div>
+
+          <ul id="memory-styles-list" class="clip-list"></ul>
+          <div id="memory-styles-empty" class="empty-state compact">尚无应用风格统计样本，正常输入或手动添加应用语气后将展示于此</div>
+        </article>
+      </section>
+
       <!-- ================= TAB 4: CLOUD SYNC & TRANSFER ================= -->
       <section id="cloud" hidden>
         <article class="card offline-hero" id="offline-card">
@@ -592,7 +881,10 @@
         <article class="card online-card">
           <div class="card-head row-head">
             <div>
-              <h2>Koofr WebDAV 私有云同步</h2>
+              <div class="title-with-badge">
+                <h2>Koofr WebDAV 私有云同步</h2>
+                <span class="badge" id="sync-security-badge">检测加密等级…</span>
+              </div>
               <span class="card-sub">端到端加密同步个人词频、外部词库、置顶剪贴板与设置</span>
             </div>
             <span class="mono-tag">/Koofr/Vitral</span>
@@ -670,13 +962,14 @@
         <article class="card online-card">
           <div class="card-head row-head">
             <div>
-              <h2>设备隔空闪传</h2>
-              <span class="card-sub">局域网 LocalSend 直连优先，跨网经中转后校验 SHA-256 即删</span>
+              <h2>设备隔空闪传（原子暂存防丢件）</h2>
+              <span class="card-sub">局域网 LocalSend 直连优先，跨网中转文件先原子落盘至本地安全暂存区并校验 SHA-256 后才删远端副本</span>
             </div>
             <div class="btn-cluster">
               <button type="button" class="online btn-accent-soft" data-action="relay-discover">发现设备</button>
               <button type="button" class="btn-ghost" data-action="relay-stop-discovery">停止接收</button>
-              <button type="button" class="online btn-ghost" data-action="relay-poll-inbox">检查收件箱</button>
+              <button type="button" class="online btn-ghost" data-action="relay-poll-staged">拉取新收件</button>
+              <button type="button" class="btn-ghost" id="btn-relay-refresh-staged">刷新暂存区</button>
             </div>
           </div>
 
@@ -686,8 +979,117 @@
           </div>
 
           <div id="inbox-wrap" hidden>
-            <div class="group-title">已接收文件与文本</div>
+            <div class="group-title">本地已校验暂存文件 <span class="badge is-ok" id="staged-count">0</span></div>
             <ul id="inbox" class="inbox-list"></ul>
+          </div>
+        </article>
+
+        <article class="card online-card" id="continuum-card">
+          <div class="card-head row-head">
+            <div>
+              <div class="title-with-badge">
+                <h2>跨设备光标连续体（Continuum）</h2>
+                <span class="badge" id="continuum-avail-badge">检测中…</span>
+              </div>
+              <span class="card-sub">将手机授权为电脑的无线高精麦、手写补字板、OCR 取字仪或活句草稿接力器；失焦、密码框或纯离线毫秒级自动作废</span>
+            </div>
+            <div class="btn-cluster">
+              <button type="button" class="online btn-accent-soft" id="btn-continuum-challenge">生成配对码</button>
+              <button type="button" class="btn-ghost" id="btn-continuum-refresh">刷新状态</button>
+              <button type="button" class="online btn-ghost" id="btn-continuum-poll">拉取草稿事件</button>
+            </div>
+          </div>
+
+          <div id="continuum-security-banner" class="inline-alert is-info" hidden></div>
+
+          <div id="continuum-challenge-box" class="challenge-box" hidden>
+            <div>
+              <span class="shortcut-field-label">一次性配对挑战码（120 秒内有效，请通过带外渠道输入到手机端）</span>
+              <div class="challenge-code-row">
+                <code id="continuum-challenge-code" class="mono-tag"></code>
+                <span class="badge is-warn" id="continuum-challenge-ttl"></span>
+              </div>
+            </div>
+            <button type="button" class="btn-mini" id="btn-continuum-copy-challenge">复制配对码</button>
+          </div>
+
+          <details class="continuum-pair-details">
+            <summary>手动登记并授权对端设备（配对确认）</summary>
+            <div class="memory-form" style="margin-top:10px">
+              <div class="profile-grid">
+                <label class="profile-field">
+                  <span>配对挑战码</span>
+                  <input id="cont-accept-challenge" type="text" spellcheck="false" placeholder="填入刚生成的配对码">
+                </label>
+                <label class="profile-field">
+                  <span>对端设备 ID</span>
+                  <input id="cont-accept-device-id" type="text" spellcheck="false" placeholder="例如：pixel-9">
+                </label>
+              </div>
+              <label class="profile-field">
+                <span>对端设备名称</span>
+                <input id="cont-accept-device-name" type="text" placeholder="例如：我的手机">
+              </label>
+              <div class="profile-field">
+                <span>细粒度能力授权</span>
+                <div class="chip-row" id="cont-accept-caps" style="display:flex;flex-wrap:wrap;gap:8px">
+                  <label class="chip-check"><input type="checkbox" value="voice_mic" checked> 无线麦</label>
+                  <label class="chip-check"><input type="checkbox" value="handwriting_pad" checked> 手写板</label>
+                  <label class="chip-check"><input type="checkbox" value="draft_handoff" checked> 活句草稿接力</label>
+                  <label class="chip-check"><input type="checkbox" value="clue_assist" checked> 线索协助</label>
+                </div>
+              </div>
+              <div class="actions" style="margin-top:6px">
+                <button type="button" class="online btn-accent-soft" id="btn-continuum-accept">确认授权配对</button>
+              </div>
+            </div>
+          </details>
+
+          <div class="group-title">已授权协同设备 <span class="badge" id="continuum-grants-count">0</span></div>
+          <ul id="continuum-grants-list" class="clip-list"></ul>
+          <div id="continuum-grants-empty" class="empty-state compact">尚未配对任何协同设备</div>
+
+          <div class="group-title" style="margin-top:14px">
+            当前活跃协同会话与一次性票据 <span class="badge" id="continuum-sessions-count">0</span>
+          </div>
+          <div id="continuum-open-row" class="continuum-open-bar">
+            <select id="cont-open-device" aria-label="选择已授权协同设备">
+              <option value="">请先配对并授权设备</option>
+            </select>
+            <select id="cont-open-capability" aria-label="选择协同能力">
+              <option value="voice_mic">无线麦</option>
+              <option value="handwriting_pad">手写板</option>
+              <option value="draft_handoff">活句草稿接力</option>
+              <option value="clue_assist">线索协助</option>
+            </select>
+            <button type="button" class="online btn-accent-soft" id="btn-continuum-open">开启协同会话 / 生成一次性票据</button>
+          </div>
+
+          <div id="continuum-ticket-box" class="continuum-ticket-box" hidden>
+            <div class="profile-head">
+              <div class="title-with-badge">
+                <strong>一次性手机会话票据</strong>
+                <span class="badge is-warn" id="continuum-ticket-ttl"></span>
+              </div>
+              <div class="btn-cluster">
+                <button type="button" class="btn-mini" id="btn-continuum-select-ticket">全选票据</button>
+                <button type="button" class="btn-mini" id="btn-continuum-hide-ticket">隐藏</button>
+              </div>
+            </div>
+            <div class="inline-alert is-info" style="margin:6px 0">
+              该票据仅绑定当前一次性会话、到期自动失效且不泄露长期配对密钥；系统不会自动写入剪贴板同步链，请通过扫码或手动导入手机端。
+            </div>
+            <div id="continuum-ticket-meta" class="staged-file-meta"></div>
+            <textarea id="continuum-ticket-json" class="continuum-ticket-json" rows="4" readonly spellcheck="false" aria-label="一次性会话票据 JSON"></textarea>
+          </div>
+
+          <div id="continuum-session-box" class="profile-box" style="margin-top:6px">
+            <div class="profile-head">
+              <span id="continuum-session-summary" class="help" style="margin:0">当前无活跃跨设备协同会话</span>
+              <button type="button" class="btn-danger-ghost" id="btn-continuum-cancel-session" hidden>立即中断会话</button>
+            </div>
+            <ul id="continuum-active-sessions-list" class="clip-list" style="margin-top:8px" hidden></ul>
+            <div id="continuum-drafts-list" class="clip-list" hidden></div>
           </div>
         </article>
       </section>
@@ -792,16 +1194,25 @@
         <article class="card">
           <div class="card-head row-head">
             <div>
-              <h2>本机离线录音与文本工作台</h2>
-              <span class="card-sub">SenseVoice / Qwen3-ASR 本地转写（支持个人词库热词偏置）· 本地 Qwen3 纯离线翻译、润色与摘要</span>
+              <h2>本机离线录音与 AI 文本工作台</h2>
+              <span class="card-sub">SenseVoice 快速预览 + Qwen3-ASR 高精定稿协同 · 9 种写作模式 + 自由指令 · 独立会话隔离与事实护栏</span>
             </div>
-            <span class="rec-timer" id="rec-timer" hidden><span class="rec-dot"></span><span id="rec-elapsed">00:00</span></span>
+            <div class="btn-cluster">
+              <span class="wb-meter" id="wb-meter" hidden aria-label="实时录音电平">
+                <span class="wave" id="wb-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
+                <span class="rms-db" id="wb-rms-label">静音</span>
+              </span>
+              <span class="rec-timer" id="rec-timer" hidden><span class="rec-dot"></span><span id="rec-elapsed">00:00</span></span>
+            </div>
           </div>
 
           <textarea id="source" rows="4" aria-label="原文或转写" placeholder="在此输入文本，或点击下方「开始录音」进行本机离线语音转写…"></textarea>
+          <div id="voice-fact-warnings" class="inline-alert is-info" style="margin-top:8px" hidden role="status"></div>
+
           <div class="workbench-bar">
             <div class="actions">
               <button type="button" id="record" class="btn-accent-soft">开始录音</button>
+              <button type="button" id="cancel-record" class="btn-danger-ghost" hidden>取消录音</button>
               <button type="button" id="restore-raw-source" class="btn-ghost" hidden>还原原话</button>
               <button type="button" id="undo-apply-source" class="btn-ghost" hidden>撤销替换</button>
               <div class="select-wrap compact">
@@ -812,12 +1223,25 @@
                 </select>
                 <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
               </div>
-              <button type="button" class="btn-ghost" data-ai="translate">翻译</button>
-              <button type="button" class="btn-ghost" data-ai="polish">润色</button>
-              <button type="button" class="btn-ghost" data-ai="summary">摘要</button>
               <button type="button" id="cancel-ai-stream" class="btn-danger-ghost" hidden>停止生成</button>
             </div>
             <span class="char-count" id="source-count">0 字</span>
+          </div>
+
+          <div class="ai-modes-bar" role="group" aria-label="AI 处理模式">
+            <button type="button" class="btn-ghost" data-ai="translate">翻译</button>
+            <button type="button" class="btn-ghost" data-ai="polish">润色</button>
+            <button type="button" class="btn-ghost" data-ai="summary">摘要</button>
+            <button type="button" class="btn-ghost" data-ai="concise">精简</button>
+            <button type="button" class="btn-ghost" data-ai="formal">专业正式</button>
+            <button type="button" class="btn-ghost" data-ai="casual">自然口语</button>
+            <button type="button" class="btn-ghost" data-ai="fix_grammar">纠错顺句</button>
+            <button type="button" class="btn-ghost" data-ai="explain">清晰解释</button>
+          </div>
+
+          <div class="ai-custom-bar">
+            <input id="ai-custom-instruction" type="text" placeholder="自由指令（例如：改写成三点周报格式，保留所有数字与日期）" aria-label="自定义 AI 指令">
+            <button type="button" class="btn-accent-soft" data-ai="custom">执行自由指令</button>
           </div>
 
           <div class="result-card" id="result-card" hidden>
@@ -825,6 +1249,8 @@
               <div class="title-with-badge">
                 <span id="result-title">处理结果</span>
                 <span class="badge" id="result-route-badge" hidden>本机离线</span>
+                <span class="badge" id="result-status-badge" hidden>最终结果</span>
+                <span class="badge is-warn" id="result-stale-badge" hidden>原文已改动 · 结果已过期</span>
               </div>
               <div class="btn-cluster">
                 <button type="button" class="btn-mini" id="toggle-diff-result" hidden>对比改动</button>
@@ -832,6 +1258,8 @@
                 <button type="button" class="btn-mini" id="apply-result">替换原文</button>
               </div>
             </div>
+            <div id="result-truncated-warn" class="inline-alert is-info" hidden role="alert">输出已触达长度上限，内容可能不完整，请核对后再使用。</div>
+            <div id="result-fact-warnings" class="inline-alert" hidden role="alert"></div>
             <p id="result"></p>
             <div id="result-diff" class="diff-view" hidden></div>
           </div>
@@ -886,6 +1314,7 @@
           <button type="button" class="btn-mini" id="lightbox-ocr-copy">复制识字</button>
         </div>
         <div class="lightbox-ocr-text" id="lightbox-ocr-text"></div>
+        <div class="entity-chip-list" id="lightbox-ocr-entities" hidden></div>
       </div>
       <div class="lightbox-foot">
         <div class="lightbox-meta" id="lightbox-meta"></div>

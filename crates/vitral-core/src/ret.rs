@@ -2,7 +2,8 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::ops::{Deref, DerefMut};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -78,8 +79,13 @@ impl PersonalReranker {
     }
 }
 
+pub const CHAR_BIGRAM_ENCODER: &str = "char_bigram_v1";
+pub const RBT3_MLM_ENCODER: &str = "rbt3_mlm_v1";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SemanticMemoryEntry {
+    #[serde(default)]
+    pub encoder_id: String,
     pub vec_i8: Vec<i8>,
     pub word: String,
     #[serde(default)]
@@ -270,6 +276,19 @@ pub struct PersonalizationStats {
     pub semantic_memory_count: usize,
 }
 
+// Each independent writer owns one monotonic register per word. A restored
+// snapshot (or a writable clone) can travel to another device and must fork.
+#[derive(Debug, Default)]
+pub struct ScoreWriter(Option<u64>);
+
+impl Clone for ScoreWriter {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+type WordScores = BTreeMap<u64, (u64, f64)>;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetentionCrdtDelta {
     pub schema_version: u32,
@@ -278,6 +297,11 @@ pub struct RetentionCrdtDelta {
     pub timestamp_ms: u64,
     pub frecency: HashMap<String, f64>,
     pub frecency_updated_ms: HashMap<String, u64>,
+    #[serde(default)]
+    pub score_components: HashMap<String, WordScores>,
+    /// Last explicit pin and erase respectively. A tie favors erasure.
+    #[serde(default)]
+    pub word_clocks: HashMap<String, (u64, u64)>,
     pub pinned_words: Vec<String>,
     pub erased_words: Vec<String>,
     #[serde(default)]
@@ -355,9 +379,16 @@ pub struct UserPhraseIndex {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetentionEngine {
+    #[serde(skip)]
+    pub score_writer: ScoreWriter,
     pub frecency: HashMap<String, f64>,
     #[serde(default)]
     pub frecency_updated_ms: HashMap<String, u64>,
+    #[serde(default)]
+    pub score_components: HashMap<String, WordScores>,
+    /// Last explicit pin and erase respectively. A tie favors erasure.
+    #[serde(default)]
+    pub word_clocks: HashMap<String, (u64, u64)>,
     pub pinned_words: HashSet<String>,
     pub erased_words: HashSet<String>,
     #[serde(default = "default_half_life_sec")]
@@ -393,6 +424,9 @@ pub struct RetentionEngine {
 impl Default for RetentionEngine {
     fn default() -> Self {
         Self {
+            score_writer: ScoreWriter::default(),
+            score_components: HashMap::new(),
+            word_clocks: HashMap::new(),
             frecency: HashMap::new(),
             frecency_updated_ms: HashMap::new(),
             pinned_words: HashSet::new(),
@@ -492,24 +526,41 @@ impl RetentionEngine {
         }
     }
 
+    fn next_score_clock(&self, word: &str, now_ms: u64) -> u64 {
+        let erased = self.word_clocks.get(word).map_or(0, |clock| clock.1);
+        let previous = self.frecency_updated_ms.get(word).copied().unwrap_or(0);
+        now_ms.max(previous.max(erased).saturating_add(1)).max(self.learned_reset_ms)
+    }
+
+    fn set_local_score(&mut self, word: &str, updated_ms: u64, score: f64) {
+        let writer = *self.score_writer.0.get_or_insert_with(|| RandomState::new().hash_one(()).max(1));
+        let lambda = self.lambda();
+        let parts = self.score_components.entry(word.into()).or_default();
+        // Writer zero is the common baseline of legacy snapshots. Never add
+        // the same pre-upgrade score once per device.
+        if parts.is_empty() {
+            if let Some(&old) = self.frecency.get(word) {
+                let clock = self.frecency_updated_ms.get(word).copied().unwrap_or(updated_ms);
+                parts.insert(0, (clock, old));
+            }
+        }
+        let others: f64 = parts.iter().filter(|(id, _)| **id != writer)
+            .map(|(_, &(clock, value))| {
+                value * (-lambda * updated_ms.saturating_sub(clock) as f64 / 1000.0).exp()
+            }).sum();
+        // A correction can produce a negative local increment.
+        parts.insert(writer, (updated_ms, score - others));
+        self.frecency.insert(word.into(), score);
+        self.frecency_updated_ms.insert(word.into(), updated_ms);
+    }
+
     pub fn record_selection_at(&mut self, word: &str, now_ms: u64, boost: f64) -> f64 {
         if self.erased_words.contains(word) {
             return 0.0;
         }
-        let decayed = self.decayed_score_at(word, now_ms);
-        let updated = decayed + boost;
-        self.frecency.insert(word.to_string(), updated);
-        let updated_ms = now_ms
-            .max(
-                self.frecency_updated_ms
-                    .get(word)
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_add(1),
-            )
-            .max(self.learned_reset_ms);
-        self.frecency_updated_ms
-            .insert(word.to_string(), updated_ms);
+        let updated_ms = self.next_score_clock(word, now_ms);
+        let updated = self.decayed_score_at(word, now_ms) + boost;
+        self.set_local_score(word, updated_ms, updated);
         self.crdt_seq = self.crdt_seq.saturating_add(1);
         updated
     }
@@ -534,8 +585,7 @@ impl RetentionEngine {
             };
             let decayed = prev * (-eff_lambda * delta_seconds).exp();
             let updated = decayed + boost;
-            self.frecency.insert(word.to_string(), updated);
-            self.frecency_updated_ms.insert(word.to_string(), now_ms);
+            self.set_local_score(word, self.next_score_clock(word, now_ms), updated);
             self.crdt_seq = self.crdt_seq.saturating_add(1);
             updated
         } else {
@@ -653,6 +703,24 @@ impl RetentionEngine {
         mlm_priors: Option<&HashMap<char, f32>>,
         base_rank: Option<usize>,
     ) -> [f64; 9] {
+        self.extract_candidate_features_with_encoder(word, code, prev_context, app_id, now_ms,
+            adaptive, query_vec, CHAR_BIGRAM_ENCODER, mlm_priors, base_rank)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_candidate_features_with_encoder(
+        &self,
+        word: &str,
+        code: &str,
+        prev_context: Option<&str>,
+        app_id: Option<&str>,
+        now_ms: u64,
+        adaptive: bool,
+        query_vec: Option<&[i8; 32]>,
+        encoder_id: &str,
+        mlm_priors: Option<&HashMap<char, f32>>,
+        base_rank: Option<usize>,
+    ) -> [f64; 9] {
         let mut feats = [0.0; 9];
         if self.erased_words.contains(word) {
             return feats;
@@ -707,7 +775,7 @@ impl RetentionEngine {
             // Repeat choices in the same code retain a boost after the session cache expires.
             feats[4] += (feats[4] - 1.0).min(2.0);
         }
-        feats[5] = query_vec.map_or(0.0, |v| self.semantic_score(v, word, &app_key, now_ms));
+        feats[5] = query_vec.map_or(0.0, |v| self.semantic_score(encoder_id, v, word, &app_key, now_ms));
         feats[6] = word
             .chars()
             .next()
@@ -763,12 +831,19 @@ impl RetentionEngine {
         app_id: Option<&str>,
         now_ms: u64,
     ) {
-        if word.is_empty() || self.erased_words.contains(word) || context_vec == [0; 32] {
+        self.record_semantic_memory_with_encoder(CHAR_BIGRAM_ENCODER, context_vec, word, app_id, now_ms);
+    }
+
+    pub fn record_semantic_memory_with_encoder(
+        &mut self, encoder_id: &str, context_vec: [i8; 32], word: &str, app_id: Option<&str>, now_ms: u64,
+    ) {
+        if encoder_id.is_empty() || word.is_empty() || self.erased_words.contains(word) || context_vec == [0; 32] {
             return;
         }
         let app = normalize(app_id.unwrap_or_default());
         if let Some(entry) = self.semantic_memories.iter_mut().find(|e| {
-            e.word == word
+            e.encoder_id == encoder_id
+                && e.word == word
                 && e.app_id == app
                 && e.vec_i8.len() == 32
                 && cosine(&e.vec_i8, &context_vec) >= 0.85
@@ -781,6 +856,7 @@ impl RetentionEngine {
             entry.updated_ms = now_ms.max(self.learned_reset_ms);
         } else {
             self.semantic_memories.push(SemanticMemoryEntry {
+                encoder_id: encoder_id.into(),
                 vec_i8: context_vec.to_vec(),
                 word: word.into(),
                 app_id: app,
@@ -799,10 +875,17 @@ impl RetentionEngine {
         app_id: Option<&str>,
         now_ms: u64,
     ) -> f64 {
+        self.query_knn_semantic_with_encoder(CHAR_BIGRAM_ENCODER, query_vec, word, app_id, now_ms)
+    }
+
+    pub fn query_knn_semantic_with_encoder(
+        &self, encoder_id: &str, query_vec: &[i8; 32], word: &str, app_id: Option<&str>, now_ms: u64,
+    ) -> f64 {
         if self.erased_words.contains(word) {
             return 0.0;
         }
         self.semantic_score(
+            encoder_id,
             query_vec,
             word,
             &normalize_borrowed(app_id.unwrap_or_default()),
@@ -810,8 +893,8 @@ impl RetentionEngine {
         )
     }
 
-    fn semantic_score(&self, query_vec: &[i8; 32], word: &str, app: &str, now_ms: u64) -> f64 {
-        if *query_vec == [0; 32] {
+    fn semantic_score(&self, encoder_id: &str, query_vec: &[i8; 32], word: &str, app: &str, now_ms: u64) -> f64 {
+        if encoder_id.is_empty() || *query_vec == [0; 32] {
             return 0.0;
         }
         let index = self.semantic_memories.index.get_or_init(|| {
@@ -829,6 +912,7 @@ impl RetentionEngine {
         indices
             .iter()
             .map(|&i| &self.semantic_memories[i])
+            .filter(|entry| entry.encoder_id == encoder_id)
             .map(|e| {
                 let cos = cosine(query_vec, &e.vec_i8);
                 if cos <= 0.35 {
@@ -917,18 +1001,12 @@ impl RetentionEngine {
         app_id: Option<&str>,
         now_ms: u64,
     ) {
-        if let Some(score) = self.frecency.get_mut(wrong_word) {
-            *score *= 0.5;
+        let updated_ms = self.next_score_clock(wrong_word, now_ms);
+        if let Some(&score) = self.frecency.get(wrong_word) {
+            self.set_local_score(wrong_word, updated_ms, score * 0.5);
+        } else {
+            self.frecency_updated_ms.insert(wrong_word.to_string(), updated_ms);
         }
-        let updated_ms = now_ms.max(
-            self.frecency_updated_ms
-                .get(wrong_word)
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(1),
-        );
-        self.frecency_updated_ms
-            .insert(wrong_word.to_string(), updated_ms);
         if let Some(words) = self.code_preferences.get_mut(&normalize(code)) {
             words.remove(wrong_word);
         }
@@ -1294,6 +1372,7 @@ impl RetentionEngine {
         self.reranker.reset(self.learned_reset_ms);
         self.semantic_memories.clear();
         self.frecency.clear();
+        self.score_components.clear();
         self.frecency_updated_ms.clear();
         self.context_bigrams.clear();
         self.app_frecency.clear();
@@ -1312,7 +1391,7 @@ impl RetentionEngine {
                 .semantic_memories
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, e)| (e.count, e.updated_ms, &e.word, &e.app_id, &e.vec_i8))
+                .min_by_key(|(_, e)| (e.count, e.updated_ms, &e.word, &e.app_id, &e.encoder_id, &e.vec_i8))
                 .map(|(i, _)| i)
                 .unwrap();
             self.semantic_memories.remove(i);
@@ -1369,13 +1448,27 @@ impl RetentionEngine {
         });
     }
 
-    pub fn pin_word(&mut self, word: &str) {
-        self.erased_words.remove(word);
-        self.pinned_words.insert(word.to_string());
+    fn advance_word_clock(&mut self, word: &str, erase: bool) {
+        let scores = self.frecency_updated_ms.get(word).copied().unwrap_or(0);
+        let (pin, erased) = self.word_clocks.entry(word.to_owned()).or_default();
+        let clock = Self::now_epoch_ms().max((*pin).max(*erased).max(scores).saturating_add(1));
+        if erase { *erased = clock } else { *pin = clock }
         self.crdt_seq = self.crdt_seq.saturating_add(1);
     }
 
+    pub fn pin_word(&mut self, word: &str) {
+        self.advance_word_clock(word, false);
+        self.erased_words.remove(word);
+        self.pinned_words.insert(word.to_string());
+    }
+
     pub fn erase_word(&mut self, word: &str) {
+        self.advance_word_clock(word, true);
+        self.apply_erasure(word);
+    }
+
+    fn apply_erasure(&mut self, word: &str) {
+        self.score_components.remove(word);
         self.semantic_memories.retain(|e| e.word != word);
         self.session_cache.retain(|(_, cached, _)| cached != word);
         self.pending_phrase_pairs.remove(word);
@@ -1384,7 +1477,6 @@ impl RetentionEngine {
         self.frecency.remove(word);
         self.frecency_updated_ms.remove(word);
         self.erased_words.insert(word.to_string());
-        self.crdt_seq = self.crdt_seq.saturating_add(1);
     }
 
     pub(crate) fn purge_clipboard_phrases(&mut self) -> bool {
@@ -1399,6 +1491,8 @@ impl RetentionEngine {
         }
         for word in &remove {
             self.user_phrases.remove(word);
+            self.score_components.remove(word);
+            self.word_clocks.remove(word);
             self.frecency.remove(word);
             self.frecency_updated_ms.remove(word);
             self.pinned_words.remove(word);
@@ -1442,6 +1536,8 @@ impl RetentionEngine {
             timestamp_ms,
             frecency: self.frecency,
             frecency_updated_ms: self.frecency_updated_ms,
+            score_components: self.score_components,
+            word_clocks: self.word_clocks,
             pinned_words: self.pinned_words.into_iter().collect(),
             erased_words: self.erased_words.into_iter().collect(),
             context_bigrams: self.context_bigrams,
@@ -1463,12 +1559,29 @@ impl RetentionEngine {
             .filter(|(_, phrase)| phrase.source == "clipboard")
             .map(|(word, _)| word.as_str())
             .collect();
-        for word in &delta.erased_words {
-            self.erase_word(word);
-        }
-        for word in &delta.pinned_words {
-            if !remote_clipboard.contains(word.as_str()) {
-                self.pin_word(word);
+        for (words, erase) in [(&delta.erased_words, true), (&delta.pinned_words, false)] {
+            for word in words {
+                if remote_clipboard.contains(word.as_str()) {
+                    continue;
+                }
+                let legacy = delta.timestamp_ms.max(1);
+                let remote = delta.word_clocks.get(word).copied()
+                    .unwrap_or(if erase { (0, legacy) } else { (legacy, 0) });
+                let current = self.word_clocks.get(word).copied().unwrap_or_default();
+                let merged = (current.0.max(remote.0), current.1.max(remote.1));
+                if current == merged {
+                    continue;
+                }
+                self.word_clocks.insert(word.clone(), merged);
+                if merged.1 >= merged.0 {
+                    self.apply_erasure(word);
+                } else {
+                    if merged.1 > current.1 {
+                        self.apply_erasure(word);
+                    }
+                    self.erased_words.remove(word);
+                    self.pinned_words.insert(word.clone());
+                }
             }
         }
         if delta.learned_reset_ms > self.learned_reset_ms {
@@ -1476,24 +1589,47 @@ impl RetentionEngine {
             self.learned_reset_ms = delta.learned_reset_ms;
             self.reranker.reset(self.learned_reset_ms);
         }
+        let lambda = self.lambda();
         for (word, &remote_score) in &delta.frecency {
-            if remote_clipboard.contains(word.as_str()) || self.erased_words.contains(word) {
+            if remote_clipboard.contains(word.as_str()) || self.erased_words.contains(word)
+                || !remote_score.is_finite() || delta.learned_reset_ms < self.learned_reset_ms
+            {
                 continue;
             }
-            let remote_ts = delta
-                .frecency_updated_ms
-                .get(word)
-                .copied()
-                .unwrap_or(delta.timestamp_ms);
-            let local_ts = self.frecency_updated_ms.get(word).copied().unwrap_or(0);
-            let local_score = self.frecency.get(word).copied().unwrap_or(0.0);
-            if remote_ts >= self.learned_reset_ms
-                && (remote_ts > local_ts || (remote_ts == local_ts && remote_score > local_score))
-            {
-                self.frecency.insert(word.clone(), remote_score);
-                self.frecency_updated_ms.insert(word.clone(), remote_ts);
+            let erased = self.word_clocks.get(word).map_or(0, |clock| clock.1);
+            let remote_ts = delta.frecency_updated_ms.get(word).copied().unwrap_or(delta.timestamp_ms);
+            let legacy = BTreeMap::from([(0, (remote_ts, remote_score))]);
+            let remote = delta.score_components.get(word).unwrap_or(&legacy);
+            let local = self.score_components.entry(word.clone()).or_default();
+            if local.is_empty() {
+                if let Some(&score) = self.frecency.get(word) {
+                    local.insert(0, (self.frecency_updated_ms.get(word).copied().unwrap_or(0), score));
+                }
+            }
+            for (&id, &(clock, value)) in remote {
+                if !value.is_finite() || clock < self.learned_reset_ms || (erased > 0 && clock <= erased) {
+                    continue;
+                }
+                if local.get(&id).is_none_or(|&(ts, old)| clock > ts || (clock == ts && value > old)) {
+                    local.insert(id, (clock, value));
+                }
+            }
+            if let Some(latest) = local.values().map(|&(clock, _)| clock).max() {
+                let total: f64 = local.values().map(|&(clock, score)| {
+                    score * (-lambda * latest.saturating_sub(clock) as f64 / 1000.0).exp()
+                }).sum();
+                self.frecency.insert(word.clone(), total.max(0.0));
+                self.frecency_updated_ms.insert(word.clone(), latest);
             }
         }
+        // A writer that has observed the current tombstone and a later pin
+        // can legitimately learn the word even if its wall clock runs behind.
+        let survives_erasure = |word: &str, updated_ms: u64| {
+            self.word_clocks.get(word).is_none_or(|&(_, erased)| {
+                erased == 0 || updated_ms > erased || delta.word_clocks.get(word)
+                    .is_some_and(|&(pin, seen)| pin > seen && seen >= erased)
+            })
+        };
         if delta.learned_reset_ms >= self.learned_reset_ms {
             for (prefix, local, remote) in [
                 ("b:", &mut self.context_bigrams, &delta.context_bigrams),
@@ -1544,6 +1680,7 @@ impl RetentionEngine {
                 }
                 if !self.erased_words.contains(word)
                     && phrase.updated_ms >= self.learned_reset_ms
+                    && survives_erasure(word, phrase.updated_ms)
                     && valid_phrase(word)
                     && phrase.word == *word
                     && self
@@ -1607,6 +1744,7 @@ impl RetentionEngine {
                         && e.count > 0
                         && !e.word.is_empty()
                         && e.updated_ms >= self.learned_reset_ms
+                        && survives_erasure(&e.word, e.updated_ms)
                         && !self.erased_words.contains(&e.word)
                         && !remote_clipboard.contains(e.word.as_str())
                 })
@@ -1618,20 +1756,26 @@ impl RetentionEngine {
         );
         // Newest representative wins; deterministic ties and ordering make replay idempotent.
         memories.sort_by(|a, b| {
-            (b.updated_ms, b.count, &b.word, &b.app_id, &b.vec_i8).cmp(&(
+            (b.updated_ms, b.count, &b.word, &b.app_id, &b.encoder_id, &b.vec_i8).cmp(&(
                 a.updated_ms,
                 a.count,
                 &a.word,
                 &a.app_id,
+                &a.encoder_id,
                 &a.vec_i8,
             ))
         });
         self.semantic_memories.clear();
         for entry in memories {
             if !self.semantic_memories.iter().any(|e| {
-                e.word == entry.word
+                e.encoder_id == entry.encoder_id
+                    && e.word == entry.word
                     && e.app_id == entry.app_id
-                    && cosine(&e.vec_i8, &entry.vec_i8) >= 0.85
+                    && if entry.encoder_id.is_empty() {
+                        e.vec_i8 == entry.vec_i8
+                    } else {
+                        cosine(&e.vec_i8, &entry.vec_i8) >= 0.85
+                    }
             }) {
                 self.semantic_memories.push(entry);
             }
@@ -2145,6 +2289,7 @@ mod personalization_tests {
         local
             .semantic_memories
             .extend((0..512).map(|i| SemanticMemoryEntry {
+                encoder_id: CHAR_BIGRAM_ENCODER.into(),
                 word: format!("词{i}"),
                 vec_i8: vec![4; 32],
                 app_id: "editor".into(),
@@ -2684,6 +2829,40 @@ mod personalization_tests {
     }
 
     #[test]
+    fn crdt_concurrent_offline_learning_converges_and_replay_is_idempotent() {
+        let mut a = RetentionEngine::default();
+        a.record_selection_at("项目", 1000, 2.0);
+        let mut b = a.clone();
+        a.record_selection_at("项目", 2000, 3.0);
+        b.record_selection_at("项目", 2000, 4.0);
+        let da = a.export_crdt_delta("a");
+        let db = b.export_crdt_delta("b");
+        a.merge_crdt_delta(&db);
+        b.merge_crdt_delta(&da);
+        let expected = 7.0 + 2.0 * (-a.lambda()).exp();
+        assert!((a.frecency["项目"] - expected).abs() < 1e-9);
+        assert_eq!(a.frecency, b.frecency);
+        let replay = b.export_crdt_delta("b");
+        let mut restored: RetentionEngine = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
+        restored.merge_crdt_delta(&replay);
+        restored.merge_crdt_delta(&da);
+        assert!((restored.frecency["项目"] - expected).abs() < 1e-9);
+        restored.pin_word("项目");
+        let pin = restored.export_crdt_delta("c");
+        restored.erase_word("项目");
+        let erase = restored.export_crdt_delta("c");
+        a.merge_crdt_delta(&erase);
+        a.merge_crdt_delta(&pin);
+        assert!(a.erased_words.contains("项目") && !a.pinned_words.contains("项目"));
+        a.pin_word("项目");
+        a.merge_crdt_delta(&erase);
+        a.merge_crdt_delta(&da);
+        assert!(a.pinned_words.contains("项目") && !a.frecency.contains_key("项目"));
+        b.merge_crdt_delta(&a.export_crdt_delta("a"));
+        assert!(b.pinned_words.contains("项目") && !b.frecency.contains_key("项目"));
+    }
+
+    #[test]
     fn legacy_snapshots_and_crdt_keep_corrections_and_clear() {
         let old = r#"{"frecency":{},"pinned_words":[],"erased_words":[]}"#;
         let mut a: RetentionEngine = serde_json::from_str(old).unwrap();
@@ -2798,6 +2977,24 @@ mod phase3_tests {
         r.reranker.reset(1000);
         assert_eq!(r.reranker.weights, DEFAULT_RERANK_WEIGHTS);
         assert_eq!(r.reranker.updates, 0);
+    }
+
+    #[test]
+    fn semantic_encoders_never_share_neighbors_or_merge_centroids() {
+        let mut local = RetentionEngine::default();
+        let vector = [4; 32];
+        local.record_semantic_memory_with_encoder(RBT3_MLM_ENCODER, vector, "会议", None, 100);
+        assert_eq!(local.query_knn_semantic(&vector, "会议", None, 100), 0.0);
+        assert!(local.query_knn_semantic_with_encoder(RBT3_MLM_ENCODER, &vector, "会议", None, 100) > 0.0);
+        local.record_semantic_memory(vector, "会议", None, 100);
+        assert_eq!(local.semantic_memories.len(), 2);
+        let mut other = RetentionEngine::default();
+        other.merge_crdt_delta(&local.export_crdt_delta("a"));
+        assert_eq!(other.semantic_memories.len(), 2);
+        let mut legacy = serde_json::to_value(&other.semantic_memories[0]).unwrap();
+        legacy.as_object_mut().unwrap().remove("encoder_id");
+        let entry: SemanticMemoryEntry = serde_json::from_value(legacy).unwrap();
+        assert!(entry.encoder_id.is_empty());
     }
 
     #[test]

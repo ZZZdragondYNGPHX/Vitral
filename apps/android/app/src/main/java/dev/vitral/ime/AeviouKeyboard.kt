@@ -14,6 +14,7 @@ import android.view.MotionEvent
 import android.view.View
 import dev.vitral.ime.theme.VitralTokens as T
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.min
@@ -48,6 +49,7 @@ internal class AeviouKeyboard(
     private var shiftState: Int = 0,
     private val leftHanded: Boolean = false,
     private val darkOverride: Boolean? = null,
+    private val onVoice: (Boolean) -> Unit,
     private val onSyllable: (String) -> Unit,
     private val onActionKey: (String) -> Unit,
     private val isComposing: () -> Boolean = { false },
@@ -232,6 +234,14 @@ internal class AeviouKeyboard(
     private var armedSlide = false
     private var stepAnchor = PointF()
     private var pressedAction: HexCell? = null
+    private var spaceScrubbing = false
+    private var recording = false
+    private val startVoice = Runnable {
+        if (pressedAction?.id == "空格" && !spaceScrubbing) {
+            recording = true
+            onVoice(true)
+        }
+    }
     private var actionDownX = 0f
     private var actionDownY = 0f
     private var actionLastX = 0f
@@ -1003,6 +1013,10 @@ internal class AeviouKeyboard(
             actionPressedAt = touch.time
             sliding = false
             armedSlide = false
+            if (hit.id == "空格") {
+                spaceScrubbing = false
+                postDelayed(startVoice, T.Ergonomics.spacebarVoiceHoldThresholdMs.toLong())
+            }
             if (isDeleteCellId(hit.id)) {
                 deleteHold = touch.deleteHold
                 if (hit.id == "⌫" || !deleteHold.startedComposing) {
@@ -1051,6 +1065,19 @@ internal class AeviouKeyboard(
     }
 
     private fun moveTouch(x: Float, y: Float) {
+        if (pressedAction?.id == "空格") {
+            if (recording) return
+            val step = context.dpF(14f)
+            if (hypot(x - actionDownX, y - actionDownY) > step) removeCallbacks(startVoice)
+            while (abs(x - actionDownX) >= step) {
+                removeCallbacks(startVoice)
+                spaceScrubbing = true
+                val right = x > actionDownX
+                actionDownX += if (right) step else -step
+                onActionKey(if (right) "cursor-right" else "cursor-left")
+            }
+            return
+        }
         if (isDeleteCellId(pressedAction?.id)) {
             actionLastX = x
             actionLastY = y
@@ -1097,6 +1124,10 @@ internal class AeviouKeyboard(
     }
 
     fun cancelActiveTouches() {
+        removeCallbacks(startVoice)
+        if (recording) onActionKey("cancel-voice")
+        recording = false
+        spaceScrubbing = false
         removeCallbacks(repeatDelete)
         removeCallbacks(armBatchDelete)
         removeCallbacks(batchDelete)
@@ -1120,6 +1151,7 @@ internal class AeviouKeyboard(
     }
 
     private fun finishTouch(x: Float, y: Float) {
+        removeCallbacks(startVoice)
         removeCallbacks(repeatDelete)
         removeCallbacks(armBatchDelete)
         removeCallbacks(batchDelete)
@@ -1139,6 +1171,11 @@ internal class AeviouKeyboard(
         deleteGesture.reset()
         if (act != null) {
             when {
+                recording -> {
+                    recording = false
+                    onVoice(false)
+                }
+                act.id == "空格" && spaceScrubbing -> spaceScrubbing = false
                 holdIntent == DeleteHoldIntent.CLEAR_SIDE -> {
                     performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
                     onActionKey(if (act.id == "⌦") "delete-after-cursor" else "delete-before-cursor")
@@ -1235,11 +1272,7 @@ internal class AeviouKeyboard(
     }
 
     override fun onDetachedFromWindow() {
-        removeCallbacks(repeatDelete)
-        removeCallbacks(armBatchDelete)
-        removeCallbacks(batchDelete)
-        batchHoldPending = false
-        deleteGesture.reset()
+        cancelActiveTouches()
         super.onDetachedFromWindow()
     }
 
@@ -1385,6 +1418,9 @@ internal class AeviouKeyboard(
                 "xing" to ("行" to 2), "xue" to ("学" to 2), "ai" to ("爱" to 2), "an" to ("安" to 2),
                 "ao" to ("奥" to 2), "ou" to ("欧" to 2), "a" to ("啊" to 2), "e" to ("额" to 2), "o" to ("哦" to 2),
             )
+
+        internal fun isSyllable(token: String) = token in SYLLABLES
+        internal fun isIncompleteSyllable(token: String) = SYLLABLES.any { it.startsWith(token) && it != token }
 
         private val SYLLABLES: List<String> =
             listOf(

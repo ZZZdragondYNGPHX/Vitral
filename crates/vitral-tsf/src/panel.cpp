@@ -271,6 +271,39 @@ struct Panel {
   float scale = 1.f;
   ULONGLONG last = GetTickCount64(), glow = 0;
   Candidate candidates[5];
+  float fontSize = typography::kCandidateFontSizeDefaultPx;
+  int theme = 0;
+  uint32_t glowMask = 0;
+  bool previous = false, next = false;
+  std::vector<std::wstring> chips;
+  std::wstring preview;
+  float scroll = 0.f, scrollLimit = 0.f;
+  struct Stroke { std::vector<float> data; ULONGLONG ended; };
+  std::vector<Stroke> strokes;
+  float padTop() const { return mode == 2 ? 84.f : 44.f; }
+  float chipWidth(float width) const { return (width - 16.f) / (std::max)(size_t(1), chips.size()); }
+  void configure(float size, int preference) {
+    if (theme != preference) {
+      theme = preference;
+      refreshTheme();
+    }
+    size = std::clamp(size, float(typography::kCandidateFontSizeMinPx),
+                      float(typography::kCandidateFontSizeMaxPx));
+    if (font && fontSize == size) return;
+    fontSize = size;
+    font.Reset();
+    if (write) {
+      write->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+          DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"zh-CN", &font);
+      if (font) {
+        font->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        font->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        font->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+      }
+    }
+    for (auto &c : candidates) c = Candidate{};
+    choices.invalidate();
+  }
   int totalChoiceWidth = 100;
   std::vector<float> points;
   int px(float dip) const { return static_cast<int>(std::lround(dip * scale)); }
@@ -285,16 +318,16 @@ struct Panel {
   void send(int op, int index = 0, const wchar_t *text = nullptr) {
     event(owner, op, index, text, nullptr, 0);
   }
-  bool updateChoices(const PanelText *words, int newCount) {
+  bool updateChoices(const PanelText *words, int newCount, bool relabel) {
     bool changed = count != newCount;
     count = newCount;
     for (int i = 0; i < count; i++) {
       auto &c = candidates[i];
       const auto word = words[i].view();
-      if (c.label.empty() || c.text != word) {
+      if (relabel || (mode >= 3 && changed) || c.label.empty() || c.text != word) {
         changed = true;
         c.text = word;
-        c.label = std::to_wstring(i + 1) + L" " + wideText(word);
+        c.label = (mode >= 3 ? L"" : std::to_wstring((mode == 2 ? page * 5 : 0) + i + 1) + L" ") + wideText(word);
         c.width = 62.f;
         c.layout.Reset();
         if (write && font &&
@@ -306,13 +339,15 @@ struct Panel {
             c.width =
                 (std::max)(56.f, std::ceil(m.widthIncludingTrailingWhitespace) +
                                      24.f);
+          if (mode == 2) c.width = 80.f;
+          else if (mode >= 3) c.width = 480.f / (std::max)(1, count) - 4.f;
           c.layout->SetMaxWidth(c.width);
         }
       }
     }
     if (!changed)
       return false;
-    float cursor = 8.f;
+    float cursor = mode == 2 ? 40.f : 8.f;
     for (int i = 0; i < count; i++) {
       auto &c = candidates[i];
       c.left = cursor;
@@ -323,7 +358,7 @@ struct Panel {
     return true;
   }
   void refreshTheme() {
-    const auto *next = &currentPalette();
+    const auto *next = theme == 1 ? &kLightTheme : theme == 2 ? &kDarkTheme : &currentPalette();
     if (palette != next) {
       palette = next;
       status.invalidate();
@@ -385,14 +420,7 @@ struct Panel {
     DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                         reinterpret_cast<IUnknown **>(write.GetAddressOf()));
     if (write) {
-      write->CreateTextFormat(L"Microsoft YaHei UI", nullptr,
-                              DWRITE_FONT_WEIGHT_NORMAL,
-                              DWRITE_FONT_STYLE_NORMAL,
-                              DWRITE_FONT_STRETCH_NORMAL, 15.5f, L"zh-CN", &font);
-      if (font) {
-        font->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        font->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-      }
+      configure(fontSize, theme);
       write->CreateTextFormat(L"Microsoft YaHei UI", nullptr,
                               DWRITE_FONT_WEIGHT_SEMI_BOLD,
                               DWRITE_FONT_STYLE_NORMAL,
@@ -440,7 +468,7 @@ void Surface::paint() {
         SUCCEEDED(panel->compositor->Commit()))
       faded = panel->idle;
   }
-  const int nextSelected = !status && !panel->ink && panel->selected >= 0 &&
+  const int nextSelected = !status && panel->selected >= 0 &&
                                    panel->selected < panel->count
                                ? panel->selected
                                : -1;
@@ -562,6 +590,10 @@ void Surface::paint() {
             color(pal.accent_primary, 0.38f);
             rt->DrawRoundedRectangle(pill, b.Get(), 1.f);
           }
+          if (nextGlow && (panel->glowMask & (1u << i))) {
+            color(pal.retroactive_fix_glow);
+            rt->DrawLine({left + 4.f, 39.f}, {right - 4.f, 39.f}, b.Get(), 2.2f);
+          }
           color(activeItem ? pal.accent_text : pal.text_primary);
           if (candidate.layout) {
             rt->DrawTextLayout({left, 2.f}, candidate.layout.Get(), b.Get(),
@@ -572,32 +604,70 @@ void Surface::paint() {
                          b.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
           }
         }
+        if (panel->mode == 2) {
+          for (int dir : {-1, 1}) {
+            const bool enabled = dir < 0 ? panel->previous : panel->next;
+            color(enabled ? pal.accent_text : pal.text_secondary, enabled ? 1.f : .45f);
+            const float x = dir < 0 ? 6.f : dipWidth - 36.f;
+            rt->DrawText(dir < 0 ? L"‹" : L"›", 1, panel->font.Get(),
+                         D2D1::RectF(x, 2.f, x + 30.f, 40.f), b.Get());
+          }
+        }
+        const auto step = panel->chipWidth(dipWidth);
+        for (size_t i = 0; i < panel->chips.size(); ++i) {
+          const float x = 8.f + step * i;
+          const auto bounds = D2D1::RectF(x + 2, 45, x + step - 2, 77);
+          color(pal.accent_soft);
+          rt->FillRoundedRectangle(D2D1::RoundedRect(bounds, 9, 9), b.Get());
+          color(pal.accent_text);
+          const auto &chip = panel->chips[i];
+          rt->DrawText(chip.data(), (UINT32)chip.size(), panel->font.Get(), bounds,
+                       b.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+        if (!panel->preview.empty()) {
+          ComPtr<IDWriteTextLayout> layout;
+          const auto &body = panel->preview;
+          if (SUCCEEDED(panel->write->CreateTextLayout(body.data(), (UINT32)body.size(),
+                      panel->font.Get(), dipWidth - 32, 1000000.f, &layout))) {
+            layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            DWRITE_TEXT_METRICS metrics{};
+            layout->GetMetrics(&metrics);
+            panel->scrollLimit = (std::max)(0.f, metrics.height - (dipHeight - 60.f));
+            panel->scroll = (std::min)(panel->scroll, panel->scrollLimit);
+            color(pal.text_primary);
+            rt->PushAxisAlignedClip(D2D1::RectF(12, 46, dipWidth - 12, dipHeight - 10),
+                                    D2D1_ANTIALIAS_MODE_ALIASED);
+            rt->DrawTextLayout({16.f, 46.f - panel->scroll}, layout.Get(), b.Get());
+            rt->PopAxisAlignedClip();
+          }
+        }
         if (panel->ink) {
-          // Recessed handwriting surface + subtle guide lines
-          auto padRect =
-              D2D1::RoundedRect(D2D1::RectF(10.f, 44.f, dipWidth - 10.f, dipHeight - 10.f),
-                                12.f, 12.f);
+          const float top = panel->padTop();
+          auto padRect = D2D1::RoundedRect(
+              D2D1::RectF(10.f, top, dipWidth - 10.f, dipHeight - 10.f), 12.f, 12.f);
           color(pal.surface_key_function);
           rt->FillRoundedRectangle(padRect, b.Get());
           color(pal.border_specular, 0.7f);
           rt->DrawRoundedRectangle(padRect, b.Get(), 1.f);
-
-          const float midX = dipWidth * 0.5f;
-          const float midY = 44.f + (dipHeight - 54.f) * 0.5f;
+          const float midX = dipWidth * .5f, midY = (top + dipHeight - 10.f) * .5f;
           color(pal.text_secondary, 0.22f);
           rt->DrawLine({20.f, midY}, {dipWidth - 20.f, midY}, b.Get(), 1.f);
-          rt->DrawLine({midX, 54.f}, {midX, dipHeight - 20.f}, b.Get(), 1.f);
-
-          color(pal.ink_stroke_primary);
-          auto &p = panel->points;
-          for (size_t i = 3; i + 2 < p.size(); i += 3)
-            rt->DrawLine({p[i - 3] * dipWidth, 44.f + p[i - 2] * (dipHeight - 54.f)},
-                         {p[i] * dipWidth, 44.f + p[i + 1] * (dipHeight - 54.f)}, b.Get(),
-                         (float)handwriting::kStrokeWidthPx);
-        }
-        if (nextGlow) {
-          color(pal.retroactive_fix_glow);
-          rt->DrawLine({12.f, 40.f}, {dipWidth - 12.f, 40.f}, b.Get(), 2.2f);
+          rt->DrawLine({midX, top + 10.f}, {midX, dipHeight - 20.f}, b.Get(), 1.f);
+          auto stroke = [&](const std::vector<float> &p, float alpha) {
+            color(pal.ink_stroke_primary, alpha);
+            const float height = dipHeight - top - 10.f;
+            for (size_t i = 3; i + 2 < p.size(); i += 3)
+              rt->DrawLine({p[i-3] * dipWidth, top + p[i-2] * height},
+                           {p[i] * dipWidth, top + p[i+1] * height}, b.Get(),
+                           (float)handwriting::kStrokeWidthPx);
+          };
+          const auto now = GetTickCount64();
+          for (const auto &s : panel->strokes)
+            stroke(s.data, (std::max)(0.f, 1.f - float(now - s.ended) /
+                   handwriting::kSuperimposedInkFadeOutMs));
+          if (panel->drawing) stroke(panel->points, 1.f);
         }
       }
     }
@@ -699,12 +769,14 @@ void Panel::place() {
     if (!fullscreen)
       placeStatus();
   }
-  if (!ink && !count) {
+  if (!ink && !count && preview.empty() && chips.empty()) {
     ShowWindow(choices.wnd, SW_HIDE);
     return;
   }
-  int w = px(ink ? (std::max)(360, totalChoiceWidth) : totalChoiceWidth);
-  int h = px(ink ? 216 : 44);
+  int w = px(mode >= 2 ? 500 : (std::max)(totalChoiceWidth,
+             !chips.empty() ? int(chips.size()) * 68 + 16 : ink ? 360 : 110));
+  int h = px(ink ? int(padTop()) + 172 : !preview.empty() ? 178 : !chips.empty() ? 84 : 44);
+  w = (std::min)(w, int(a.right - a.left));
   int x = hasCaret ? caret.left : a.right - w - px(14);
   int y = hasCaret ? caret.bottom + px(4) : a.bottom - h - px(66);
   if (y + h > a.bottom)
@@ -747,7 +819,14 @@ LRESULT CALLBACK procedure(HWND win, UINT msg, WPARAM wp, LPARAM lp) {
       p.refreshTheme();
     break;
   case WM_TIMER:
-    if (wp == 2) {
+    if (wp == 3) {
+      const auto now = GetTickCount64();
+      p.strokes.erase(std::remove_if(p.strokes.begin(), p.strokes.end(), [now](const auto &s) {
+        return now - s.ended >= handwriting::kSuperimposedInkFadeOutMs;
+      }), p.strokes.end());
+      if (p.strokes.empty()) KillTimer(win, 3);
+      s->invalidate();
+    } else if (wp == 2) {
       const auto now = GetTickCount64();
       if (now < p.glow) {
         SetTimer(win, 2, (UINT)(p.glow - now), nullptr);
@@ -767,6 +846,10 @@ LRESULT CALLBACK procedure(HWND win, UINT msg, WPARAM wp, LPARAM lp) {
     AppendMenuW(menu, MF_STRING, 3, L"确认手写上屏");
     AppendMenuW(menu, MF_STRING, 4, L"关闭手写板");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 6, L"句尾纠错");
+    AppendMenuW(menu, MF_STRING, 7, L"手机协同输入");
+    AppendMenuW(menu, MF_STRING, 8, L"选区 AI");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 5, L"打开 Vitral 管理中心");
     POINT pt{x, y};
     ClientToScreen(win, &pt);
@@ -779,6 +862,14 @@ LRESULT CALLBACK procedure(HWND win, UINT msg, WPARAM wp, LPARAM lp) {
     }
     return 0;
   }
+  case WM_MOUSEWHEEL:
+    if (!s->status && p.mode == 2)
+      p.send(6, GET_WHEEL_DELTA_WPARAM(wp) < 0 ? 1 : -1);
+    else if (!s->status && !p.preview.empty()) {
+      p.scroll = std::clamp(p.scroll - GET_WHEEL_DELTA_WPARAM(wp) * .5f, 0.f, p.scrollLimit);
+      s->invalidate();
+    }
+    return 0;
   case WM_MOUSEMOVE:
     if (!s->status && !p.ink && y <= p.px(44)) {
       int idx = p.hitChoice(x / p.scale);
@@ -796,12 +887,24 @@ LRESULT CALLBACK procedure(HWND win, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     }
     if (y <= p.px(44)) {
+      if (p.mode == 2 && (x < p.px(40) || x >= s->width - p.px(40))) {
+        p.send(6, x < p.px(40) ? -1 : 1);
+        return 0;
+      }
       int idx = p.hitChoice(x / p.scale);
       if (idx >= 0)
         p.send(0, idx);
       return 0;
     }
-    if (p.ink) {
+    if (!p.chips.empty() && y < p.px(80)) {
+      const float step = p.chipWidth(s->width / p.scale);
+      if (x >= p.px(8) && step > 0) {
+        const size_t chip = size_t((x / p.scale - 8) / step);
+        if (chip < p.chips.size()) p.send(5, int(chip));
+      }
+      return 0;
+    }
+    if (p.ink && y >= p.px(p.padTop())) {
       p.points.clear();
       p.drawing = true;
       SetCapture(win);
@@ -818,14 +921,18 @@ LRESULT CALLBACK procedure(HWND win, UINT msg, WPARAM wp, LPARAM lp) {
     GetClientRect(win, &r);
     p.points.insert(p.points.end(),
                     {std::clamp(float(x) / r.right, 0.f, 1.f),
-                     std::clamp(float(y - p.px(44)) / (std::max)(1L, r.bottom - p.px(54)),
+                     std::clamp(float(y - p.px(p.padTop())) / (std::max)(1L, r.bottom - p.px(p.padTop() + 10)),
                                 0.f, 1.f),
                      float(GetTickCount64() % 600000)});
     s->invalidate();
     if (msg == WM_LBUTTONUP) {
       p.drawing = false;
       ReleaseCapture();
-      p.event(p.owner, 4, 0, nullptr, p.points.data(), p.points.size() / 3);
+      // Keep the callback buffer alive if TSF pumps messages while asking for a lock.
+      const auto data = std::move(p.points);
+      p.strokes.push_back({data, GetTickCount64()});
+      SetTimer(win, 3, 16, nullptr);
+      p.event(p.owner, 4, 0, nullptr, data.data(), data.size() / 3);
     }
     return 0;
   }
@@ -960,32 +1067,53 @@ extern "C" void vitral_panel_close(Panel *p) {
 extern "C" void vitral_panel_update(Panel *p, bool active, bool english,
                                     int mode, PanelText preedit, uint64_t page,
                                     const RECT *caret, const PanelText *words,
-                                    int count, int selected, bool glow,
-                                    bool activity) {
+                                    int count, int selected, uint32_t glowMask,
+                                    bool activity, float fontSize, int theme,
+                                    const PanelText *chips, int chipCount, PanelText preview,
+                                    bool previous, bool next) {
   if (!p)
     return;
-  if (active && !p->active)
-    p->refreshTheme();
+  p->configure(fontSize, theme);
+  std::vector<std::wstring> labels;
+  for (int i = 0; i < chipCount; ++i) labels.push_back(wideText(chips[i].view()));
+  auto body = wideText(preview.view());
+  const bool relabel = p->mode != mode || p->page != page;
+  if (p->mode != mode || !active) {
+    p->drawing = false;
+    p->points.clear();
+    p->strokes.clear();
+    p->glow = 0;
+  }
+  if (relabel || labels != p->chips || p->previous != previous || p->next != next || body != p->preview) {
+    if (body.compare(0, p->preview.size(), p->preview) != 0 || relabel) p->scroll = 0;
+    p->preview = std::move(body);
+    p->chips = std::move(labels);
+    p->previous = previous;
+    p->next = next;
+    p->choices.invalidate();
+  }
+  p->mode = mode;
+  p->page = page;
   if (p->english != english)
     p->status.invalidate();
   const auto preeditText = preedit.view();
-  const bool labelsChanged = p->updateChoices(words, std::clamp(count, 0, 5));
-  if (labelsChanged || p->preedit != preeditText || p->page != page ||
-      p->mode != mode) {
+  const bool labelsChanged = p->updateChoices(words, std::clamp(count, 0, 5), relabel);
+  if (labelsChanged || p->preedit != preeditText) {
     p->preedit = preeditText;
-    p->page = page;
     p->choices.invalidate();
-  } else if (!p->ink && p->selected != selected) {
+  } else if (p->selected != selected) {
     p->choices.redraw();
   }
   p->active = active;
   p->english = english;
-  p->ink = mode != 0;
-  p->mode = mode;
+  p->ink = mode == 1 || mode == 2;
   p->selected = selected;
   if (caret)
     p->caret = *caret;
-  if (glow && p->choices.wnd) {
+  if (relabel) p->glow = 0;
+  if (glowMask && p->choices.wnd) {
+    p->glowMask = glowMask;
+    p->choices.invalidate();
     p->glow = GetTickCount64() + handwriting::kRetroactiveHighlightDurationMs;
     SetTimer(p->choices.wnd, 2, handwriting::kRetroactiveHighlightDurationMs,
              nullptr);

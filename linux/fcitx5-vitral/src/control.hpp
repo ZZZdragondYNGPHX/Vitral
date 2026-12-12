@@ -61,7 +61,7 @@ private:
           command == "voice-preview" || command == "voice-stop" ||
           command == "import-lexicon" || command == "clipboard-ocr-image";
       if (fullSync || asyncNetworkOrHeavy ||
-          command == "clipboard-poll-current" || command == "clipboard-push" ||
+          command == "clipboard-entities" || command == "clipboard-poll-current" || command == "clipboard-push" ||
           command == "clipboard-push-image" || command == "clipboard-delete" ||
           command == "clipboard-edit" || command == "clipboard-set-group" ||
           command == "clipboard-set-ocr-text" || command == "clipboard-merge-paste" ||
@@ -82,6 +82,7 @@ private:
         return 1; // The bus thread replies after the service finishes.
       }
       if (command == "translate-selection" || command == "polish-selection" ||
+          command == "retroactive-fix" || command == "continuum-assist" ||
           command == "toggle-language" || command == "commit-text" ||
           command == "forward-paste" ||
           command == "set-preedit") {

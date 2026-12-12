@@ -770,4 +770,62 @@ class KeyboardInteractionTest {
             )
         )
     }
+
+    @Test
+    fun contextAndSelectionFailClosed() {
+        assertTrue(supportsContext(true, false, false, false))
+        assertFalse(supportsContext(true, true, false, false))
+        assertFalse(supportsContext(true, false, true, false))
+        assertFalse(supportsContext(true, false, false, true))
+        assertFalse(supportsContext(false, false, false, false))
+        assertFalse(EditorAnchor(2, -1, -1).collapsed)
+        assertFalse(EditorAnchor(2, 2, 3).collapsed)
+        assertTrue(EditorAnchor(2, 3, 2).selected)
+        val cursor = EditorAnchor(2, 3, 3)
+        assertTrue(cursor.collapsed)
+        assertFalse(cursor == cursor.copy(editor = 3))
+        assertFalse(cursor == cursor.copy(start = 2, end = 2))
+    }
+
+    @Test
+    fun predictionPrefixesKeepWhitespaceAndWholeScalars() {
+        assertEquals("  my-widget", predictionWord("  my-widget then"))
+        assertEquals("你好", predictionWord("你好世界"))
+        assertEquals("今天下午", predictionWord("今天下午，见"))
+        assertEquals("😀", predictionWord("😀!"))
+        assertEquals("", predictionWord("   "))
+    }
+
+    @Test
+    fun voiceLevelAndMotionRespectSilenceAndSettings() {
+        assertTrue(voiceBarHeight(0f, 1f, true) < voiceBarHeight(.12f, 1f, true))
+        assertEquals(voiceBarHeight(0f, 1f, false), voiceBarHeight(1f, 1f, false))
+        assertEquals(voiceBarHeight(1f, 1f, true), voiceBarHeight(2f, 1f, true))
+    }
+
+    @Test
+    fun patchRequiresExactRangeAndSurroundingTextAndEffectsAreTyped() {
+        assertTrue(validTailPatch("😀林言", 3, 4, "言", "妍", "😀林妍"))
+        assertFalse(validTailPatch("😀林言", 2, 3, "言", "妍", "😀林妍"))
+        assertFalse(validTailPatch("😀林言", 3, 4, "言", "妍", "😀李妍"))
+        assertFalse(validTailPatch("😀林言", 3, 5, "言", "妍", "😀林妍"))
+        for (type in listOf("eval_result", "insert_template", "insert_entity", "commit_text")) assertTrue(textEffect(type))
+        for (type in listOf("ai_transform", "run_shortcut", "patch_span", "complete_command", "unknown")) assertFalse(textEffect(type))
+    }
+
+    @Test
+    fun continuumRequiresTheRightPeerCapabilityAndFreshNonSensitiveBinding() {
+        fun accepts(sender: String = "phone", target: String = "pc", cap: String = "voice_mic",
+                    expires: Long = 11, revoked: Boolean = false, sensitive: Boolean = false) =
+            validOffer("phone", sender, target, cap, expires, 10, revoked, sensitive)
+        assertTrue(accepts())
+        assertTrue(accepts(cap = "draft_handoff"))
+        assertTrue(accepts(cap = "handwriting_pad"))
+        assertFalse(accepts(sender = "other"))
+        assertFalse(accepts(target = "phone"))
+        assertFalse(accepts(cap = "unknown"))
+        assertFalse(accepts(expires = 10))
+        assertFalse(accepts(revoked = true))
+        assertFalse(accepts(sensitive = true))
+    }
 }

@@ -6,6 +6,8 @@ use crate::eng::quanpin::{decode_quanpin_with_fuzzy, decode_xiaohe_long_context}
 use crate::eng::quanpin::decode_quanpin_context;
 use crate::eng::quanpin::{decode_quanpin_with_touch, decode_xiaohe_with_touch, FuzzyPairs, QuanpinCandidate};
 use crate::eng::spatial::TouchKeyHint;
+use super::segmenter::{format_mixed_join, segment_mixed_input, should_use_segmented_decode, SegmentKind};
+use crate::living::{CompositionSpan, SpanOrigin};
 use crate::eng::{CandidateItem, OpenCcMode, PageInfo, SchemaKind, TypoCorrectionLevel};
 use crate::imp::polyphone::RimeDictCorpus;
 use crate::imp::ImportedLexiconIndex;
@@ -19,6 +21,7 @@ use vitral_tokens::TOKENS;
 pub(crate) struct DecodedCandidate {
     pub item: CandidateItem,
     pub canonical: String,
+    pub segments: Vec<String>,
     pub consumed_len: usize,
     pub lm_score: f64,
     pub spatial_edits: u8,
@@ -50,8 +53,10 @@ impl DecodedCandidate {
                 function_action: None,
                 shortcut_code: None,
                 frecency_score: 0.0,
+                ..CandidateItem::default()
             },
             canonical: word.into(),
+            segments: Vec::new(),
             consumed_len,
             lm_score: 0.0,
             spatial_edits: 0,
@@ -79,6 +84,9 @@ pub struct PureRustEngine {
     english: OnceLock<Arc<EnglishDictionary>>,
     #[cfg(all(test, target_os = "linux", feature = "native-rime"))]
     pub(super) decode_calls: std::cell::Cell<usize>,
+    pub(super) editor_before: String,
+    pub(super) editor_after: String,
+    pub(super) scoped_memory: Vec<(String, String, f64, crate::memory::TermSourceRef)>,
     pub(super) confirmed_prefix: String,
     pub(super) confirming_initials: bool,
     pub fuzzy_pinyin: bool,
@@ -87,6 +95,7 @@ pub struct PureRustEngine {
     pub syllable_split: bool,
     pub page_index: usize,
     pub last_candidates: Vec<CandidateItem>,
+    snapshot_revision: u64,
 }
 
 impl PureRustEngine {
@@ -104,6 +113,9 @@ impl PureRustEngine {
             english: OnceLock::new(),
             #[cfg(all(test, target_os = "linux", feature = "native-rime"))]
             decode_calls: std::cell::Cell::new(0),
+            editor_before: String::new(),
+            editor_after: String::new(),
+            scoped_memory: Vec::new(),
             confirmed_prefix: String::new(),
             confirming_initials: false,
             fuzzy_pinyin: false,
@@ -112,6 +124,7 @@ impl PureRustEngine {
             syllable_split: false,
             page_index: 0,
             last_candidates: Vec::new(),
+            snapshot_revision: 0,
         }
     }
 
@@ -185,12 +198,9 @@ impl PureRustEngine {
             );
         }
 
+        self.snapshot_revision = self.snapshot_revision.wrapping_add(1).max(1);
         let pairs = self.query_all_candidates_with_canonical(
-            raw_input,
-            schema,
-            opencc_mode,
-            imported,
-            retention,
+            raw_input, schema, opencc_mode, imported, retention,
         );
         let items: Vec<CandidateItem> = pairs.into_iter().map(|(c, _)| c).collect();
 
@@ -240,7 +250,10 @@ impl PureRustEngine {
             false,
         )
         .into_iter()
-        .map(|c| (c.item, c.canonical))
+        .map(|mut c| {
+            c.item.stamp(self.snapshot_revision, schema, raw_input, c.consumed_len, &c.canonical);
+            (c.item, c.canonical)
+        })
         .collect()
     }
 
@@ -282,6 +295,7 @@ impl PureRustEngine {
                     function_action: None,
                     shortcut_code: None,
                     frecency_score,
+                    ..CandidateItem::default()
                 },
                 word,
                 weight,
@@ -440,9 +454,86 @@ impl PureRustEngine {
         adaptive: bool,
         touch_hints: Option<&[TouchKeyHint]>,
     ) -> (Vec<DecodedCandidate>, Option<(String, f64)>) {
+        if should_use_segmented_decode(raw_input) && !raw_input.contains(' ') {
+            return (self.segmented_candidates(raw_input, opencc_mode, imported, retention).0, None);
+        }
         let decoded = self.decode_candidates(raw_input, schema, imported, retention, touch_hints);
         self.rank_candidates(&decoded, raw_input, schema, opencc_mode, imported, retention,
             prev_context, app_id, adaptive, Some(self.english_dictionary()))
+    }
+
+    pub(super) fn segmented_candidates(
+        &self, raw: &str, mode: OpenCcMode, imported: Option<&ImportedLexiconIndex>,
+        retention: Option<&RetentionEngine>,
+    ) -> (Vec<DecodedCandidate>, Vec<CompositionSpan>) {
+        let mut parts = Vec::new();
+        let mut spans = Vec::new();
+        for segment in segment_mixed_input(raw) {
+            let mut code = segment.raw.as_str();
+            let mut suffix = "";
+            // The lexer keeps a trailing English word attached to the phonetic run.
+            if segment.kind == SegmentKind::Pinyin && code.len() <= 48
+                && !super::quanpin::legal_quanpin(code)
+            {
+                if let Some(split) = (1..code.len()).find(|&i| {
+                    lookup_core_english(&code[i..], retention).is_some()
+                        && super::quanpin::legal_quanpin(&code[..i])
+                }) {
+                    (code, suffix) = code.split_at(split);
+                }
+            }
+            let decoded = if segment.kind == SegmentKind::Pinyin {
+                self.decode_candidates(code, SchemaKind::RimeIce, imported, retention, None)
+                    .into_iter().find(|c| c.consumed_len == code.len()
+                        && c.text.chars().all(crate::ret::is_cjk)
+                        && super::quanpin::matches_exact_reading(&c.syllables, code, false))
+            } else {
+                None
+            };
+            if let Some(decoded) = decoded {
+                let text = pure_rust_opencc(mode, &decoded.text);
+                let edges = super::decoded_spans(code, &text, decoded.syllables, decoded.segments);
+                parts.push((SegmentKind::Pinyin, text));
+                spans.push(edges);
+            } else {
+                parts.push((segment.kind, code.to_owned()));
+                spans.push(vec![CompositionSpan {
+                    raw_code: code.to_owned(),
+                    ..CompositionSpan::new(code, SpanOrigin::Literal)
+                }]);
+            }
+            if !suffix.is_empty() {
+                parts.push((SegmentKind::English, suffix.to_owned()));
+                spans.push(vec![CompositionSpan {
+                    raw_code: suffix.to_owned(),
+                    ..CompositionSpan::new(suffix, SpanOrigin::Literal)
+                }]);
+            }
+        }
+        let mixed = format_mixed_join(&parts, true);
+        let mut offset = 0;
+        let mut living = Vec::new();
+        for ((_, text), edges) in parts.into_iter().zip(spans) {
+            if !mixed[offset..].starts_with(&text) {
+                living.push(CompositionSpan::new(" ", SpanOrigin::Literal));
+                offset += 1;
+            }
+            offset += text.len();
+            living.extend(edges);
+        }
+        let mut items = Vec::new();
+        if mixed != raw && living.iter().any(|s| s.origin == SpanOrigin::Pinyin) {
+            items.push(DecodedCandidate::language(&mixed, mixed.clone(), "中英", raw.len(), None).unwrap());
+        } else {
+            living = vec![CompositionSpan {
+                raw_code: raw.into(),
+                ..CompositionSpan::new(raw, SpanOrigin::Literal)
+            }];
+        }
+        let mut raw_item = DecodedCandidate::language(raw, raw.into(), "En/Token", raw.len(), None).unwrap();
+        raw_item.item.index = items.len();
+        items.push(raw_item);
+        (items, living)
     }
 
     pub(super) fn decode_candidates(
@@ -462,6 +553,11 @@ impl PureRustEngine {
         let corpus = self.get_corpus();
         let gram = self.get_gram();
         let fuzzy = if self.fuzzy_pinyin { self.fuzzy_pairs } else { FuzzyPairs::NONE };
+        let context = super::quanpin::DecodeContext {
+            left: if self.confirmed_prefix.is_empty() { &self.editor_before } else { &self.confirmed_prefix },
+            right: &self.editor_after,
+            terms: &self.scoped_memory,
+        };
         let mut decoded = match schema {
             SchemaKind::RimeIce => decode_quanpin_with_touch(
                 raw_input,
@@ -472,7 +568,7 @@ impl PureRustEngine {
                 40,
                 fuzzy,
                 self.syllable_split,
-                &self.confirmed_prefix,
+                context,
                 self.typo_correction_level,
                 touch_hints,
             ),
@@ -484,7 +580,7 @@ impl PureRustEngine {
                 retention,
                 40,
                 fuzzy,
-                &self.confirmed_prefix,
+                context,
                 self.typo_correction_level,
                 touch_hints,
             ),
@@ -633,6 +729,7 @@ impl PureRustEngine {
             let single_syllable = cand.syllables.len() == 1;
             let comment = cand.syllables.join(" ");
             let item = CandidateItem {
+                scoped_sources: cand.scoped_sources.clone(),
                 index: 0,
                 text: converted,
                 comment,
@@ -642,10 +739,12 @@ impl PureRustEngine {
                 function_action: None,
                 shortcut_code: None,
                 frecency_score: frec,
+                ..CandidateItem::default()
             };
             let decoded = DecodedCandidate {
                 item,
                 canonical: cand.text.clone(),
+                segments: cand.segments.clone(),
                 consumed_len: cand.consumed_len,
                 lm_score: cand.score - cand.full_span_frecency_bonus,
                 spatial_edits: cand.spatial_edits,
@@ -917,8 +1016,10 @@ impl PureRustEngine {
                             function_action: None,
                             shortcut_code: None,
                             frecency_score,
+                            ..CandidateItem::default()
                         },
                         canonical: word.clone(),
+                        segments: Vec::new(),
                         consumed_len: raw_input.len(),
                         lm_score,
                         spatial_edits,
@@ -940,8 +1041,10 @@ impl PureRustEngine {
                     function_action: None,
                     shortcut_code: None,
                     frecency_score: 0.0,
+                    ..CandidateItem::default()
                 },
                 canonical: raw_input.to_string(),
+                segments: Vec::new(),
                 consumed_len: raw_input.len(),
                 lm_score: 0.0,
                 spatial_edits: 0,

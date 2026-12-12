@@ -580,6 +580,30 @@ pub unsafe extern "C" fn vitral_process_key(
 }
 
 #[no_mangle]
+/// Process a Unicode scalar without interpreting it as a platform keysym.
+///
+/// # Safety
+/// Pass a live engine and release the returned string with vitral_free_result.
+pub unsafe extern "C" fn vitral_process_text_char(
+    engine: *mut VitralEngine,
+    codepoint: u32,
+    modifiers: u32,
+    swipe_dir: VitralSwipeDir,
+) -> VitralStringResult {
+    guard_result(|| {
+        let result = unsafe { engine_ref(engine) }.and_then(|core| {
+            let ch = char::from_u32(codepoint)
+                .ok_or_else(|| VitralError::InvalidArgument("invalid Unicode scalar".into()))?;
+            core.process_text_char(ch, modifiers, SwipeDir::try_from(swipe_dir)?)
+        });
+        match result {
+            Ok(action) => VitralStringResult::ok_json(&action),
+            Err(e) => VitralStringResult::from_core_err(e),
+        }
+    })
+}
+
+#[no_mangle]
 /// Process a key with up to two alternate lowercase ASCII keys. Zero means absent.
 ///
 /// # Safety
@@ -1043,6 +1067,19 @@ pub unsafe extern "C" fn vitral_voice_start(engine: *mut VitralEngine) -> Vitral
     guard_status(|| match unsafe { engine_ref(engine) } {
         Ok(core) => {
             core.voice_start();
+            VitralStatus::Ok
+        }
+        Err(e) => map_error(&e),
+    })
+}
+
+#[no_mangle]
+/// # Safety
+/// Pass a live engine. Cancels recording and releases the audio buffer.
+pub unsafe extern "C" fn vitral_voice_cancel(engine: *mut VitralEngine) -> VitralStatus {
+    guard_status(|| match unsafe { engine_ref(engine) } {
+        Ok(core) => {
+            core.voice_cancel();
             VitralStatus::Ok
         }
         Err(e) => map_error(&e),

@@ -5,10 +5,11 @@ use crate::imp::LexiconImportArtifact;
 use crate::offline_guard::OfflineGuard;
 use crate::ret::RetentionCrdtDelta;
 use crate::sync::{
-    base64_decode, base64_encode, decode_clipboard_ring_jsonl, decrypt_envelope,
-    encode_clipboard_ring_jsonl, encrypt_envelope, sha256_hex, zstd_compress, zstd_decompress,
+    base64_decode, base64_encode, decode_clipboard_history, decrypt_envelope, decrypt_envelope_auto,
+    encode_clipboard_ring_jsonl, encrypt_envelope, encrypt_envelope_v2, is_envelope, sha256_hex,
+    zstd_compress, zstd_decompress,
     CleanupResult, LexiconSnapshotPayload, ProfileBackup, RelayPollResult, RelayReceivedItem,
-    RelaySendResult, RestoreResult,
+    HistoryDeletions, RelaySendResult, RestoreResult, StagedRelayFile, V2_MAGIC,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use opendal::layers::TimeoutLayer;
@@ -687,8 +688,8 @@ struct RelayPayloadEnvelope {
     vitral_relay: u32,
     is_file: bool,
     file_name: String,
-    #[serde(default)]
-    content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     payload_b64: Option<String>,
 }
@@ -697,8 +698,10 @@ impl RelayPayloadEnvelope {
     fn decode_payload_bytes(&self) -> Result<Vec<u8>, VitralError> {
         if let Some(ref b64) = self.payload_b64 {
             base64_decode(b64)
+        } else if let Some(content) = &self.content {
+            Ok(content.as_bytes().to_vec())
         } else {
-            Ok(self.content.as_bytes().to_vec())
+            Err(VitralError::Integrity("relay body is missing".into()))
         }
     }
 }
@@ -750,24 +753,43 @@ pub fn upload_profile_config(
     client.write_bytes("profile/config.json.enc", &encrypted)
 }
 
-fn decode_valid_clipboard_ring(data: &[u8]) -> Result<Vec<ClipboardEntry>, VitralError> {
-    let entries = decode_clipboard_ring_jsonl(data)?;
-    for entry in &entries {
+fn decode_valid_clipboard_ring(data: &[u8]) -> Result<(Vec<ClipboardEntry>, HistoryDeletions), VitralError> {
+    let (mut entries, deletions) = decode_clipboard_history(data)?;
+    for entry in &mut entries {
         entry.validate_shape().map_err(|error| {
             VitralError::Integrity(format!("invalid cloud clipboard entry: {error}"))
         })?;
+        if crate::clip::clamp_future_timestamp(entry) {
+            // History is polled repeatedly. A drifting timestamp must not refresh the current copy.
+            entry.timestamp_ms = 0;
+        }
     }
-    Ok(entries)
+    Ok((entries, deletions))
+}
+
+const TOMBSTONES: &str = "clipboard/tombstones_v2.json.enc";
+
+fn decode_tombstones(blob: &[u8], key: Option<&str>) -> Result<HistoryDeletions, VitralError> {
+    if !blob.starts_with(V2_MAGIC) {
+        return Err(VitralError::Integrity("invalid clipboard tombstone envelope".into()));
+    }
+    let bytes = decrypt_envelope_auto(blob, key, "clipboard_tombstones", TOMBSTONES)?;
+    serde_json::from_slice(&bytes).map_err(|e| VitralError::Integrity(e.to_string()))
 }
 
 fn read_clipboard_ring(
     client: &KoofrDavClient,
     key: Option<&str>,
 ) -> Result<Option<Vec<ClipboardEntry>>, VitralError> {
-    client
-        .read_bytes_opt("clipboard/history_ring.jsonl.enc")?
-        .map(|enc| decode_valid_clipboard_ring(&decrypt_envelope(&enc, key)?))
-        .transpose()
+    let Some(enc) = client.read_bytes_opt("clipboard/history_ring.jsonl.enc")? else {
+        return Ok(None);
+    };
+    let (mut ring, _) = decode_valid_clipboard_ring(&decrypt_envelope(&enc, key)?)?;
+    if let Some(blob) = client.read_bytes_opt(TOMBSTONES)? {
+        let deleted = decode_tombstones(&blob, key)?;
+        ring.retain(|entry| !deleted.deleted_tombstones.contains_key(&entry.id));
+    }
+    Ok(Some(ring))
 }
 
 pub fn download_clipboard_ring(
@@ -801,7 +823,9 @@ pub(crate) fn merge_clipboard_ring(
             .push("history_ring.jsonl.enc");
     }
     let client = dav_http_client(true)?;
-    let request = |method| {
+    let tombstones_url = url.join("tombstones_v2.json.enc")
+        .map_err(|e| VitralError::InvalidArgument(e.to_string()))?;
+    let request = |method, url: &reqwest::Url| {
         let req = client.request(method, url.clone());
         if let Some(user) = cfg.username.as_ref() {
             req.basic_auth(user, cfg.password.as_ref())
@@ -813,7 +837,7 @@ pub(crate) fn merge_clipboard_ring(
         for _ in 0..4 {
             let conditional = network_runtime()?.block_on(async {
                 let (enc, tag) = send_http(guard, "read clipboard revision", async {
-                    let reply = request(reqwest::Method::GET)
+                    let reply = request(reqwest::Method::GET, &url)
                         .send()
                         .await
                         .map_err(dav_http_error)?;
@@ -827,26 +851,67 @@ pub(crate) fn merge_clipboard_ring(
                 })
                 .await?;
                 let missing = enc.is_none();
-                let cloud = match enc {
+                if !missing && tag.is_none() {
+                    return Err(VitralError::Io("WebDAV clipboard history response is missing ETag".into()));
+                }
+                let (cloud, deletions) = match enc {
                     Some(enc) => decode_valid_clipboard_ring(&decrypt_envelope(
                         &enc,
                         cfg.sync_key.as_deref(),
                     )?)?,
-                    None => local
+                    None => (local
                         .iter()
                         .filter(|entry| entry.kind != crate::clip::ClipboardKind::Image)
                         .cloned()
-                        .collect(),
+                        .collect(), HistoryDeletions::default()),
                 };
+                // Publish deletions first. A crash between PUTs must fail closed on every reader.
+                let (mut remote, tomb_tag, missing_tombs) = send_http(guard, "read clipboard deletions", async {
+                    let reply = request(reqwest::Method::GET, &tombstones_url).send().await.map_err(dav_http_error)?;
+                    if reply.status() == reqwest::StatusCode::NOT_FOUND {
+                        return Ok((HistoryDeletions::default(), None, true));
+                    }
+                    let reply = reply.error_for_status().map_err(dav_http_error)?;
+                    let tag = reply.headers().get(reqwest::header::ETAG).cloned();
+                    let blob = reply.bytes().await.map_err(dav_http_error)?;
+                    Ok((decode_tombstones(&blob, cfg.sync_key.as_deref())?, tag, false))
+                }).await?;
+                let mut dirty = false;
+                for (id, time) in changes.deleted_tombstones.iter().chain(deletions.deleted_tombstones.iter()) {
+                    if remote.deleted_tombstones.get(id).is_none_or(|old| old < time) {
+                        remote.deleted_tombstones.insert(id.clone(), *time);
+                        dirty = true;
+                    }
+                }
+                if dirty {
+                    let bytes = serde_json::to_vec(&remote).map_err(|e| VitralError::Internal(e.to_string()))?;
+                    let data = encrypt_envelope_v2(&bytes, cfg.sync_key.as_deref(), "clipboard_tombstones", TOMBSTONES)?;
+                    let put = request(reqwest::Method::PUT, &tombstones_url);
+                    let put = if missing_tombs {
+                        put.header(reqwest::header::IF_NONE_MATCH, "*")
+                    } else {
+                        put.header(reqwest::header::IF_MATCH, tomb_tag.ok_or_else(||
+                            VitralError::Io("WebDAV clipboard deletions response is missing ETag".into()))?)
+                    };
+                    let response = send_http(guard, "write clipboard deletions", async {
+                        put.body(data).send().await.map_err(dav_http_error)
+                    }).await?;
+                    match response.status() {
+                        reqwest::StatusCode::PRECONDITION_FAILED => return Ok(None),
+                        reqwest::StatusCode::CONFLICT | reqwest::StatusCode::NOT_FOUND if missing_tombs =>
+                            return Ok(Some((false, vec![]))),
+                        _ => { response.error_for_status().map_err(dav_http_error)?; }
+                    }
+                }
+                let mut changes = changes.clone();
+                changes.deleted_tombstones = std::mem::take(&mut remote.deleted_tombstones);
                 let merged = changes.merge(cloud, local, capacity, fresh_image_ids);
                 for entry in &merged {
                     entry.validate_shape()?;
                 }
-                let data = encrypt_envelope(
-                    &encode_clipboard_ring_jsonl(&merged)?,
-                    cfg.sync_key.as_deref(),
-                )?;
-                let mut put = request(reqwest::Method::PUT);
+                let jsonl = encode_clipboard_ring_jsonl(&merged)?;
+                let data = encrypt_envelope(&jsonl, cfg.sync_key.as_deref())?;
+                let mut put = request(reqwest::Method::PUT, &url);
                 if missing {
                     put = put.header(reqwest::header::IF_NONE_MATCH, "*");
                 } else {
@@ -963,7 +1028,7 @@ pub(crate) fn sync_current_copy_with_upload(
                     })));
                 }
                 let missing = status == reqwest::StatusCode::NOT_FOUND;
-                let cloud = data
+                let mut cloud = data
                     .map(|data| {
                         serde_json::from_slice::<ClipboardEntry>(&decrypt_envelope(
                             &data,
@@ -972,9 +1037,13 @@ pub(crate) fn sync_current_copy_with_upload(
                         .map_err(|e| VitralError::Parse(e.to_string()))
                     })
                     .transpose()?;
+                if let Some(entry) = &cloud {
+                    crate::clip::validate_timestamp(entry.timestamp_ms)?;
+                }
+                let skewed = cloud.as_mut().is_some_and(crate::clip::clamp_future_timestamp);
                 let local = match local {
                     Some(local)
-                        if cloud.as_ref().is_none_or(|e| {
+                        if skewed || cloud.as_ref().is_none_or(|e| {
                             crate::clip::copy_order(e) < crate::clip::copy_order(local)
                         }) =>
                     {
@@ -988,6 +1057,7 @@ pub(crate) fn sync_current_copy_with_upload(
                     }
                 };
                 let mut local = local.clone();
+                crate::clip::clamp_future_timestamp(&mut local);
                 before_publish(&mut local)?;
                 let mut put = request(reqwest::Method::PUT);
                 if missing {
@@ -1212,7 +1282,7 @@ pub fn upload_koofr_relay(
     validate_safe_id("transfer_id", transfer_id)?;
     let client = KoofrDavClient::connect(guard, cfg)?;
     let utf8_text = std::str::from_utf8(payload_bytes).ok();
-    let content = utf8_text.map(str::to_string).unwrap_or_default();
+    let content = utf8_text.filter(|_| !is_file).map(str::to_owned);
     let payload_b64 = if is_file || utf8_text.is_none() {
         Some(base64_encode(payload_bytes))
     } else {
@@ -1227,7 +1297,7 @@ pub fn upload_koofr_relay(
     };
     let plaintext = serde_json::to_vec(&env)
         .map_err(|e| VitralError::Internal(format!("relay envelope encode failed: {e}")))?;
-    let enc_bytes = encrypt_envelope(&plaintext, cfg.sync_key.as_deref())?;
+    let enc_bytes = encrypt_envelope_v2(&plaintext, cfg.sync_key.as_deref(), "relay_payload", transfer_id)?;
     let enc_sha256 = sha256_hex(&enc_bytes);
 
     let meta = RelayMeta {
@@ -1242,6 +1312,7 @@ pub fn upload_koofr_relay(
     };
     let meta_bytes = serde_json::to_vec(&meta)
         .map_err(|e| VitralError::Internal(format!("relay meta encode failed: {e}")))?;
+    let meta_bytes = encrypt_envelope_v2(&meta_bytes, cfg.sync_key.as_deref(), "relay_meta", transfer_id)?;
 
     client.write_bytes(&format!("relay/{transfer_id}.enc"), &enc_bytes)?;
     client.write_bytes(&format!("relay/{transfer_id}.meta.json"), &meta_bytes)?;
@@ -1255,122 +1326,154 @@ pub fn upload_koofr_relay(
     })
 }
 
+fn decode_relay_meta(
+    bytes: &[u8],
+    path: &str,
+    key: Option<&str>,
+) -> Result<RelayMeta, VitralError> {
+    let id = path.strip_prefix("relay/").and_then(|s| s.strip_suffix(".meta.json"))
+        .ok_or_else(|| VitralError::Integrity("invalid relay metadata path".into()))?;
+    validate_safe_id("transfer_id", id)?;
+    let plain;
+    let json = if is_envelope(bytes) {
+        plain = decrypt_envelope_auto(bytes, key, "relay_meta", id)?;
+        plain.as_slice()
+    } else {
+        bytes
+    };
+    let mut meta: RelayMeta = serde_json::from_slice(json)
+        .map_err(|e| VitralError::Integrity(format!("invalid relay meta {path}: {e}")))?;
+    if meta.transfer_id.is_empty() && !bytes.starts_with(V2_MAGIC) {
+        meta.transfer_id = id.to_owned();
+    }
+    if meta.transfer_id != id {
+        return Err(VitralError::Integrity("relay metadata ID mismatch".into()));
+    }
+    Ok(meta)
+}
+
+fn decode_relay_item(
+    encrypted: &[u8],
+    meta: &RelayMeta,
+    key: Option<&str>,
+    authenticated_meta: bool,
+) -> Result<RelayReceivedItem, VitralError> {
+    let id = &meta.transfer_id;
+    if meta.sha256.trim().is_empty() {
+        return Err(VitralError::Integrity(format!("relay meta missing sha256 for {id}")));
+    }
+    if !sha256_hex(encrypted).eq_ignore_ascii_case(meta.sha256.trim())
+        || (meta.size != 0 && meta.size != encrypted.len())
+    {
+        return Err(VitralError::Integrity(format!("relay SHA-256 mismatch for {id}")));
+    }
+    if encrypted.starts_with(V2_MAGIC) != authenticated_meta {
+        return Err(VitralError::Integrity("relay envelope version mismatch".into()));
+    }
+    let plain = decrypt_envelope_auto(encrypted, key, "relay_payload", id)?;
+    let (raw_bytes, is_file, name) = match serde_json::from_slice::<RelayPayloadEnvelope>(&plain) {
+        Ok(env) => {
+            if env.vitral_relay != 1
+                || (authenticated_meta && (env.is_file != meta.is_file || env.file_name != meta.file_name))
+            {
+                return Err(VitralError::Integrity("invalid relay payload metadata".into()));
+            }
+            (env.decode_payload_bytes()?, env.is_file, env.file_name)
+        }
+        // Legacy senders also used raw v1 bytes. A corrupt JSON envelope is never a raw file.
+        Err(_) if !authenticated_meta && !plain.trim_ascii_start().starts_with(b"{") => {
+            (plain, meta.is_file, meta.file_name.clone())
+        }
+        Err(e) => return Err(VitralError::Integrity(format!("invalid relay payload: {e}"))),
+    };
+    if !is_file {
+        std::str::from_utf8(&raw_bytes)
+            .map_err(|e| VitralError::Integrity(format!("relay UTF-8 decode failed: {e}")))?;
+    }
+    Ok(RelayReceivedItem {
+        transfer_id: id.clone(),
+        raw_bytes,
+        is_file,
+        file_name: (!name.is_empty()).then_some(name),
+    })
+}
+
+pub(crate) fn poll_relay(
+    guard: &OfflineGuard,
+    cfg: Option<&DavConfig>,
+    local_device_id: &str,
+    staging_dir: Option<&std::path::Path>,
+) -> Result<(Vec<StagedRelayFile>, usize), VitralError> {
+    guard.require_online("koofr_relay_poll")?;
+    let Some(cfg) = cfg else { return Ok((Vec::new(), 0)) };
+    let client = KoofrDavClient::connect(guard, cfg)?;
+    let mut paths: Vec<_> = client.list_dir("relay/")?.into_iter()
+        .filter(|entry| !entry.metadata().is_dir())
+        .map(|entry| entry.path().trim_start_matches('/').to_owned())
+        .filter(|path| path.starts_with("relay/") && path.ends_with(".meta.json"))
+        .collect();
+    paths.sort();
+    let key = client.sync_key.as_deref();
+    let mut received = Vec::new();
+    let mut deleted = 0;
+    let mut first_error = None;
+    for path in paths {
+        let result = (|| {
+            let Some(bytes) = client.read_bytes_opt(&path)? else { return Ok(()) };
+            let meta = decode_relay_meta(&bytes, &path, key)?;
+            if !meta.target_device_id.is_empty() && meta.target_device_id != local_device_id {
+                return Ok(());
+            }
+            let enc_path = format!("relay/{}.enc", meta.transfer_id);
+            let Some(enc) = client.read_bytes_opt(&enc_path)? else { return Ok(()) };
+            let item = decode_relay_item(&enc, &meta, key, bytes.starts_with(V2_MAGIC))?;
+            // Persist/return the individual receipt even if a DELETE or a later file fails.
+            let dir = staging_dir.ok_or_else(|| VitralError::InvalidArgument("暂存收件需要 data_dir".into()))?;
+            let mut file = StagedRelayFile::stage(
+                dir, &item.transfer_id,
+                item.file_name.as_deref().unwrap_or(if item.is_file { "payload.bin" } else { "note.txt" }),
+                &item.raw_bytes, &meta.source_device_id, "webdav",
+            )?;
+            file.is_file = item.is_file;
+            received.push(file);
+            client.delete_file(&enc_path)?;
+            deleted += 1;
+            client.delete_file(&path)?;
+            deleted += 1;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let offline = matches!(error, VitralError::PureOfflineViolation(_));
+            first_error.get_or_insert(error);
+            if offline { break; }
+        }
+    }
+    if received.is_empty() {
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+    }
+    Ok((received, deleted))
+}
+
+/// Receipts contain the verified plaintext hash and local path, never the file bytes.
+pub fn poll_koofr_relay_staged(
+    guard: &OfflineGuard,
+    cfg: Option<&DavConfig>,
+    local_device_id: &str,
+    staging_dir: &std::path::Path,
+) -> Result<Vec<StagedRelayFile>, VitralError> {
+    poll_relay(guard, cfg, local_device_id, Some(staging_dir)).map(|(files, _)| files)
+}
+
 pub fn poll_koofr_relay_with_config(
     guard: &OfflineGuard,
     cfg: Option<&DavConfig>,
     local_device_id: &str,
 ) -> Result<RelayPollResult, VitralError> {
-    guard.require_online("koofr_relay_poll")?;
-    let Some(cfg) = cfg else {
-        return Ok(RelayPollResult {
-            received: Vec::new(),
-            deleted_count: 0,
-            received_items: Vec::new(),
-        });
-    };
-
-    let client = KoofrDavClient::connect(guard, cfg)?;
-    let entries = client.list_dir("relay/")?;
-    let mut meta_paths: Vec<String> = entries
-        .into_iter()
-        .map(|e| e.path().trim_start_matches('/').to_string())
-        .filter(|p| p.ends_with(".meta.json"))
-        .collect();
-    meta_paths.sort();
-
-    let mut received = Vec::new();
-    let mut received_items = Vec::new();
-    let mut deleted_count = 0usize;
-
-    for meta_path in meta_paths {
-        let Some(meta_bytes) = client.read_bytes_opt(&meta_path)? else {
-            continue;
-        };
-        let meta: RelayMeta = serde_json::from_slice(&meta_bytes)
-            .map_err(|e| VitralError::Integrity(format!("invalid relay meta {meta_path}: {e}")))?;
-        if !meta.target_device_id.is_empty()
-            && !local_device_id.is_empty()
-            && meta.target_device_id != local_device_id
-        {
-            continue;
-        }
-        let stem = meta_path.strip_suffix(".meta.json").unwrap_or(&meta_path);
-        let enc_path = format!("{stem}.enc");
-        let Some(enc_bytes) = client.read_bytes_opt(&enc_path)? else {
-            continue;
-        };
-
-        let expected_sha = meta.sha256.trim().to_ascii_lowercase();
-        if expected_sha.is_empty() {
-            return Err(VitralError::Integrity(format!(
-                "relay meta missing sha256 for {}",
-                meta.transfer_id
-            )));
-        }
-        let actual_sha = sha256_hex(&enc_bytes);
-        if actual_sha != expected_sha {
-            return Err(VitralError::Integrity(format!(
-                "relay SHA-256 mismatch for {}: expected {}, actual {}",
-                meta.transfer_id, meta.sha256, actual_sha
-            )));
-        }
-
-        let plaintext = decrypt_envelope(&enc_bytes, client.sync_key.as_deref())?;
-        let (text, item) = if let Ok(env) = serde_json::from_slice::<RelayPayloadEnvelope>(&plaintext) {
-            let raw_bytes = env.decode_payload_bytes()?;
-            let text_val = if !env.content.is_empty() || raw_bytes.is_empty() {
-                env.content.clone()
-            } else if let Ok(s) = std::str::from_utf8(&raw_bytes) {
-                s.to_string()
-            } else {
-                String::from_utf8_lossy(&raw_bytes).into_owned()
-            };
-            let fname = if env.file_name.is_empty() {
-                None
-            } else {
-                Some(env.file_name)
-            };
-            let item = RelayReceivedItem {
-                transfer_id: meta.transfer_id.clone(),
-                raw_bytes,
-                is_file: env.is_file,
-                file_name: fname,
-            };
-            (text_val, item)
-        } else {
-            let text_val = match std::str::from_utf8(&plaintext) {
-                Ok(s) => s.to_string(),
-                Err(e) if !meta.is_file => {
-                    return Err(VitralError::Integrity(format!("relay UTF-8 decode failed: {e}")));
-                }
-                Err(_) => String::from_utf8_lossy(&plaintext).into_owned(),
-            };
-            let fname = if meta.file_name.is_empty() {
-                None
-            } else {
-                Some(meta.file_name.clone())
-            };
-            let item = RelayReceivedItem {
-                transfer_id: meta.transfer_id.clone(),
-                raw_bytes: plaintext,
-                is_file: meta.is_file,
-                file_name: fname,
-            };
-            (text_val, item)
-        };
-
-        client.delete_file(&enc_path)?;
-        client.delete_file(&meta_path)?;
-        deleted_count += 2;
-        received.push(text);
-        received_items.push(item);
-    }
-
-    Ok(RelayPollResult {
-        received,
-        deleted_count,
-        received_items,
-    })
+    // This legacy Rust entry has no staging directory. Never acknowledge a transfer here.
+    poll_relay(guard, cfg, local_device_id, None)?;
+    Ok(RelayPollResult { received: vec![], received_items: vec![], deleted_count: 0 })
 }
 
 pub fn cleanup_koofr_orphans_with_config(
@@ -1411,7 +1514,7 @@ pub fn cleanup_koofr_orphans_with_config(
         if mtime.is_none() && rel.ends_with(".meta.json") {
             match client.read_bytes_opt(&rel) {
                 Ok(Some(meta_bytes)) => {
-                    mtime = serde_json::from_slice::<RelayMeta>(&meta_bytes)
+                    mtime = decode_relay_meta(&meta_bytes, &rel, client.sync_key.as_deref())
                         .ok()
                         .and_then(|meta| DateTime::parse_from_rfc3339(&meta.created_at_utc).ok())
                         .map(SystemTime::from);
@@ -1529,9 +1632,7 @@ pub fn fetch_backup_from_koofr(
         let Some(cbor) = client.read_bytes_opt(&p)? else {
             continue;
         };
-        let art: LexiconImportArtifact = ciborium::from_reader(cbor.as_slice())
-            .map_err(|e| VitralError::Integrity(format!("corrupt lexicon import {p}: {e}")))?;
-        import_artifacts.push(art);
+        import_artifacts.push(decode_lexicon_import(&cbor, sync_key, &p)?);
         snapshots_applied += 1;
     }
 
@@ -1608,8 +1709,6 @@ pub fn put_lexicon_import_artifact(
     filename: &str,
     bytes: &[u8],
 ) -> Result<String, VitralError> {
-    guard.require_online("koofr_lexicon_import_put")?;
-    validate_safe_id("filename", filename)?;
     let cfg = DavConfig {
         endpoint: endpoint.to_string(),
         username: username.map(str::to_string),
@@ -1617,10 +1716,47 @@ pub fn put_lexicon_import_artifact(
         root: root.map(str::to_string),
         sync_key: None,
     };
-    let client = KoofrDavClient::connect(guard, &cfg)?;
+    put_lexicon_import_with_config(guard, &cfg, filename, bytes)
+}
+
+pub fn put_lexicon_import_with_config(
+    guard: &OfflineGuard,
+    cfg: &DavConfig,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<String, VitralError> {
+    guard.require_online("koofr_lexicon_import_put")?;
+    validate_safe_id("filename", filename)?;
+    if filename.ends_with(".fallback.cbor")
+        && crate::sync::encryption_security_level(cfg.sync_key.as_deref())
+            == crate::sync::EncryptionSecurityLevel::UserKeyV2
+    {
+        return Err(VitralError::InvalidArgument("reserved fallback import name".into()));
+    }
+    let client = KoofrDavClient::connect(guard, cfg)?;
     let rel_file = format!("lexicon/imports/{filename}");
-    client.write_bytes(&rel_file, bytes)?;
+    let enc = encrypt_envelope_v2(bytes, cfg.sync_key.as_deref(), "lexicon_import", &rel_file)?;
+    client.write_bytes(&rel_file, &enc)?;
     Ok(format!("/Koofr/{}/{rel_file}", client.clean_root()))
+}
+
+fn decode_lexicon_import(
+    bytes: &[u8],
+    key: Option<&str>,
+    path: &str,
+) -> Result<LexiconImportArtifact, VitralError> {
+    let decoded;
+    let cbor = if is_envelope(bytes) {
+        // Only the explicitly marked keyless writer uses the compatibility key.
+        // Never retry a failed user-key authentication with a different key.
+        let key = if path.ends_with(".fallback.cbor") { None } else { key };
+        decoded = decrypt_envelope_auto(bytes, key, "lexicon_import", path)?;
+        decoded.as_slice()
+    } else {
+        bytes
+    };
+    ciborium::from_reader(cbor)
+        .map_err(|e| VitralError::Integrity(format!("corrupt lexicon import {path}: {e}")))
 }
 
 #[cfg(test)]
@@ -2049,5 +2185,218 @@ mod http_device_tests {
             );
             assert!(request.contains("user-agent: vitral/"), "{request}");
         }
+    }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+    use parking_lot::Mutex;
+    use std::fs;
+    use std::sync::mpsc;
+
+    type Objects = Mutex<HashMap<String, Vec<u8>>>;
+
+    // Record what actually crossed HTTP. In particular, inspect the filesystem at DELETE time.
+    fn with_dav(before_delete: impl Fn(&str) + Sync, run: impl FnOnce(&DavConfig, &Objects)) {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let cfg = DavConfig {
+            endpoint: format!("http://{}", server.server_addr()),
+            sync_key: Some("private-sync-key".into()),
+            ..Default::default()
+        };
+        let objects = &Objects::default();
+        let (stop, stopping) = mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let before_delete = &before_delete;
+            scope.spawn(move || {
+                while stopping.try_recv() == Err(mpsc::TryRecvError::Empty) {
+                    let Some(mut req) = server.recv_timeout(Duration::from_millis(30)).unwrap() else {
+                        continue;
+                    };
+                    let path = req.url().trim_start_matches("/Vitral/").to_owned();
+                    let mut body = Vec::new();
+                    req.as_reader().read_to_end(&mut body).unwrap();
+                    let mut files = objects.lock();
+                    let (code, data) = match req.method().as_str() {
+                        "GET" => match files.get(&path) {
+                            Some(data) => (200, data.clone()),
+                            None => (404, vec![]),
+                        },
+                        "PUT" => {
+                            files.insert(path, body);
+                            (201, vec![])
+                        }
+                        "DELETE" => {
+                            before_delete(&path);
+                            files.remove(&path);
+                            (204,vec![])
+                        }
+                        "MKCOL" => (201, vec![]),
+                        "PROPFIND" => {
+                            let mut xml = String::from(r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">"#);
+                            xml.push_str(&format!("<d:response><d:href>/Vitral/{path}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype><d:getlastmodified>Thu, 01 Jan 2026 00:00:00 GMT</d:getlastmodified></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"));
+                            for (p, data) in files.iter().filter(|(p, _)| p.starts_with(&path)) {
+                                xml.push_str(&format!("<d:response><d:href>/Vitral/{p}</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>{}</d:getcontentlength><d:getlastmodified>Thu, 01 Jan 2026 00:00:00 GMT</d:getlastmodified></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>", data.len()));
+                            }
+                            xml.push_str("</d:multistatus>");
+                            (207, xml.into_bytes())
+                        }
+                        other => panic!("unexpected HTTP method {other}"),
+                    };
+                    let mut response = tiny_http::Response::from_data(data).with_status_code(code);
+                    response.add_header(tiny_http::Header::from_bytes("ETag", "\"v1\"").unwrap());
+                    req.respond(response).unwrap();
+                }
+            });
+            run(&cfg, objects);
+            drop(stop);
+        });
+    }
+
+    #[test]
+    fn core_import_lexicon_uses_configured_user_key() {
+        with_dav(|_| panic!("no deletes"), |cfg, objects| {
+            let dir = std::env::temp_dir().join(format!("vitral-import-key-{}",std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("words.tsv");
+            std::fs::write(&path, "林妍\tlin yan\t200\n").unwrap();
+            let settings = serde_json::json!({"data_dir":dir,"koofr_endpoint":cfg.endpoint,
+                "sync_key":cfg.sync_key,"background_sync":true,"assets_dir":"/missing-assets"});
+            let core = crate::VitralCore::init(&settings.to_string()).unwrap();
+            let report = core.import_lexicon(&path,crate::imp::LexiconFormat::Tsv).unwrap();
+            assert_eq!(report.imported_count,1);
+            drop(core);
+            let files = objects.lock();
+            let (path, blob) = files.iter().find(|(path,_)| path.starts_with("lexicon/imports/")).unwrap();
+            assert!(!path.ends_with(".fallback.cbor"));
+            assert!(blob.starts_with(V2_MAGIC));
+            assert!(decode_lexicon_import(blob,None,path).is_err());
+            assert!(decode_lexicon_import(blob,cfg.sync_key.as_deref(),path).is_ok());
+            std::fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
+    #[test]
+    fn lexicon_import_upload_is_bound_to_path_and_restores_legacy_cbor() {
+        let guard = OfflineGuard::new(false);
+        let art = LexiconImportArtifact {
+            schema_version:1, source_filename:"private.tsv".into(), format:crate::imp::LexiconFormat::Tsv,
+            sha256:sha256_hex(b"[]"), entry_count:0, entries:vec![],
+        };
+        let mut cbor = vec![];
+        ciborium::into_writer(&art, &mut cbor).unwrap();
+        with_dav(|_| panic!("no deletes"), |cfg, objects| {
+            put_lexicon_import_with_config(&guard, cfg, "words.cbor", &cbor).unwrap();
+            let path = "lexicon/imports/words.cbor";
+            let blob = objects.lock()[path].clone();
+            assert!(blob.starts_with(V2_MAGIC));
+            assert!(!blob.windows(11).any(|w| w == b"private.tsv"));
+            assert!(decode_lexicon_import(&blob, None, path).is_err());
+            assert!(decode_lexicon_import(&blob, cfg.sync_key.as_deref(), "lexicon/imports/moved.cbor").is_err());
+            objects.lock().insert("lexicon/imports/old.cbor".into(), cbor.clone());
+            objects.lock().insert("lexicon/imports/v1.cbor".into(), encrypt_envelope(&cbor, cfg.sync_key.as_deref()).unwrap());
+            let restored = fetch_backup_from_koofr(&guard, cfg).unwrap();
+            assert_eq!(restored.import_artifacts.len(),3);
+            assert!(restored.import_artifacts.iter().all(|artifact| artifact.source_filename == art.source_filename));
+            objects.lock().get_mut(path).unwrap()[24] ^= 1;
+            assert!(matches!(fetch_backup_from_koofr(&guard, cfg), Err(VitralError::Integrity(_))));
+        });
+    }
+
+    #[test]
+    fn relay_stages_and_rechecks_before_delete_and_keeps_corrupt_siblings() {
+        let guard = OfflineGuard::new(false);
+        let dir = std::env::temp_dir().join(format!("vitral-staged-{}-{}",std::process::id(),crate::ret::RetentionEngine::now_epoch_ms()));
+        let payload = b"\x00\xffbinary";
+        with_dav(|path| {
+            assert!(path.starts_with("relay/b-ok."));
+            let files = fs::read_dir(&dir).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+            assert_eq!(files.len(),1);
+            let landed = files[0].path();
+            assert!(!landed.ends_with("secret.bin") && landed.extension().is_none());
+            assert_eq!(fs::read(&landed).unwrap(), payload);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(fs::metadata(landed).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+        }, |cfg, objects| {
+            upload_koofr_relay(&guard, cfg, "sender", "pc", "b-ok", "../secret.bin", true, payload).unwrap();
+            let meta = &objects.lock()["relay/b-ok.meta.json"].clone();
+            assert!(meta.starts_with(V2_MAGIC));
+            assert!(!meta.windows(6).any(|s| s == b"secret" || s == b"sender"));
+            assert!(decode_relay_meta(meta,"relay/alias.meta.json",cfg.sync_key.as_deref()).is_err());
+            fs::write(&dir,b"cannot be a directory").unwrap();
+            assert!(matches!(poll_koofr_relay_staged(&guard, Some(cfg), "pc", &dir), Err(VitralError::Io(_))));
+            assert_eq!(objects.lock().len(),2);
+            fs::remove_file(&dir).unwrap();
+            for id in ["a-bad","c-bad"] {
+                upload_koofr_relay(&guard,cfg,"sender","pc",id,"bad.bin",true,payload).unwrap();
+                objects.lock().get_mut(&format!("relay/{id}.enc")).unwrap()[24] ^= 1;
+            }
+            let items = poll_koofr_relay_staged(&guard, Some(cfg), "pc", &dir).unwrap();
+            assert_eq!(items.len(),1);
+            assert_eq!(items[0].protocol_id,"b-ok");
+            assert_ne!(items[0].transfer_id,"b-ok");
+            assert_eq!(items[0].file_name,"secret.bin");
+            assert_eq!(items[0].sender_device,"sender");
+            assert_eq!(items[0].sha256,sha256_hex(payload));
+            assert_eq!(items[0].size_bytes,payload.len() as u64);
+            assert_eq!(fs::read(&items[0].local_path).unwrap(),payload);
+            assert_eq!(objects.lock().len(),4);
+            assert!(matches!(poll_koofr_relay_with_config(&guard, Some(cfg), "pc"),Err(VitralError::Integrity(_))));
+            fs::remove_file(&items[0].local_path).unwrap();
+            fs::remove_dir(&dir).unwrap();
+        });
+    }
+
+    #[test]
+    fn relay_legacy_meta_and_malformed_envelope_do_not_lose_other_receipts() {
+        let guard = OfflineGuard::new(false);
+        with_dav(|path| assert!(path.starts_with("relay/a.")), |cfg, objects| {
+            for (id, bytes) in [("a",b"old text".as_slice()),("b",br#"{"vitral_relay":1,"is_file":true"#.as_slice())] {
+                let enc = encrypt_envelope(bytes, cfg.sync_key.as_deref()).unwrap();
+                let meta = serde_json::json!({"transfer_id":id,"sha256":sha256_hex(&enc),"target_device_id":"pc"});
+                objects.lock().insert(format!("relay/{id}.meta.json"),serde_json::to_vec(&meta).unwrap());
+                objects.lock().insert(format!("relay/{id}.enc"),enc);
+            }
+            assert!(poll_koofr_relay_with_config(&guard, Some(cfg), "pc").is_err());
+            assert_eq!(objects.lock().len(),4);
+            let dir = std::env::temp_dir().join(format!("vitral-old-receipt-{}",std::process::id()));
+            let (received, deleted) = poll_relay(&guard, Some(cfg), "pc", Some(&dir)).unwrap();
+            assert_eq!(std::fs::read(&received[0].local_path).unwrap(), b"old text");
+            assert_eq!(deleted,2);
+            std::fs::remove_file(&received[0].local_path).unwrap();
+            std::fs::remove_dir(dir).unwrap();
+            assert_eq!(objects.lock().len(),2);
+        });
+    }
+
+    #[test]
+    fn clipboard_dav_tombstones_outlive_an_empty_ring_and_late_publication() {
+        let guard = OfflineGuard::new(false);
+        let original = ClipboardEntry {id:"copy-1".into(),content:"original".into(),timestamp_ms:123,..Default::default()};
+        let before = std::slice::from_ref(&original);
+        with_dav(|_| panic!("no deletes"), |cfg, objects| {
+            upload_clipboard_ring(&guard,cfg,before).unwrap();
+            let mut a = crate::clip::RingChanges::default();
+            a.record(before,&[]);
+            let merge = |changes: &crate::clip::RingChanges, local:&[ClipboardEntry]| merge_clipboard_ring(&guard,cfg,changes,local,10,&Default::default()).unwrap();
+            assert!(merge(&a,&[]).is_empty());
+            let mut b = crate::clip::RingChanges::default();
+            let changed = ClipboardEntry{group:Some("offline edit".into()),..original.clone()};
+            b.record(before,std::slice::from_ref(&changed));
+            assert!(merge(&b,std::slice::from_ref(&changed)).is_empty());
+            b.record(&[],before);
+            assert!(merge(&b,before).is_empty());
+            let blob = &objects.lock()["clipboard/history_ring.jsonl.enc"].clone();
+            let jsonl = decrypt_envelope(blob,cfg.sync_key.as_deref()).unwrap();
+            assert!(jsonl.is_empty());
+            let deleted = decode_tombstones(&objects.lock()[TOMBSTONES], cfg.sync_key.as_deref()).unwrap();
+            upload_clipboard_ring(&guard, cfg, before).unwrap();
+            assert!(download_clipboard_ring(&guard,cfg).unwrap().unwrap().is_empty());
+            assert!(deleted.deleted_tombstones.contains_key(&original.id));
+        });
     }
 }

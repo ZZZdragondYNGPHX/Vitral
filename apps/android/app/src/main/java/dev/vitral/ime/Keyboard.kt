@@ -21,7 +21,6 @@ import android.widget.LinearLayout
 import dev.vitral.ime.theme.VitralTokens as T
 import kotlin.math.abs
 import kotlin.math.min
-import kotlin.math.sin
 
 internal fun Context.dp(value: Int) = (resources.displayMetrics.density * value + .5f).toInt()
 
@@ -475,6 +474,10 @@ internal fun visualTapToRawByteOffset(
     return display.rawByteOffsets[idx]
 }
 
+internal fun voiceBarHeight(rms: Float, envelope: Float, animate: Boolean): Float =
+    if (animate) .045f + .32f * envelope * kotlin.math.sqrt(rms.coerceIn(0f, 1f))
+    else .12f
+
 internal class Key(
     ctx: Context,
     private val label: String,
@@ -537,6 +540,15 @@ internal class Key(
     private var swipeUpActive = false
     private var spaceScrubbing = false
     private var spaceAnchorX = 0f
+    private val levels = FloatArray(11)
+
+    fun updateVoiceLevel(level: Float) {
+        if (!recording) return
+        levels.copyInto(levels, 1, 0, levels.lastIndex)
+        levels[0] = level
+        invalidate()
+    }
+
     private var recording = false
     private var repeatingDelete = false
     private var batchHoldPending = false
@@ -552,6 +564,7 @@ internal class Key(
 
     private val startVoice = Runnable {
         if (isPressed) {
+            levels.fill(0f)
             recording = true
             voice?.invoke(true)
             invalidate()
@@ -1044,7 +1057,6 @@ internal class Key(
                     Settings.Global.ANIMATOR_DURATION_SCALE,
                     1f,
                 ) > 0
-            val phase = if (animate) (now - pressedAt) / 105.0 else 0.0
             paint.shader = null
             paint.color = accentText
             paint.strokeWidth = context.dpF(2.2f)
@@ -1052,10 +1064,9 @@ internal class Key(
             for (i in -10..10) {
                 val x = cx + i * context.dpF(4.0f)
                 val envelope = 1f - (abs(i) / 11.5f)
-                val v = (.09f + .26f * envelope * abs(sin(i * .70 + phase)).toFloat()) * keyRect.height()
+                val v = voiceBarHeight(levels[abs(i)], envelope, animate) * keyRect.height()
                 c.drawLine(x, cy - v, x, cy + v, paint)
             }
-            if (animate) postInvalidateOnAnimation()
             return
         }
 

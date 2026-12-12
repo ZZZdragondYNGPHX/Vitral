@@ -277,9 +277,13 @@ public:
                        handwriting(true);
                      }
                    }),
-        makeButton(tools_, "翻译选中文本", "translate",
+        makeButton(tools_, "句尾纠错", "retro",
+                   [this] { request("retroactive-fix"); }),
+        makeButton(tools_, "手机协同输入", "continuum",
+                   [this] { request("continuum-assist"); }),
+        makeButton(tools_, "选区 AI · 优先翻译", "translate",
                    [this] { request("translate-selection"); }),
-        makeButton(tools_, "润色选中文本", "polish",
+        makeButton(tools_, "选区 AI · 润色、精简、正式、纠错", "polish",
                    [this] { request("polish-selection"); }),
         makeButton(
             tools_, "录音笔", "mic",
@@ -374,9 +378,18 @@ public:
     confirmHwBtn_->setObjectName("primaryBtn");
     confirmHwBtn_->setFocusPolicy(Qt::NoFocus);
     connect(confirmHwBtn_, &QPushButton::clicked, this, [this] {
+      ++inkRevision_;
+      confirmHwBtn_->setEnabled(false);
+      ink_->setEnabled(false);
       request("hw-confirm", {}, [this, rev = generation_](auto r) {
         if (rev != generation_)
           return;
+        confirmHwBtn_->setEnabled(true);
+        ink_->setEnabled(true);
+        if (r.contains("error")) {
+          hwHintLabel_->setText("请先写字再确认");
+          return;
+        }
         commit(r["commit_text"].toString());
         handwriting(continuous_);
       });
@@ -419,10 +432,13 @@ public:
 
     ink_->send = [this](auto points) {
       const auto rev = generation_;
+      const auto ink = ++inkRevision_;
       request("hw-push-stroke", {{"points", points}, {"pen_up", true}},
-              [this, rev](auto res) {
-                if (rev == generation_)
-                  candidates(res);
+              [this, rev, ink](auto res) {
+                if (rev != generation_ || ink != inkRevision_) return;
+                candidates(res);
+                if (continuous_ && res["slots"].toArray().size() > 1)
+                  refineHandwriting(rev, ink);
               });
     };
 
@@ -607,6 +623,16 @@ private:
       p.drawPolygon(QPolygonF{{5, 22}, {7.5, 15.5}, {18.5, 4.5}, {23, 9}, {12, 20}});
       p.drawLine(QPointF(15.5, 7.5), QPointF(20, 12));
       p.drawLine(QPointF(15, 23), QPointF(23.5, 23));
+    } else if (kind == "retro") {
+      p.drawLine(5, 9, 11, 4);
+      p.drawLine(5, 9, 11, 14);
+      p.drawLine(5, 9, 17, 9);
+      p.drawArc(QRectF(10, 9, 13, 13), -90 * 16, 180 * 16);
+      p.drawLine(17, 22, 6, 22);
+    } else if (kind == "continuum") {
+      p.drawRoundedRect(QRectF(7, 3, 14, 22), 3, 3);
+      p.drawLine(12, 21, 16, 21);
+      p.drawPolyline(QPolygonF{{10, 12}, {13, 15}, {18, 9}});
     } else if (kind == "translate") {
       p.drawLine(QPointF(4, 7), QPointF(15, 7));
       p.drawLine(QPointF(9.5, 4), QPointF(9.5, 7));
@@ -853,7 +879,8 @@ private:
     int editor = args.contains("editor") ? args["editor"].toInt(-1) : editor_;
     if (cmd == "commit-text" || cmd == "forward-paste" || cmd == "set-preedit" ||
         cmd == "toggle-language" || cmd == "translate-selection" ||
-        cmd == "polish-selection")
+        cmd == "polish-selection" || cmd == "retroactive-fix" ||
+        cmd == "continuum-assist")
       args.insert("editor", editor);
     auto pending = bus_.asyncCall(
         "Command", cmd,
@@ -871,7 +898,8 @@ private:
                   hide();
                 } else
                   setToolTip(r.error().message());
-                if (reply && (cmd.startsWith("clipboard-") || cmd == "panel-state"))
+                if (reply && (cmd.startsWith("clipboard-") || cmd == "panel-state" ||
+                              (cmd == "hw-confirm" && editor == editor_)))
                   reply({{"error", r.error().message()}});
                 return;
               }
@@ -1277,6 +1305,13 @@ private:
       if (state.contains("error"))
         return;
       applyTheme(state["theme"].toString("system"));
+      sensitive_ = state["sensitive"].toBool();
+      for (auto *button : extras_) {
+        const auto id = button->objectName();
+        if (id == "translate" || id == "polish" || id == "retro" ||
+            id == "continuum" || id == "pen" || id == "draw")
+          button->setEnabled(!sensitive_);
+      }
       if (editor_ != state["editor"].toInt()) {
         editor_ = state["editor"].toInt();
         ++generation_;
@@ -1381,13 +1416,16 @@ private:
       if (generation != generation_ || state.contains("error"))
         return;
       quickPaste_->toggle(state["editor"].toInt(-1), state["active"].toBool(),
-                          state["ic_id"].toString());
+                          state["ic_id"].toString(), state["field_kind"].toString("general"));
       refreshToolbar();
     });
   }
 
   void handwriting(bool continuous) {
+    if (sensitive_) return;
     ++generation_;
+    confirmHwBtn_->setEnabled(true);
+    ink_->setEnabled(true);
     if (continuous_ && board_->isVisible())
       request("set-preedit", {{"text", ""}});
     quickPaste_->hide();
@@ -1432,6 +1470,27 @@ private:
     return b;
   }
 
+  void refineHandwriting(int generation, quint64 ink, qint64 revision = -1) {
+    QTimer::singleShot(revision < 0 ? 650 : 160, this, [this, generation, ink, revision] {
+      if (generation != generation_ || ink != inkRevision_ || sensitive_ ||
+          !board_->isVisible() || !continuous_ || !confirmHwBtn_->isEnabled())
+        return;
+      request("hw-disambiguate-async", {{"poll", revision >= 0}},
+              [this, generation, ink, revision](auto response) {
+        if (generation != generation_ || ink != inkRevision_ || sensitive_) return;
+        const auto current = response["revision"].toInteger(-1);
+        if (current < 0 || (revision >= 0 && current != revision)) return;
+        if (response["running"].toBool()) {
+          refineHandwriting(generation, ink, current);
+          return;
+        }
+        const auto result = response["result"].toObject();
+        if (result.contains("slots") && result != lastHwResult_)
+          candidates(result);
+      });
+    });
+  }
+
   void candidates(QJsonObject r) {
     lastHwResult_ = r;
     clearChoices();
@@ -1440,6 +1499,7 @@ private:
       for (const auto &v : r["slots"].toArray()) {
         auto s = v.toObject();
         auto *slot = option(s["char"].toString(), [this, s] {
+          ++inkRevision_;
           clearChoices();
           option("←", [this] { candidates(lastHwResult_); });
           int i = 0;
@@ -1448,8 +1508,8 @@ private:
             option(text, [this, s, n = i++] {
               request("hw-override-slot",
                       {{"slot_idx", s["slot_idx"]}, {"candidate_idx", n}},
-                      [this, rev = generation_](auto res) {
-                        if (rev == generation_)
+                      [this, rev = generation_, ink = ++inkRevision_](auto res) {
+                        if (rev == generation_ && ink == inkRevision_)
                           candidates(res);
                       });
             });
@@ -1505,6 +1565,8 @@ private:
   QuickPastePopup *quickPaste_ = nullptr;
   QLabel *captionLabel_ = nullptr, *hwHintLabel_ = nullptr;
   QJsonObject lastHwResult_;
+  quint64 inkRevision_ = 0;
+  bool sensitive_ = false;
   const ThemePalette *colors_ = &kDarkTheme;
   bool themeApplied_ = false;
   Ink *ink_ = nullptr;

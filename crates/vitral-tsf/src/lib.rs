@@ -10,3 +10,6 @@ pub fn tsf_abi_version() -> u32 {
 
 #[cfg(windows)]
 mod service;
+
+#[cfg(any(windows, test))]
+mod contract;

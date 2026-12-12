@@ -292,6 +292,13 @@ public:
     preview_->setWidget(previewBody_);
     stack_->addWidget(preview_);
     layout->addWidget(stack_, 1);
+    entityBar_ = new QScrollArea(this);
+    entityBar_->setAccessibleName("单独粘贴识别出的内容");
+    entityBar_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    entityBar_->setFixedHeight(52);
+    entityBar_->setWidgetResizable(true);
+    entityBar_->hide();
+    layout->addWidget(entityBar_);
     selectionBar_ = new QWidget(this);
     auto *selectionLayout = new QHBoxLayout(selectionBar_);
     selectionLayout->setContentsMargins(0, 0, 0, 0);
@@ -403,7 +410,8 @@ public:
     update();
   }
 
-  void toggle(int editor, bool active, const QString &icId) {
+  void toggle(int editor, bool active, const QString &icId, const QString &fieldKind) {
+    fieldKind_ = fieldKind;
     if (isVisible()) { hide(); return; }
     editor_ = editor;
     openedIcId_ = active ? icId : QString();
@@ -429,6 +437,7 @@ public:
     raise();
     activateWindow();
     search_->setFocus(Qt::ShortcutFocusReason);
+    refreshEntities();
     refresh();
     send("clipboard-media-stats", {}, [this](auto stats) { setPaused(stats["paused"].toBool()); });
     if (callbacks_.visibilityChanged)
@@ -460,6 +469,9 @@ protected:
   }
   void hideEvent(QHideEvent *event) override {
     ++session_; // Invalidate fetch/preview callbacks from this invocation.
+    entityBar_->hide();
+    entityEntry_ = {};
+    ++entityGeneration_;
     busy_ = false;
     busyImageSha_.clear();
     refreshing_ = false;
@@ -497,6 +509,12 @@ protected:
     const bool ctrl = mods == Qt::ControlModifier;
     const bool plain = mods == Qt::NoModifier;
     const int code = key->key();
+    if (auto *chip = qobject_cast<QToolButton *>(object);
+        plain && chip && entityBar_->isAncestorOf(chip) &&
+        (code == Qt::Key_Return || code == Qt::Key_Enter || code == Qt::Key_Space)) {
+      chip->click();
+      return true;
+    }
     if (code == Qt::Key_Escape) {
       if (!selectedIds_.isEmpty()) clearSelection();
       else hide();
@@ -601,6 +619,54 @@ private:
     selectionCount_->setText(QString("已选 %1 项").arg(selectedIds_.size()));
     selectionBar_->setVisible(selectedIds_.size() >= 2);
     mergeButton_->setEnabled(!busy_);
+    refreshEntities();
+  }
+  void refreshEntities() {
+    const auto entry = isVisible() && selectedIds_.size() < 2 ? current() : QJsonObject();
+    if (entry == entityEntry_) return;
+    entityEntry_ = entry;
+    const auto generation = ++entityGeneration_;
+    entityBar_->hide();
+    if (auto *old = entityBar_->takeWidget()) old->deleteLater();
+    if (entry.isEmpty() || fieldKind_ == "password") return;
+    const auto id = entry["id"].toString();
+    if (id.isEmpty()) return;
+    // Ignore intermediate rows while scrolling or filtering the history.
+    QTimer::singleShot(90, this, [this, generation, id] {
+      if (generation != entityGeneration_ || !isVisible()) return;
+      send("clipboard-entities", {{"id", id}, {"field_kind", fieldKind_}},
+           [this, generation](auto result) {
+        if (generation != entityGeneration_ || !isVisible()) return;
+        auto *body = new QWidget;
+        auto *row = new QHBoxLayout(body);
+        row->setContentsMargins(0, 0, 0, 0);
+        for (const auto &item : result["entities"].toArray()) {
+          const auto entity = item.toObject();
+          const auto text = entity["original"].toString();
+          if (text.isEmpty()) continue;
+          const auto label = entity["label"].toString() + " " +
+              fontMetrics().elidedText(text.simplified(), Qt::ElideMiddle, 170);
+          auto *chip = button(row, QString(label).replace("&", "&&"), "粘贴" + label,
+                              [this, generation, text] {
+            if (generation != entityGeneration_ || busy_ || !isVisible()) return;
+            const auto copyId = localCopyId();
+            if (!callbacks_.writeTextToSystem(text, copyId)) {
+              hint_->setText("无法写入剪贴板");
+              return;
+            }
+            finishPaste(text, false, false, copyId);
+          });
+          chip->installEventFilter(this);
+        }
+        if (!row->count()) {
+          delete body;
+          return;
+        }
+        row->addStretch();
+        entityBar_->setWidget(body);
+        entityBar_->show();
+      });
+    });
   }
   void cancelMerge() {
     ++mergeGeneration_;
@@ -906,7 +972,7 @@ private:
       send("panel-state", {}, [this, text, forwardClipboard, copyId, openedIcId, session](auto state) {
         if (session != session_ || isVisible()) return;
         editor_ = state["editor"].toInt(-1);
-        if (state["active"].toBool() && !openedIcId.isEmpty() &&
+        if (state["active"].toBool() && !state["sensitive"].toBool() && !openedIcId.isEmpty() &&
             state["ic_id"].toString() == openedIcId && editor_ >= 0) {
           if (forwardClipboard && !callbacks_.systemClipboardMatches(copyId)) {
             callbacks_.notice("剪贴板已变化，已取消自动粘贴");
@@ -1115,7 +1181,10 @@ private:
   vitral::quickpaste::HistoryList *list_ = nullptr;
   vitral::quickpaste::EntryDelegate *delegate_ = nullptr;
   QStackedWidget *stack_ = nullptr;
-  QScrollArea *preview_ = nullptr;
+  QScrollArea *preview_ = nullptr, *entityBar_ = nullptr;
+  QJsonObject entityEntry_;
+  QString fieldKind_;
+  quint64 entityGeneration_ = 0;
   QWidget *previewBody_ = nullptr;
   QLabel *previewMeta_ = nullptr, *previewImage_ = nullptr, *hint_ = nullptr;
   QPlainTextEdit *previewText_ = nullptr;

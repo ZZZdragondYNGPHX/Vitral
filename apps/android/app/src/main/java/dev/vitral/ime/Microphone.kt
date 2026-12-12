@@ -13,10 +13,23 @@ import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONObject
 
 internal data class VoiceOutcome(
+    val action: JSONObject,
     val transcript: String,
     val rawTranscript: String,
     val cleaned: Boolean,
 )
+
+internal fun reachedVoiceLimit(frame: JSONObject, capturing: AtomicBoolean): Boolean {
+    if (!frame.optBoolean("limit_reached")) return false
+    capturing.set(false)
+    return true
+}
+
+internal inline fun finishVoice(cancelled: Boolean, cancel: () -> Unit, stop: () -> JSONObject): JSONObject {
+    if (!cancelled) return stop()
+    cancel()
+    return JSONObject()
+}
 
 internal class Microphone {
     private var current: AtomicBoolean? = null
@@ -36,10 +49,12 @@ internal class Microphone {
     @SuppressLint("MissingPermission")
     fun start(
         context: Context,
+        onLevel: (Float) -> Unit = {},
         onPartial: (String) -> Unit = {},
         done: (Result<VoiceOutcome>) -> Unit,
     ) {
         if (current != null) return
+        val main = android.os.Handler(context.mainLooper)
         val capturing = AtomicBoolean(true)
         val cancelled = AtomicBoolean(false)
         val previewInFlight = AtomicBoolean(false)
@@ -66,6 +81,7 @@ internal class Microphone {
                 var totalSamples = 0
                 var lastPreviewAt = SystemClock.uptimeMillis()
                 var lastPartial = ""
+                var finished = false
                 try {
                     check(VitralNative.voiceStart(handle) == 0)
                     mic.startRecording()
@@ -74,7 +90,18 @@ internal class Microphone {
                         val n = mic.read(pcm, 0, pcm.size)
                         check(n >= 0) { "无法读取音频" }
                         if (n > 0) {
-                            check(VitralNative.voicePushPcm(handle, pcm, n) == 0)
+                            val frame = unpack(VitralNative.voicePushPcmWithRms(handle, pcm, n)) as JSONObject
+                            if (reachedVoiceLimit(frame, capturing)) {
+                                main.post {
+                                    if (current === capturing && !cancelled.get())
+                                        android.widget.Toast.makeText(context, "录音已达 5 分钟，正在转写", android.widget.Toast.LENGTH_SHORT).show()
+                                }
+                                break
+                            }
+                            val level = frame.getDouble("rms_level").toFloat().coerceIn(0f, 1f)
+                            main.post {
+                                if (current === capturing && capturing.get()) onLevel(level)
+                            }
                             totalSamples += n
                             val now = SystemClock.uptimeMillis()
                             if (
@@ -105,13 +132,14 @@ internal class Microphone {
                             }
                         }
                     }
+                    mic.stop()
+                    finished = true
+                    finishVoice(cancelled.get(),
+                        cancel = { VitralNative.voiceCancel(handle) },
+                        stop = { unpack(VitralNative.voiceStop(handle)) as JSONObject })
                 } finally {
                     mic.release()
-                }
-                if (cancelled.get()) {
-                    JSONObject().put("transcript", "")
-                } else {
-                    unpack(VitralNative.voiceStop(handle))
+                    if (!finished) VitralNative.voiceCancel(handle)
                 }
             },
         ) { result ->
@@ -125,7 +153,7 @@ internal class Microphone {
                             val transcript = obj.optString("transcript")
                             val raw = obj.optString("raw_transcript").ifEmpty { transcript }
                             val cleaned = obj.optBoolean("cleaned", false) && raw.isNotEmpty() && raw != transcript
-                            VoiceOutcome(transcript, raw, cleaned)
+                            VoiceOutcome(obj, transcript, raw, cleaned)
                         }
                     )
                 }

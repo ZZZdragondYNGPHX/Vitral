@@ -37,9 +37,78 @@ pub fn navigate(
     }
 }
 
+pub const PAGE: usize = 5;
+
+pub fn slot_page(count: usize, page: usize, direction: i32) -> usize {
+    page.saturating_add_signed(direction.signum() as isize)
+        .min(count.saturating_sub(1) / PAGE)
+}
+
+pub fn prediction_index(code: u32, selected: usize, count: usize) -> Option<usize> {
+    if count < 2 {
+        return None;
+    }
+    match code {
+        38 => Some((selected + count - 1) % count),
+        40 => Some((selected + 1) % count),
+        _ => None,
+    }
+}
+
+// TSF offsets count UTF-16 code units, including both halves of supplementary characters.
+pub fn patch_offsets(full: &str, start: usize, end: usize, expected: &str) -> Option<(i32, i32)> {
+    let units: Vec<_> = full.encode_utf16().collect();
+    if expected.is_empty()
+        || !units
+            .get(start..end)?
+            .iter()
+            .copied()
+            .eq(expected.encode_utf16())
+    {
+        return None;
+    }
+    Some((
+        i32::try_from(start).ok()?,
+        i32::try_from(units.len() - end).ok()?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_slots_remain_reachable_and_partial_pages_are_bounded() {
+        for len in 0..=127 {
+            let mut page = slot_page(len, usize::MAX, 0);
+            assert_eq!(page, len.saturating_sub(1) / PAGE);
+            assert_eq!(slot_page(len, page, 1), page);
+            while page > 0 {
+                let previous = slot_page(len, page, -1);
+                assert_eq!(slot_page(len, previous, 1), page);
+                page = previous;
+            }
+            assert_eq!(slot_page(len, page, -1), 0);
+        }
+    }
+
+    #[test]
+    fn predictions_wrap_without_hijacking_horizontal_arrows() {
+        assert_eq!(prediction_index(38, 0, 4), Some(3));
+        assert_eq!(prediction_index(40, 3, 4), Some(0));
+        assert_eq!(prediction_index(39, 0, 3), None);
+        assert_eq!(prediction_index(40, 0, 0), None);
+    }
+
+    #[test]
+    fn range_check_rejects_split_surrogates_and_mismatched_spans() {
+        let sentence = "📧林言收";
+        assert_eq!(patch_offsets(sentence, 3, 4, "言"), Some((3, 1)));
+        assert_eq!(patch_offsets(sentence, 0, 2, "📧"), Some((0, 3)));
+        assert_eq!(patch_offsets(sentence, 1, 2, "📧"), None);
+        assert_eq!(patch_offsets(sentence, 3, 4, "妍"), None);
+        assert_eq!(patch_offsets(sentence, 4, 9, "收"), None);
+    }
 
     #[test]
     fn arrows_select_horizontally_and_page_vertically() {

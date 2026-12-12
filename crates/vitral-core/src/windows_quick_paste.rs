@@ -37,7 +37,9 @@ const THEME: u32 = WM_APP + 8;
 const RESULT: u32 = WM_APP + 9;
 const RENDER: u32 = WM_APP + 10;
 const TOP: i32 = 88;
-const FOOTER: i32 = 46;
+const FOOTER: i32 = 78;
+const CHIP_HEIGHT: i32 = 32;
+const CHIP_PAGE: usize = 3;
 const ROW: i32 = 52;
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const TRANSFORMED_COPY_PREFIX: &str = "vitral-qp:";
@@ -55,6 +57,17 @@ pub(super) struct ShowRequest {
     pub position: Option<(i32, i32)>,
     pub previous_hwnd: usize,
     pub previous_pid: u32,
+    pub editor_id: String,
+    pub editor_epoch: u64,
+    pub is_sensitive: bool,
+}
+impl ShowRequest {
+    fn allows_entities(&self, core: &VitralCore) -> bool {
+        if self.is_sensitive { return false; }
+        let st = core.input.lock();
+        st.editor_id == self.editor_id && st.editor_epoch == self.editor_epoch
+            && st.privacy(false).can_read_context()
+    }
 }
 #[derive(Clone)]
 pub(super) struct QuickPasteHandle {
@@ -87,6 +100,13 @@ enum PasteMode {
     LocalCopy,
 }
 enum Work {
+    Entities {
+        id: String,
+        text: String,
+        editor_id: String,
+        editor_epoch: u64,
+        generation: u64,
+    },
     Merge {
         ids: Vec<String>,
         generation: u64,
@@ -121,6 +141,11 @@ struct PreparedImagePaste {
 }
 
 enum Completed {
+    Entities {
+        id: String,
+        chips: Vec<crate::entities::ExtractedEntity>,
+        generation: u64,
+    },
     Ocr {
         id: String,
         generation: u64,
@@ -268,6 +293,28 @@ fn worker(
 ) {
     for task in tasks {
         let completed = match task {
+            Work::Entities {
+                id,
+                text, editor_id, editor_epoch,
+                generation,
+            } => {
+                if epoch.load(Ordering::Acquire) != generation {
+                    continue;
+                }
+                let chips = crate::commands::execute(
+                    &core,
+                    "clipboard-entities",
+                    &serde_json::json!({"text":text, "editor_id":editor_id,"editor_epoch":editor_epoch}),
+                )
+                .ok()
+                .and_then(|mut r| serde_json::from_value(r["entities"].take()).ok())
+                .unwrap_or_default();
+                Completed::Entities {
+                    id,
+                    chips,
+                    generation,
+                }
+            }
             Work::Ocr { id, generation } => {
                 if epoch.load(Ordering::Acquire) != generation {
                     continue;
@@ -570,6 +617,7 @@ struct State {
     preview_edit: HWND,
     previous: HWND,
     previous_pid: u32,
+    target: Option<ShowRequest>,
     paste_target: Option<(usize, u32, u32)>,
     self_writes: crate::windows_clipboard::SelfWrites,
     visible: bool,
@@ -581,6 +629,9 @@ struct State {
     category: usize,
     selected: usize,
     selected_ids: Vec<String>,
+    entity_id: Option<String>,
+    chips: Vec<crate::entities::ExtractedEntity>,
+    chip_offset: usize,
     preview_ocr: bool,
     offset: usize,
     width: i32,
@@ -608,6 +659,18 @@ impl Drop for State {
         }
     }
 }
+fn visible_offset(offset: usize, selected: usize, count: usize, rows: usize) -> usize {
+    offset
+        .min(count.saturating_sub(rows))
+        .min(selected)
+        .max((selected + 1).saturating_sub(rows))
+}
+
+fn shortcut_index(key: u16, count: usize) -> Option<usize> {
+    let index = usize::from(key.checked_sub(VK_1)?);
+    (index < count.min(9)).then_some(index)
+}
+
 impl State {
     fn generation(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
@@ -615,6 +678,8 @@ impl State {
     fn cancel(&mut self) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
         self.busy = false;
+        self.entity_id = None;
+        self.chips.clear();
         self.preview_dib = None;
     }
     fn rows(&self) -> usize {
@@ -683,19 +748,61 @@ impl State {
             self.offset = 0;
         }
         self.selected = self.selected.min(self.filtered.len().saturating_sub(1));
-        self.ensure_visible();
+        if reset {
+            self.ensure_visible();
+        }
     }
     unsafe fn ensure_visible(&mut self) {
         let rows = self.rows();
-        self.offset = self.offset.min(self.filtered.len().saturating_sub(rows));
-        if self.selected < self.offset {
-            self.offset = self.selected;
-        }
-        if self.selected >= self.offset + rows {
-            self.offset = self.selected + 1 - rows;
-        }
+        self.offset = visible_offset(self.offset, self.selected, self.filtered.len(), rows);
+        self.load_entities();
         self.thumbnails();
         self.invalidate();
+    }
+    fn load_entities(&mut self) {
+        if !self.visible || self.entry().map(|e| &e.id) == self.entity_id.as_ref() {
+            return;
+        }
+        self.chips.clear();
+        self.chip_offset = 0;
+        self.entity_id = self.entry().map(|e| e.id.clone());
+        let Some(target) = self.target.as_ref().filter(|t| t.allows_entities(&self.core)) else { return };
+        if let Some(entry) = self.entry() {
+            let text = entry
+                .media
+                .as_ref()
+                .and_then(|m| m.ocr_text.as_ref())
+                .unwrap_or(&entry.content);
+            if !text.is_empty() {
+                let _ = self.tasks.send(Work::Entities {
+                    id: entry.id.clone(),
+                    text: text.clone(),
+                    editor_id: target.editor_id.clone(), editor_epoch: target.editor_epoch,
+                    generation: self.generation(),
+                });
+            }
+        }
+    }
+    unsafe fn paste_entity(&mut self, index: usize) {
+        if self.busy || index >= CHIP_PAGE {
+            return;
+        }
+        let Some(entity) = self.chips.get(self.chip_offset + index) else {
+            return;
+        };
+        let Some(entry) = self
+            .entry()
+            .filter(|e| Some(&e.id) == self.entity_id.as_ref())
+        else {
+            return;
+        };
+        let entry = ClipboardEntry {
+            id: entry.id.clone(),
+            content: entity.original.clone(),
+            mime_type: "text/plain".into(),
+            ..Default::default()
+        };
+        self.queue_paste(entry, PasteMode::LocalPaste);
     }
     fn thumbnails(&mut self) {
         for &i in self.filtered.iter().skip(self.offset).take(self.rows()) {
@@ -720,6 +827,10 @@ impl State {
         self.previous = target;
         self.previous_pid = request.previous_pid;
         self.cancel();
+        let position = request.position;
+        self.target = Some(request);
+        self.entity_id = None;
+        self.chips.clear();
         self.paste_target = None;
         KillTimer(self.hwnd, 2);
         self.status.clear();
@@ -733,7 +844,7 @@ impl State {
         ShowWindow(self.preview_edit, SW_HIDE);
         SetWindowTextW(self.search, wide("").as_ptr());
         let mut point = POINT::default();
-        if let Some((x, y)) = request.position {
+        if let Some((x, y)) = position {
             point = POINT { x, y };
         } else {
             GetCursorPos(&mut point);
@@ -762,9 +873,9 @@ impl State {
             (self.height - TOP - FOOTER - 40).max(1),
             1,
         );
+        self.visible = true;
         self.refresh();
         self.update_theme();
-        self.visible = true;
         ShowWindow(self.hwnd, SW_SHOW);
         SetForegroundWindow(self.hwnd);
         SetFocus(self.search);
@@ -853,6 +964,9 @@ impl State {
         let Some(entry) = self.entry().cloned() else {
             return;
         };
+        self.queue_paste(entry, mode);
+    }
+    unsafe fn queue_paste(&mut self, entry: ClipboardEntry, mode: PasteMode) {
         self.busy = true;
         self.status = "正在准备剪贴板…".into();
         let _ = self.tasks.send(Work::Paste {
@@ -943,9 +1057,17 @@ impl State {
         let ctrl = modifiers & 1 != 0;
         let shift = modifiers & 2 != 0;
         if ctrl && (VK_1..=VK_9).contains(&key) {
-            let index = self.offset + (key - VK_1) as usize;
-            if index < self.filtered.len() && index < self.offset + self.rows() {
+            if shift {
+                self.paste_entity((key - VK_1) as usize);
+            } else if let Some(index) =
+                shortcut_index(key, self.filtered.len()).filter(|_| !self.busy)
+            {
+                if self.preview {
+                    self.toggle_preview();
+                }
+                self.selected_ids.clear();
                 self.selected = index;
+                self.ensure_visible();
                 self.paste(PasteMode::Normal);
             }
             return;
@@ -989,6 +1111,18 @@ impl State {
     unsafe fn results(&mut self) {
         while let Ok(result) = self.results.try_recv() {
             match result {
+                Completed::Entities {
+                    id,
+                    generation,
+                    chips,
+                } => {
+                    if generation == self.generation() && self.entity_id.as_ref() == Some(&id)
+                        && self.target.as_ref().is_some_and(|t| t.allows_entities(&self.core))
+                        && valid_target(self.previous, self.previous_pid) {
+                        self.chips = chips;
+                        self.invalidate();
+                    }
+                }
                 Completed::Ocr {
                     id,
                     generation,
@@ -998,6 +1132,7 @@ impl State {
                         continue;
                     }
                     self.busy = false;
+                    self.entity_id = None;
                     self.refresh();
                     match result {
                         Ok(text) if self.entry().is_some_and(|entry| entry.id == id) => {
@@ -1163,7 +1298,24 @@ impl State {
     unsafe fn click(&mut self, packed: isize, double: bool, ctrl: bool) {
         let x = packed as i16 as i32;
         let y = (packed >> 16) as i16 as i32;
-        if self.preview && self.preview_ocr && y >= self.height - FOOTER {
+        if (self.height - FOOTER..self.height - FOOTER + CHIP_HEIGHT).contains(&y) {
+            for i in 0..=CHIP_PAGE {
+                let bounds = chip_rect(self.width, self.height, i);
+                if !(bounds.left..bounds.right).contains(&x) {
+                    continue;
+                }
+                if i == CHIP_PAGE && self.chips.len() > CHIP_PAGE {
+                    self.chip_offset += CHIP_PAGE;
+                    if self.chip_offset >= self.chips.len() {
+                        self.chip_offset = 0;
+                    }
+                    self.invalidate();
+                } else {
+                    self.paste_entity(i);
+                }
+                return;
+            }
+        } else if self.preview && self.preview_ocr && y >= self.height - FOOTER + CHIP_HEIGHT {
             self.copy_ocr();
         } else if (50..80).contains(&y) {
             if x >= self.width - 82 {
@@ -1180,10 +1332,11 @@ impl State {
                     self.filter(true);
                 }
             }
-        } else if !self.preview && (TOP..self.height - FOOTER).contains(&y) {
+        } else if !self.preview && (TOP..TOP + self.rows() as i32 * ROW).contains(&y) {
             let index = self.offset + ((y - TOP) / ROW) as usize;
             if index < self.filtered.len() {
                 self.selected = index;
+                self.load_entities();
                 if !self.busy {
                     self.status.clear();
                 }
@@ -1218,10 +1371,11 @@ impl State {
                 y: (packed >> 16) as i16 as i32,
             };
             ScreenToClient(self.hwnd, &mut point);
-            if (TOP..self.height - FOOTER).contains(&point.y) {
+            if (TOP..TOP + self.rows() as i32 * ROW).contains(&point.y) {
                 let index = self.offset + ((point.y - TOP) / ROW) as usize;
                 if index < self.filtered.len() {
                     self.selected = index;
+                    self.load_entities();
                     self.invalidate();
                 }
             }
@@ -1422,6 +1576,21 @@ fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         bottom,
     }
 }
+fn chip_rect(width: i32, height: i32, index: usize) -> RECT {
+    let step = ((width - 60) / CHIP_PAGE as i32).max(1);
+    let x = 12 + step * index as i32;
+    let y = height - FOOTER;
+    rect(
+        x,
+        y,
+        if index == CHIP_PAGE {
+            width - 12
+        } else {
+            x + step - 4
+        },
+        y + CHIP_HEIGHT - 4,
+    )
+}
 unsafe fn paint(state: &State, dc: HDC) {
     let p = state.palette;
     let w = state.width;
@@ -1498,10 +1667,10 @@ unsafe fn paint(state: &State, dc: HDC) {
                 fill(dc, rect(8, y, w - 8, y + ROW - 2), p.selected);
             }
             SelectObject(dc, state.small_font);
-            if n < 9 {
+            if state.offset + n < 9 {
                 text(
                     dc,
-                    &(n + 1).to_string(),
+                    &(state.offset + n + 1).to_string(),
                     rect(12, y + 5, 32, y + ROW),
                     p.muted,
                     DT_CENTER,
@@ -1574,25 +1743,62 @@ unsafe fn paint(state: &State, dc: HDC) {
         }
     }
     SelectObject(dc, state.small_font);
+    for (i, entity) in state
+        .chips
+        .iter()
+        .skip(state.chip_offset)
+        .take(CHIP_PAGE)
+        .enumerate()
+    {
+        let bounds = chip_rect(w, h, i);
+        fill(dc, bounds, p.selected);
+        let label = format!(
+            "{} [{}] {}",
+            i + 1,
+            entity.label,
+            entity.original.chars().take(16).collect::<String>()
+        );
+        text(
+            dc,
+            &label,
+            bounds,
+            p.accent,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+    }
+    if state.chips.len() > CHIP_PAGE {
+        text(
+            dc,
+            "更多",
+            chip_rect(w, h, CHIP_PAGE),
+            p.accent,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
+    let footer = h - FOOTER + CHIP_HEIGHT;
     if state.status.is_empty() && state.selected_ids.len() >= 2 {
         text(
             dc,
             &format!("已选 {} 条 · Enter 合并粘贴", state.selected_ids.len()),
-            rect(14, h - FOOTER + 4, w - 14, h - 4),
+            rect(14, footer + 4, w - 14, h - 4),
             p.accent,
             DT_SINGLELINE,
         );
     } else if state.status.is_empty() {
         text(
             dc,
-            "Enter 粘贴 · Shift+Enter 纯文本 · Ctrl+1~9 瞬粘",
-            rect(14, h - FOOTER + 3, w - 14, h - 23),
+            "Enter 粘贴 · Shift+Enter 纯文本 · Ctrl+1~9 前九项",
+            rect(14, footer + 3, w - 14, h - 23),
             p.muted,
             DT_SINGLELINE,
         );
         text(
             dc,
-            "F3 预览 · Ctrl+O 识字 · Ctrl+点击 多选",
+            if state.chips.is_empty() {
+                "F3 预览 · Ctrl+O 识字 · Ctrl+点击 多选"
+            } else {
+                "Ctrl+Shift+1~3 粘贴上方字段 · F3 预览"
+            },
             rect(14, h - 23, w - 14, h - 3),
             p.muted,
             DT_SINGLELINE,
@@ -1601,7 +1807,7 @@ unsafe fn paint(state: &State, dc: HDC) {
         text(
             dc,
             &state.status,
-            rect(14, h - FOOTER + 4, w - 14, h - 4),
+            rect(14, footer + 4, w - 14, h - 4),
             p.accent,
             DT_WORDBREAK | DT_END_ELLIPSIS,
         );
@@ -1734,7 +1940,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: usize, l: isi
             });
         }
         WM_ERASEBKGND => return 1,
-        WM_COMMAND if (w >> 16) as u32 == EN_CHANGE => {
+        WM_COMMAND if (w >> 16) as u32 == EN_CHANGE && w as u16 == 1 => {
             PostMessageW(hwnd, FILTER, 0, 0);
             return 0;
         }
@@ -1907,6 +2113,7 @@ unsafe fn run(
         preview_edit,
         previous: null_mut(),
         previous_pid: 0,
+        target: None,
         paste_target: None,
         self_writes,
         visible: false,
@@ -1918,6 +2125,9 @@ unsafe fn run(
         category: 0,
         selected: 0,
         selected_ids: Vec::new(),
+        entity_id: None,
+        chips: Vec::new(),
+        chip_offset: 0,
         preview_ocr: false,
         offset: 0,
         width: 418,
@@ -2049,6 +2259,50 @@ pub(super) fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn entity_extraction_requires_original_non_sensitive_editor() {
+        let core = VitralCore::init(r#"{"pure_offline":true}"#).unwrap();
+        let mut request = ShowRequest {position:None,previous_hwnd:0,previous_pid:1,
+            editor_id:String::new(),editor_epoch:0,is_sensitive:true};
+        assert!(!request.allows_entities(&core));
+        request.is_sensitive = false;
+        assert!(request.allows_entities(&core));
+        core.editor_context(crate::EditorContext { editor_epoch:Some(1), ..Default::default() }).unwrap();
+        assert!(!request.allows_entities(&core));
+        request.editor_epoch = 1;
+        core.editor_context(crate::EditorContext {editor_id:Some("new".into()),editor_epoch:Some(1),
+            ..Default::default()}).unwrap();
+        assert!(!request.allows_entities(&core));
+    }
+
+    #[test]
+    fn ctrl_digits_use_filtered_positions_even_if_offscreen() {
+        for rows in 1..=6 {
+            for key in VK_1..=VK_9 {
+                let index = shortcut_index(key, 18).unwrap();
+                assert_eq!(index, (key - VK_1) as usize);
+                for old in [0, 6, 14] {
+                    let offset = visible_offset(old, index, 18, rows);
+                    assert!((offset..offset + rows).contains(&index));
+                }
+            }
+        }
+        assert_eq!(shortcut_index(VK_9, 8), None);
+        assert_eq!(shortcut_index(VK_1, 0), None);
+        assert_eq!(shortcut_index(VK_0, 12), None);
+    }
+    #[test]
+    fn entity_buttons_stay_in_footer_and_do_not_overlap() {
+        for width in [318, 418] {
+            let mut right = 0;
+            for index in 0..=CHIP_PAGE {
+                let bounds = chip_rect(width, 458, index);
+                assert!(bounds.left >= right && bounds.right < width && bounds.right > bounds.left);
+                assert_eq!(bounds.top, 458 - FOOTER);
+                right = bounds.right;
+            }
+        }
+    }
     #[test]
     fn popup_stays_in_work_area_with_negative_and_small_monitors() {
         for work in [

@@ -55,14 +55,27 @@ fn token_information(token: HANDLE, kind: TOKEN_INFORMATION_CLASS) -> io::Result
 
 // AppContainer/low-integrity hosts receive only the focused input protocol.
 // Never expose settings, stored profiles, clipboard history or file operations.
+fn close_restricted_editor(core: &VitralCore, active: &mut String) -> Value {
+    active.clear();
+    core.on_ime_close();
+    json!({"ok":true})
+}
+
 fn restricted_input_command(editor: &str, pid: u32, cmd: &str) -> bool {
     editor.strip_prefix(&format!("{pid}-")).is_some_and(|suffix| !suffix.is_empty())
         && matches!(cmd, "on-ime-open" | "on-ime-close" | "on-app-focus"
+            | "editor-context" | "process-text-char" | "select-candidate-checked" | "apply-clue-chip"
+            | "commit-receipt" | "living-state" | "retroactive-query" | "retroactive-apply"
+            | "living-insert-hole" | "living-fill-hole" | "palette-query" | "palette-execute"
+            | "clipboard-entities" | "template-render" | "ai-inline-start" | "ai-inline-poll"
+            | "ai-inline-cancel" | "predict-accept-word" | "voice-cancel" | "voice-edit-command"
+            | "continuum-open" | "continuum-poll" | "continuum-accept-offer" | "continuum-commit-ack" | "continuum-cancel" | "continuum-handoff-take"
             | "process-key" | "candidate-state" | "select-candidate" | "pin-candidate" | "erase-candidate"
             | "shortcuts-state" | "shortcut-key" | "profile-state" | "show-quick-paste"
             | "predict-request" | "predict-poll" | "predict-cancel"
             | "predict-accept" | "predict-dismiss"
-            | "hw-begin" | "hw-clear" | "hw-push-stroke" | "hw-confirm" | "hw-override-slot")
+            | "hw-begin" | "hw-clear" | "hw-push-stroke" | "hw-confirm" | "hw-override-slot"
+            | "hw-disambiguate-async")
 }
 
 struct PipeCaller {
@@ -734,15 +747,21 @@ pub fn serve() -> Result<()> {
                         if cmd != "on-ime-close" && !has_focus {
                             return Err("input client is not focused".into());
                         }
-                        if matches!(cmd.as_str(), "on-ime-open" | "on-app-focus" | "predict-request") {
+                        if matches!(cmd.as_str(), "on-ime-open" | "on-app-focus" | "predict-request" | "editor-context" | "ai-inline-start") {
                             args["app_id"] = json!(caller.app_id);
+                        }
+                        if cmd == "editor-context" { args["editor_id"] = json!(id); }
+                        if cmd == "voice-cancel" { args["owner_id"] = json!(id); }
+                        if matches!(cmd.as_str(), "ai-inline-start" | "ai-inline-poll" | "ai-inline-cancel") {
+                            args["owner_id"] = json!(id);
                         }
                     }
                     if cmd == "show-quick-paste" {
                         if !id.is_empty() && !has_focus {
                             return Err("input client is not focused".into());
                         }
-                        if !id.is_empty() && *owner.lock().map_err(|_| "editor lock")? != id {
+                        let active = owner.lock().map_err(|_| "editor lock")?;
+                        if !id.is_empty() && *active != id {
                             return Err("editor focus changed".into());
                         }
                         let position = args["x"].as_i64().and_then(|x| i32::try_from(x).ok())
@@ -753,8 +772,13 @@ pub fn serve() -> Result<()> {
                             || (has_focus && previous_pid != caller.pid) {
                             return Err("paste target is not available".into());
                         }
+                        let st = core.input.lock();
                         quick_paste.show(crate::windows_quick_paste::ShowRequest {
                             position, previous_hwnd: foreground as usize, previous_pid,
+                            editor_id: st.editor_id.clone(), editor_epoch: st.editor_epoch,
+                            is_sensitive: !st.privacy(false).can_read_context()
+                                || args["is_sensitive"] == true || args["field_kind"] == "password"
+                                || args["is_password"] == true || args["no_personalized_learning"] == true,
                         }).map_err(io::Error::other)?;
                         // The sandbox may request engine UI, never clipboard data.
                         return Ok(json!({"ok": true}));
@@ -768,12 +792,21 @@ pub fn serve() -> Result<()> {
                             core.process_key(27, 0, crate::eng::SwipeDir::None)?;
                             core.on_ime_close();
 
-                            *active = id;
+                            active.clone_from(&id);
                         }
                         let focus = core.on_app_focus_with_learning_flag(
                             args["app_id"].as_str().unwrap_or(""),
                             args["no_personalized_learning"].as_bool().unwrap_or(false),
                         )?;
+                        core.editor_context(crate::EditorContext {
+                            editor_id: Some(id), is_password: args["is_password"].as_bool(),
+                            ..Default::default()
+                        })?;
+                        {
+                            let mut st = core.input.lock();
+                            st.restricted = caller.restricted;
+                            st.refresh_memory();
+                        }
                         let mut opened = if caller.restricted { json!({}) }
                             else { serde_json::to_value(core.on_ime_open())? };
                         opened["lang_mode"] = serde_json::to_value(focus.lang_mode)?;
@@ -782,6 +815,9 @@ pub fn serve() -> Result<()> {
                         return Err("editor focus changed".into());
                     }
                     if cmd == "on-ime-close" {
+                        if caller.restricted {
+                            return Ok(close_restricted_editor(&core, &mut active));
+                        }
                         active.clear();
                     }
                     if caller.restricted && cmd == "profile-state" {
@@ -792,6 +828,20 @@ pub fn serve() -> Result<()> {
                     if cmd == "clipboard-push" {
                         let payload = serde_json::from_value(json!({"content":args["payload"]}))?;
                         return Ok(serde_json::to_value(core.clipboard_push_local(payload))?);
+                    }
+                    if cmd == "shortcuts-state" {
+                        let mut state = commands::execute(&core, &cmd, &args)?;
+                        if let Ok(raw) = settings_path().and_then(|p| fs::read(p).map_err(Into::into)) {
+                            if let Ok(saved) = serde_json::from_slice::<Value>(&raw) {
+                                if let Some(theme) = saved.get("theme").filter(|v| v.is_string()) {
+                                    state["theme"] = theme.clone();
+                                }
+                                if let Some(px) = saved.get("candidate_font_px").filter(|v| v.is_number()) {
+                                    state["candidate_font_px"] = px.clone();
+                                }
+                            }
+                        }
+                        return Ok(state);
                     }
                     commands::execute(&core, &cmd, &args)
                 })();
@@ -812,15 +862,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restricted_close_never_serializes_current_copy() {
+        let core = VitralCore::init(r#"{"pure_offline":true}"#).unwrap();
+        core.clipboard_push(serde_json::from_value(json!({"content":"private"})).unwrap());
+        core.voice_start();
+        let mut active = String::from("42-0");
+        assert_eq!(close_restricted_editor(&core,&mut active),json!({"ok":true}));
+        assert!(active.is_empty());
+        assert!(!core.input.lock().voice.active);
+    }
+
+    #[test]
     fn sandboxed_clients_are_limited_to_their_input_session() {
-        for command in ["on-ime-open", "process-key", "shortcut-key", "candidate-state", "on-ime-close", "show-quick-paste"] {
+        for command in ["on-ime-open", "process-key", "shortcut-key", "candidate-state", "on-ime-close", "show-quick-paste",
+            "editor-context", "select-candidate-checked", "ai-inline-start", "continuum-open", "template-render"] {
             assert!(restricted_input_command("42-0", 42, command));
             assert!(!restricted_input_command("", 42, command));
             assert!(!restricted_input_command("43-0", 42, command));
             assert!(!restricted_input_command("42-", 42, command));
         }
         for command in ["configure", "profile-update", "profile-clear", "models-delete",
-            "models-refresh-catalog", "clipboard-push", "clipboard-consume", "storage", "sync-now"] {
+            "models-refresh-catalog", "clipboard-push", "clipboard-consume", "storage", "sync-now",
+            "memory-state", "template-upsert", "continuum-pair-accept", "continuum-pair-challenge",
+            "continuum-send", "continuum-state", "relay-poll-staged", "relay-discard-staged", "relay-list-staged"] {
             assert!(!restricted_input_command("42-0", 42, command));
         }
     }

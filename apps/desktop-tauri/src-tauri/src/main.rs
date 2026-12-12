@@ -9,8 +9,13 @@ use std::{
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Mutex, MutexGuard,
+    },
 };
+#[cfg(not(windows))]
+use std::sync::{atomic::AtomicBool, Arc};
 use tauri::{Manager, State};
 #[cfg(windows)]
 use windows::*;
@@ -22,6 +27,7 @@ struct Settings {
 
 const DEFAULT_LOCALSEND_PORT: u16 = 53317;
 const MAX_CLIPBOARD_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+const RECORDER_OWNER_ID: &str = "desktop_recorder";
 
 fn normalize_lan_friend_url(raw: &str) -> Result<String, String> {
     let raw = raw.trim();
@@ -75,6 +81,24 @@ fn is_valid_sha256(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn sanitize_relay_filename(default_name: Option<&str>) -> String {
+    let raw = default_name.unwrap_or("").trim();
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+        .take(120)
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.');
+    if cleaned.is_empty() {
+        "vitral-file.bin".to_string()
+    } else {
+        cleaned.to_string()
+    }
 }
 
 fn sanitize_image_filename(default_name: Option<&str>) -> String {
@@ -388,6 +412,7 @@ fn public_settings(mut cfg: Value, token: &str) -> Value {
     cfg["shortcut_defaults"] = json!(shortcuts::defaults());
     cfg["shortcut_actions"] = json!(shortcuts::ShortcutAction::ALL.map(|action| json!({"id":action,"label":action.label()})));
     cfg["launch_page"] = json!(if std::env::args().any(|a| a == "--clipboard") { "library" } else { "input" });
+    cfg["platform"] = json!(std::env::consts::OS);
     if let Some(fields) = cfg.as_object_mut() {
         fields.remove("linux_english_mode");
     }
@@ -874,6 +899,24 @@ fn choose_save_image_path(default_name: &str) -> Option<String> {
         .and_then(|p| p.into_os_string().into_string().ok())
 }
 
+#[cfg(target_os = "linux")]
+fn choose_save_file_path(default_name: &str) -> Option<String> {
+    use gtk::prelude::*;
+    let chooser = gtk::FileChooserNative::new(
+        Some("另存已接收文件"),
+        None::<&gtk::Window>,
+        gtk::FileChooserAction::Save,
+        Some("保存"),
+        Some("取消"),
+    );
+    chooser.set_current_name(default_name);
+    chooser.set_do_overwrite_confirmation(true);
+    (chooser.run() == gtk::ResponseType::Accept)
+        .then(|| chooser.filename())
+        .flatten()
+        .and_then(|p| p.into_os_string().into_string().ok())
+}
+
 fn open_regular_file_nofollow(path: &Path, allowed_dirs: &[PathBuf]) -> Result<fs::File, String> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
@@ -891,32 +934,117 @@ fn open_regular_file_nofollow(path: &Path, allowed_dirs: &[PathBuf]) -> Result<f
         const O_NONBLOCK: i32 = 0o4_000;
         opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
     }
-    let file = opts.open(path).map_err(|_| "无法读取图片文件".to_string())?;
-    let fd_meta = file.metadata().map_err(|_| "无法读取图片信息".to_string())?;
+    let file = opts.open(path).map_err(|_| "无法读取目标文件".to_string())?;
+    let fd_meta = file.metadata().map_err(|_| "无法读取文件信息".to_string())?;
     if !fd_meta.is_file() {
-        return Err("目标路径不是有效图片文件".into());
+        return Err("目标路径不是有效常规文件".into());
     }
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
         let fd_path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
-            .map_err(|_| "无法校验已打开图片路径".to_string())?;
+            .map_err(|_| "无法校验已打开文件路径".to_string())?;
         if !allowed_dirs
             .iter()
             .any(|dir| fd_path != *dir && fd_path.starts_with(dir))
         {
-            return Err("禁止读取剪贴板媒体目录以外的文件".into());
+            return Err("禁止读取受限目录以外的文件".into());
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = allowed_dirs;
-        let path_meta = fs::symlink_metadata(path).map_err(|_| "无法读取图片信息".to_string())?;
+        let path_meta = fs::symlink_metadata(path).map_err(|_| "无法读取文件信息".to_string())?;
         if path_meta.file_type().is_symlink() || !path_meta.is_file() {
-            return Err("目标路径不是有效图片文件".into());
+            return Err("目标路径不是有效常规文件".into());
         }
     }
     Ok(file)
+}
+
+fn allowed_relay_staging_dirs(data_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let data_root =
+        fs::canonicalize(data_dir).map_err(|_| "无法访问本机数据根目录".to_string())?;
+    let allowed_dirs: Vec<PathBuf> = ["relay-staged", "received_files"]
+        .into_iter()
+        .filter_map(|sub| {
+            let candidate = data_root.join(sub);
+            let meta = fs::symlink_metadata(&candidate).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return None;
+            }
+            let canon_sub = fs::canonicalize(&candidate).ok()?;
+            (canon_sub != data_root && canon_sub.starts_with(&data_root)).then_some(canon_sub)
+        })
+        .collect();
+    if allowed_dirs.is_empty() {
+        return Err("文件中转暂存目录不存在或无效".into());
+    }
+    Ok(allowed_dirs)
+}
+
+fn copy_staged_relay_file_in(
+    data_dir: &Path,
+    staged_path: &str,
+    dest_path: &Path,
+) -> Result<u64, String> {
+    let allowed_dirs = allowed_relay_staging_dirs(data_dir)?;
+    let raw_meta =
+        fs::symlink_metadata(Path::new(staged_path)).map_err(|_| "无法访问暂存文件".to_string())?;
+    if raw_meta.file_type().is_symlink() || !raw_meta.is_file() {
+        return Err("禁止读取非常规或符号链接暂存文件".into());
+    }
+    let canon =
+        fs::canonicalize(Path::new(staged_path)).map_err(|_| "无法定位暂存文件".to_string())?;
+    if !allowed_dirs
+        .iter()
+        .any(|dir| canon != *dir && canon.starts_with(dir))
+    {
+        return Err("仅允许从暂存区另存已接收文件".into());
+    }
+    if dest_path.as_os_str().is_empty() {
+        return Err("目标保存路径不能为空".into());
+    }
+    if let Ok(dest_meta) = fs::symlink_metadata(dest_path) {
+        if dest_meta.file_type().is_symlink() || dest_meta.is_dir() {
+            return Err("目标保存路径不能为目录或符号链接".into());
+        }
+    }
+    let dest_parent = dest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or("目标保存目录无效")?;
+    let parent_meta = fs::metadata(dest_parent).map_err(|_| "目标保存目录不存在".to_string())?;
+    if !parent_meta.is_dir() {
+        return Err("目标保存目录无效".into());
+    }
+    let canon_parent =
+        fs::canonicalize(dest_parent).map_err(|_| "目标保存目录无效".to_string())?;
+    if allowed_dirs
+        .iter()
+        .any(|dir| canon_parent == *dir || canon_parent.starts_with(dir))
+    {
+        return Err("禁止覆盖或保存到文件中转暂存目录内".into());
+    }
+    let dest_file_name = dest_path.file_name().ok_or("目标保存文件名无效")?;
+    let resolved_dest = canon_parent.join(dest_file_name);
+    if allowed_dirs
+        .iter()
+        .any(|dir| resolved_dest == *dir || resolved_dest.starts_with(dir))
+    {
+        return Err("禁止覆盖或保存到文件中转暂存目录内".into());
+    }
+
+    let mut src = open_regular_file_nofollow(&canon, &allowed_dirs)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&canon_parent)
+        .map_err(|e| format!("无法在目标目录创建临时文件：{e}"))?;
+    let bytes = io::copy(&mut src, &mut tmp).map_err(|e| format!("写入目标文件失败：{e}"))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| format!("落盘目标文件失败：{e}"))?;
+    tmp.persist(&resolved_dest)
+        .map_err(|e| format!("保存目标文件失败：{}", e.error))?;
+    Ok(bytes)
 }
 
 fn read_clipboard_image_in(data_dir: &Path, path: &str) -> Result<String, String> {
@@ -1028,14 +1156,85 @@ async fn save_clipboard_image_as(
     Ok(json!({"saved": true, "path": path}))
 }
 
+#[tauri::command]
+async fn save_staged_relay_file(
+    app: tauri::AppHandle,
+    transfer_id: String,
+) -> Result<Value, String> {
+    let transfer_id = transfer_id.trim().to_string();
+    if transfer_id.is_empty() {
+        return Err("无效的传输标识".into());
+    }
+    let data_dir = vitral_data_dir(&app)?;
+    let lookup_id = transfer_id.clone();
+    let staged = tauri::async_runtime::spawn_blocking(move || -> Result<(String, String), String> {
+        let listed = call_engine("relay-list-staged", &json!({}))?;
+        let files = listed
+            .get("files")
+            .and_then(Value::as_array)
+            .ok_or("无法读取暂存文件列表")?;
+        let entry = files
+            .iter()
+            .find(|item| item.get("transfer_id").and_then(Value::as_str) == Some(lookup_id.as_str()))
+            .ok_or("未找到对应的已暂存文件，可能已被清理")?;
+        let local_path = entry
+            .get("local_path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or("暂存文件路径缺失")?
+            .to_string();
+        let file_name = entry
+            .get("file_name")
+            .and_then(Value::as_str)
+            .unwrap_or("vitral-file.bin")
+            .to_string();
+        Ok((local_path, file_name))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let (local_path, file_name) = staged;
+    let suggested = sanitize_relay_filename(Some(&file_name));
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    app.run_on_main_thread(move || {
+        let _ = tx.send(choose_save_file_path(&suggested));
+    })
+    .map_err(|e| e.to_string())?;
+    let selected = tauri::async_runtime::spawn_blocking(move || rx.recv().ok().flatten())
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(final_dest) = selected else {
+        return Ok(json!({"saved": false, "transfer_id": transfer_id}));
+    };
+
+    let dest_for_copy = final_dest.clone();
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        copy_staged_relay_file_in(&data_dir, &local_path, Path::new(&dest_for_copy))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    Ok(json!({
+        "saved": true,
+        "transfer_id": transfer_id,
+        "path": final_dest,
+        "bytes": bytes,
+    }))
+}
+
 #[cfg(target_os = "linux")]
 struct Capture {
     child: std::process::Child,
     reader: Option<std::thread::JoinHandle<Result<(), String>>>,
+    session_id: u64,
+    rms_bits: Arc<AtomicU32>,
+    cancelled: Arc<AtomicBool>,
+    limit_reached: Arc<AtomicBool>,
 }
 #[cfg(target_os = "linux")]
 impl Drop for Capture {
     fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
         let _ = self.child.kill();
         let _ = self.child.wait();
         if let Some(reader) = self.reader.take() {
@@ -1048,7 +1247,7 @@ type Microphone = Mutex<Option<Capture>>;
 
 #[cfg(target_os = "linux")]
 #[tauri::command]
-fn start_recording(microphone: State<Microphone>) -> Result<(), String> {
+fn start_recording(microphone: State<Microphone>) -> Result<Value, String> {
     use base64::prelude::*;
     use std::{
         io::Read,
@@ -1058,26 +1257,80 @@ fn start_recording(microphone: State<Microphone>) -> Result<(), String> {
     if active.is_some() {
         return Err("正在录音".into());
     }
-    call_engine("voice-start", &json!({}))?;
+    let started = call_engine("voice-start", &json!({"owner_id": RECORDER_OWNER_ID}))?;
+    let session_id = started
+        .get("session_id")
+        .and_then(Value::as_u64)
+        .filter(|&id| id > 0)
+        .ok_or("语音会话初始化失败")?;
     let mut child = Command::new("arecord")
         .args(["-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()
-        .map_err(|e| e.to_string())?;
-    let mut stdout = child.stdout.take().ok_or("无法读取麦克风")?;
+        .map_err(|e| {
+            let _ = call_engine(
+                "voice-cancel",
+                &json!({"owner_id": RECORDER_OWNER_ID, "session_id": session_id}),
+            );
+            e.to_string()
+        })?;
+    let mut stdout = child.stdout.take().ok_or_else(|| {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = call_engine(
+            "voice-cancel",
+            &json!({"owner_id": RECORDER_OWNER_ID, "session_id": session_id}),
+        );
+        "无法读取麦克风".to_string()
+    })?;
+    let rms_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let limit_reached = Arc::new(AtomicBool::new(false));
+    let rms_writer = Arc::clone(&rms_bits);
+    let cancel_flag = Arc::clone(&cancelled);
+    let limit_flag = Arc::clone(&limit_reached);
     let reader = std::thread::spawn(move || {
-        let mut buf = [0u8; 32000];
+        // 100 ms frames at 16 kHz mono S16_LE (3200 bytes) for live real-RMS metering.
+        let mut buf = [0u8; 3200];
         let mut used = 0;
         loop {
-            let n = stdout.read(&mut buf[used..]).map_err(|e| e.to_string())?;
+            if cancel_flag.load(Ordering::Acquire) || limit_flag.load(Ordering::Acquire) {
+                break;
+            }
+            let n = match stdout.read(&mut buf[used..]) {
+                Ok(n) => n,
+                Err(_) if cancel_flag.load(Ordering::Acquire) => break,
+                Err(e) => return Err(e.to_string()),
+            };
             used += n;
             if used == buf.len() || n == 0 {
-                if used >= 2 {
-                    call_engine(
-                        "voice-push-pcm",
-                        &json!({"pcm_i16_b64":BASE64_STANDARD.encode(&buf[..used/2*2])}),
-                    )?;
+                if used >= 2 && !cancel_flag.load(Ordering::Acquire) {
+                    let res = call_engine(
+                        "voice-push-rms",
+                        &json!({
+                            "schema_version": 1,
+                            "owner_id": RECORDER_OWNER_ID,
+                            "session_id": session_id,
+                            "pcm_i16_b64": BASE64_STANDARD.encode(&buf[..used / 2 * 2])
+                        }),
+                    );
+                    match res {
+                        Ok(val) => {
+                            let rms = val
+                                .get("rms_level")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(0.0)
+                                .clamp(0.0, 1.0) as f32;
+                            rms_writer.store(rms.to_bits(), Ordering::Release);
+                            if val.get("limit_reached").and_then(Value::as_bool) == Some(true) {
+                                limit_flag.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                        Err(_) if cancel_flag.load(Ordering::Acquire) => break,
+                        Err(e) => return Err(e),
+                    }
                 }
                 used = 0;
             }
@@ -1085,13 +1338,69 @@ fn start_recording(microphone: State<Microphone>) -> Result<(), String> {
                 break;
             }
         }
+        rms_writer.store(0.0f32.to_bits(), Ordering::Release);
         Ok(())
     });
     *active = Some(Capture {
         child,
         reader: Some(reader),
+        session_id,
+        rms_bits,
+        cancelled,
+        limit_reached,
     });
-    Ok(())
+    Ok(json!({ "ok": true, "session_id": session_id }))
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command]
+fn get_recording_rms(microphone: State<Microphone>) -> Result<Value, String> {
+    let active = microphone.lock().map_err(|e| e.to_string())?;
+    let (recording, rms_level, limit_reached, session_id) = match active.as_ref() {
+        Some(cap) => (
+            true,
+            f32::from_bits(cap.rms_bits.load(Ordering::Acquire)),
+            cap.limit_reached.load(Ordering::Acquire),
+            Some(cap.session_id),
+        ),
+        None => (false, 0.0f32, false, None),
+    };
+    Ok(json!({
+        "recording": recording,
+        "rms_level": rms_level,
+        "limit_reached": limit_reached,
+        "session_id": session_id,
+    }))
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command]
+async fn cancel_recording(app: tauri::AppHandle) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mic = app.state::<Microphone>();
+        let mut active = mic.lock().map_err(|e| e.to_string())?;
+        let cancelled_session = if let Some(mut capture) = active.take() {
+            let sid = capture.session_id;
+            capture.cancelled.store(true, Ordering::Release);
+            let _ = capture.child.kill();
+            let _ = capture.child.wait();
+            if let Some(reader) = capture.reader.take() {
+                let _ = reader.join();
+            }
+            capture.rms_bits.store(0.0f32.to_bits(), Ordering::Release);
+            Some(sid)
+        } else {
+            None
+        };
+        let cancel_payload = match cancelled_session {
+            Some(sid) => json!({"owner_id": RECORDER_OWNER_ID, "session_id": sid}),
+            None => json!({"owner_id": RECORDER_OWNER_ID}),
+        };
+        let _ = call_engine("voice-cancel", &cancel_payload);
+        Ok(json!({ "ok": true, "cancelled": cancelled_session.is_some() }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(target_os = "linux")]
@@ -1101,18 +1410,39 @@ async fn stop_recording(app: tauri::AppHandle) -> Result<Value, String> {
         let mic = app.state::<Microphone>();
         let mut active = mic.lock().map_err(|e| e.to_string())?;
         let mut capture = active.take().ok_or("尚未开始录音")?;
-        if let Some(status) = capture.child.try_wait().map_err(|e| e.to_string())? {
-            if !status.success() {
-                return Err("无法从默认麦克风录音".into());
-            }
+        let session_id = capture.session_id;
+        let hit_limit = capture.limit_reached.load(Ordering::Acquire);
+        if hit_limit {
+            let _ = capture.child.kill();
+            let _ = capture.child.wait();
         } else {
-            capture.child.kill().map_err(|e| e.to_string())?;
+            if let Some(status) = capture.child.try_wait().map_err(|e| e.to_string())? {
+                if !status.success() {
+                    let _ = call_engine(
+                        "voice-cancel",
+                        &json!({"owner_id": RECORDER_OWNER_ID, "session_id": session_id}),
+                    );
+                    return Err("无法从默认麦克风录音".into());
+                }
+            } else {
+                capture.child.kill().map_err(|e| e.to_string())?;
+            }
+            capture.child.wait().map_err(|e| e.to_string())?;
         }
-        capture.child.wait().map_err(|e| e.to_string())?;
         if let Some(reader) = capture.reader.take() {
             reader.join().map_err(|_| "麦克风读取失败")??;
         }
-        call_engine("voice-stop", &json!({}))
+        let limit_reached = capture.limit_reached.load(Ordering::Acquire);
+        let mut res = call_engine(
+            "voice-stop",
+            &json!({"owner_id": RECORDER_OWNER_ID, "session_id": session_id}),
+        )?;
+        if let Some(obj) = res.as_object_mut() {
+            if limit_reached || !obj.contains_key("limit_reached") {
+                obj.insert("limit_reached".into(), json!(limit_reached));
+            }
+        }
+        Ok(res)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1162,8 +1492,11 @@ fn main() {
             choose_file,
             read_clipboard_image,
             save_clipboard_image_as,
+            save_staged_relay_file,
             start_recording,
-            stop_recording
+            stop_recording,
+            cancel_recording,
+            get_recording_rms
         ])
         .run(tauri::generate_context!())
         .expect("Vitral desktop failed");
@@ -1237,5 +1570,131 @@ mod tests {
         let internal_link = thumbs.join("alias.png");
         symlink(&real_png, &internal_link).unwrap();
         assert!(read_clipboard_image_in(data_b.path(), internal_link.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn save_staged_relay_file_copies_from_staging_and_blocks_outside() {
+        let data = tempfile::tempdir().unwrap();
+        let dest_dir = tempfile::tempdir().unwrap();
+        let staged_dir = data.path().join("relay-staged");
+        let received_dir = data.path().join("received_files");
+        fs::create_dir_all(&staged_dir).unwrap();
+        fs::create_dir_all(&received_dir).unwrap();
+
+        let src_a = staged_dir.join("0123456789abcdef0123456789abcdef");
+        let src_b = received_dir.join("note.txt");
+        let outside = data.path().join("settings.json");
+        fs::write(&src_a, b"vitral staged payload").unwrap();
+        fs::write(&src_b, b"received payload").unwrap();
+        fs::write(&outside, b"{}").unwrap();
+
+        let out_a = dest_dir.path().join("out_a.bin");
+        let n_a = copy_staged_relay_file_in(data.path(), src_a.to_str().unwrap(), &out_a).unwrap();
+        assert_eq!(n_a, 21);
+        assert_eq!(fs::read(&out_a).unwrap(), b"vitral staged payload");
+
+        let out_b = dest_dir.path().join("out_b.txt");
+        let n_b = copy_staged_relay_file_in(data.path(), src_b.to_str().unwrap(), &out_b).unwrap();
+        assert_eq!(n_b, 16);
+        assert_eq!(fs::read(&out_b).unwrap(), b"received payload");
+
+        let out_bad = dest_dir.path().join("stolen.json");
+        assert!(copy_staged_relay_file_in(data.path(), outside.to_str().unwrap(), &out_bad).is_err());
+        assert!(!out_bad.exists());
+
+        // Reject writing back into relay-staged/ or received_files/ staging directories
+        let overwrite_staged = staged_dir.join("new_copy.bin");
+        assert!(copy_staged_relay_file_in(
+            data.path(),
+            src_a.to_str().unwrap(),
+            &overwrite_staged,
+        )
+        .is_err());
+        assert!(!overwrite_staged.exists());
+
+        let overwrite_self = staged_dir.join("0123456789abcdef0123456789abcdef");
+        assert!(copy_staged_relay_file_in(
+            data.path(),
+            src_a.to_str().unwrap(),
+            &overwrite_self,
+        )
+        .is_err());
+        assert_eq!(fs::read(&src_a).unwrap(), b"vitral staged payload");
+
+        let overwrite_received = received_dir.join("other.txt");
+        assert!(copy_staged_relay_file_in(
+            data.path(),
+            src_a.to_str().unwrap(),
+            &overwrite_received,
+        )
+        .is_err());
+        assert!(!overwrite_received.exists());
+
+        let nested_staged = staged_dir.join("nested");
+        fs::create_dir_all(&nested_staged).unwrap();
+        let nested_out = nested_staged.join("escape.bin");
+        assert!(copy_staged_relay_file_in(
+            data.path(),
+            src_a.to_str().unwrap(),
+            &nested_out,
+        )
+        .is_err());
+        assert!(!nested_out.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_staged_relay_file_rejects_symlinks_for_source_dir_and_dest() {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        fs::write(&secret, b"top secret").unwrap();
+        let dest_dir = tempfile::tempdir().unwrap();
+
+        // Symlinked staging directory
+        let data_a = tempfile::tempdir().unwrap();
+        symlink(outside.path(), data_a.path().join("relay-staged")).unwrap();
+        let via_dir = data_a.path().join("relay-staged/secret.txt");
+        assert!(copy_staged_relay_file_in(
+            data_a.path(),
+            via_dir.to_str().unwrap(),
+            &dest_dir.path().join("a.txt"),
+        )
+        .is_err());
+
+        // Symlinked staged file
+        let data_b = tempfile::tempdir().unwrap();
+        let staged = data_b.path().join("received_files");
+        fs::create_dir_all(&staged).unwrap();
+        let evil = staged.join("evil.bin");
+        symlink(&secret, &evil).unwrap();
+        assert!(copy_staged_relay_file_in(
+            data_b.path(),
+            evil.to_str().unwrap(),
+            &dest_dir.path().join("b.txt"),
+        )
+        .is_err());
+
+        // Symlinked destination file
+        let real = staged.join("real.bin");
+        fs::write(&real, b"ok").unwrap();
+        let dest_link = dest_dir.path().join("dest_link.txt");
+        symlink(&secret, &dest_link).unwrap();
+        assert!(copy_staged_relay_file_in(
+            data_b.path(),
+            real.to_str().unwrap(),
+            &dest_link,
+        )
+        .is_err());
+        assert_eq!(fs::read(&secret).unwrap(), b"top secret");
+    }
+
+    #[test]
+    fn sanitize_relay_filename_strips_traversal_and_control_chars() {
+        assert_eq!(sanitize_relay_filename(Some("../evil/report.pdf")), "report.pdf");
+        assert_eq!(sanitize_relay_filename(Some("C:\\tmp\\a:b*c?.txt")), "abc.txt");
+        assert_eq!(sanitize_relay_filename(Some("...")), "vitral-file.bin");
+        assert_eq!(sanitize_relay_filename(None), "vitral-file.bin");
     }
 }

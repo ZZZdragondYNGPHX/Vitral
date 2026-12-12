@@ -76,6 +76,12 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     private val preferencesListener =
         android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             if (key == "settings" && active && Core.settings(this).toString() != loadedUiSettings) {
+                val rulesChanged = JSONObject(loadedUiSettings.ifEmpty { "{}" }).optJSONArray("privacy_apps")?.toString() !=
+                    Core.settings(this).optJSONArray("privacy_apps")?.toString()
+                if (rulesChanged) {
+                    startEditor(currentInputEditorInfo)
+                    return@OnSharedPreferenceChangeListener
+                }
                 loadUiPreferences()
                 layoutPanel()
                 render()
@@ -97,6 +103,25 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     private var clipboardItems: List<ClipboardItemSnapshot>? = null
     private var clipboardFilterPreset = "all"
     private var clipboardSearchQuery = ""
+    private var query = ""
+    private var queryRevision = 0
+    private var queryField: TextView? = null
+    private var querySymbols = false
+    private var queryChinese = false
+    private var queryCode = ""
+    private var queryChoices = emptyList<String>()
+    private val querying get() = mode == "search" || mode == "retro"
+    private var offline = false
+    private var remote: ContinuumOffer? = null
+    private var remoteStatus = ""
+    private var remoteRevision = 0L
+    private var remoteListening = false
+    private val expireRemote = Runnable {
+        if (remote != null) {
+            message("电脑会话已到期")
+            switch("keys")
+        }
+    }
     private var clipboardPaused = false
     private var clipboardPausePending = false
     private val clipboardImageLoader = Executors.newSingleThreadExecutor()
@@ -112,6 +137,11 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     private var shortcutCodeDisplay: TextView? = null
     private var shortcutClearBtn: TextView? = null
     private var inlineRequest = 0
+    private var inlineId: Long? = null
+    private var inlineStatus: String? = null
+    private var inlineApply: (() -> Unit)? = null
+    private var clueChips = emptyList<String>()
+    private var quickEntities = emptyList<String>()
     private var english = false
     private var noPersonalizedLearning = false
     private var fieldKind = "text" // text | number | email | uri | password
@@ -152,6 +182,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         }
         deletedUndoAnchor.reset()
     }
+    private var spaceKey: Key? = null
     private var voiceActive = false
     private var voicePartialText = ""
     private var lastVoiceCommitted = ""
@@ -175,6 +206,53 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     private var preeditText = ""
     private var preeditCursorUtf8 = 0
     private var passwordEditor = false
+    private var contextAllowed = false
+    private val sensitive get() = !contextAllowed || !supportsContext(active, passwordEditor, noPersonalizedLearning, rawKeyEditor)
+    private val anchor get() = EditorAnchor(editor, currentSelStart, currentSelEnd)
+    private val coreFieldKind get() = when {
+        passwordEditor -> "password"
+        currentInputEditorInfo?.inputType?.and(InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_PHONE -> "phone"
+        currentInputEditorInfo?.inputType?.and(InputType.TYPE_MASK_VARIATION) == InputType.TYPE_TEXT_VARIATION_POSTAL_ADDRESS -> "address"
+        fieldKind == "uri" -> "url"
+        fieldKind == "text" -> "general"
+        else -> fieldKind
+    }
+
+    private fun editorArgs() = json("editor_id" to "android_ime:$editor", "editor_epoch" to editor)
+
+    private fun syncEditor(before: String = "", after: String = "") {
+        Core.call(this, "editor-context", editorArgs()
+            .put("app_id", activePackageName.ifBlank { "android" })
+            .put("field_kind", coreFieldKind)
+            .put("is_password", passwordEditor)
+            .put("no_personalized_learning", noPersonalizedLearning)
+            .put("context_before", if (sensitive) "" else before)
+            .put("context_after", if (sensitive) "" else after))
+    }
+
+    private val syncSurrounding = Runnable {
+        if (!sensitive && !composing && anchor.collapsed) {
+            val ic = currentInputConnection ?: return@Runnable
+            syncEditor(ic.getTextBeforeCursor(200, 0)?.toString().orEmpty(),
+                ic.getTextAfterCursor(80, 0)?.toString().orEmpty())
+        }
+    }
+
+    private fun selectedText(): String? {
+        if (sensitive || !anchor.selected) return null
+        return currentInputConnection?.getSelectedText(0)?.toString()
+    }
+
+    private fun liveCursor(ic: InputConnection, expected: EditorAnchor): Boolean {
+        if (sensitive || !expected.collapsed || expected != anchor || ic !== currentInputConnection) return false
+        if (Build.VERSION.SDK_INT >= 31) {
+            val live = ic.getSurroundingText(1, 1, 0)
+            if (live != null && live.offset >= 0)
+                return live.selectionStart == live.selectionEnd && live.offset + live.selectionStart == expected.start
+        }
+        return extractCollapsedCursor(ic) == expected.start
+    }
+
     private var rawKeyEditor = false
     private var activePackageName = ""
     private var enterLabel = "↵"
@@ -207,6 +285,8 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     private class CandidateSlot(
         val view: TextView,
         var index: Int = 0,
+        var identity: JSONObject? = null,
+        var pressedIdentity: JSONObject? = null,
         var canMenu: Boolean = false,
         var highlighted: Boolean = false,
         var quickPaste: Boolean = false,
@@ -615,13 +695,6 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         if (!active) startEditor(info)
-        val prefs = getSharedPreferences("vitral", 0)
-        if (info?.packageName != null && info.packageName == prefs.getString("clipboard_search_return_package", null)) {
-            clipboardSearchQuery = prefs.getString("clipboard_search_query", "").orEmpty()
-            prefs.edit().remove("clipboard_search_return_package").apply()
-            mode = "clipboard"
-            clipboardScrollY = 0
-        }
         layoutPanel()
         render()
     }
@@ -648,6 +721,14 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     private fun loadUiPreferences() {
         val cfg = Core.settings(this)
         loadedUiSettings = cfg.toString()
+        offline = cfg.optBoolean("pure_offline")
+        if (offline) {
+            ContinuumOffer.pending?.stop()
+            if (mode == "continuum") {
+                stopRemote()
+                mode = "keys"
+            }
+        }
         predictionEnabled = cfg.optBoolean("prediction_enabled", true)
         predictionDelay = cfg.optLong("prediction_delay_ms", 380).coerceIn(150, 2000)
         shortcutKeys =
@@ -689,6 +770,8 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         hasPreviousPage = false
         hasNextPage = false
         pasteId = ""
+        pasteVisible = false
+        quickEntities = emptyList()
         composing = false
         hwComposing = false
         preeditText = ""
@@ -770,7 +853,20 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             }
             updateAutoCap(redraw = false)
             render()
-            if (!passwordEditor && !rawKeyEditor && !noPersonalizedLearning) schedulePrediction("catch_up", 0)
+        }
+        syncEditor()
+        // Core also applies its built-in private app list and custom privacy rules.
+        val session = editor
+        if (supportsContext(active, passwordEditor, noPersonalizedLearning, rawKeyEditor)) {
+            Core.call(this, "living-state", editorArgs()) { result ->
+                if (editor != session || !active || result.isFailure) return@call
+                contextAllowed = true
+                syncSurrounding.run()
+                updateAutoCap(redraw = true)
+                if (mode == "tools" || mode == "clipboard") render() else candidates()
+                if (!composing) schedulePrediction("catch_up", 0)
+                call("quick-paste-state") { updatePaste(it) }
+            }
         }
         call("on-ime-open") { updatePaste(it) }
         reconcileClipboard()
@@ -844,7 +940,15 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             }
         }
         val moved = oldSelStart != newSelStart || oldSelEnd != newSelEnd
-        if (moved) invalidateSurroundingCache()
+        if (moved) {
+            invalidateSurroundingCache()
+            cancelInline()
+            if (!anchor.collapsed || predictionActive) cancelPrediction()
+            if (voiceActive) cancelVoice()
+            main.removeCallbacks(syncSurrounding)
+            if (!sensitive && !composing) main.postDelayed(syncSurrounding, 100)
+            if (!composing && (oldSelStart != oldSelEnd || newSelStart != newSelEnd)) candidates()
+        }
         if (moved && !composing) {
             if (predictionText.isNotEmpty()) cancelPrediction()
             updateAutoCap(redraw = true)
@@ -889,7 +993,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         ic: android.view.inputmethod.InputConnection?,
         maxLen: Int,
     ): String {
-        if (passwordEditor || ic == null || maxLen <= 0) return ""
+        if (sensitive || ic == null || maxLen <= 0) return ""
         if (!surroundingBeforeValid) {
             if (Build.VERSION.SDK_INT >= 31) {
                 val st = ic.getSurroundingText(48, 16, 0)
@@ -917,7 +1021,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     }
 
     private fun readAfterCursor(ic: android.view.inputmethod.InputConnection?): String {
-        if (passwordEditor || ic == null) return ""
+        if (sensitive || ic == null) return ""
         if (!surroundingBeforeValid) readBeforeCursor(ic, 48)
         if (!surroundingAfterValid) {
             cachedAfter = ic.getTextAfterCursor(16, 0)?.toString().orEmpty()
@@ -927,7 +1031,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     }
 
     private fun updateAutoCap(redraw: Boolean) {
-        if (!english || fieldKind != "text" || passwordEditor || shiftState == 2 || !autoCapEnabled || autoCapMode == 0)
+        if (!english || fieldKind != "text" || sensitive || shiftState == 2 || !autoCapEnabled || autoCapMode == 0)
             return
         val ic = currentInputConnection
         val before: String? =
@@ -980,6 +1084,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     }
 
     private fun invalidateEditor() {
+        stopRemote()
         invalidateSurroundingCache()
         backspaceFlight.reset()
         hwComposing = false
@@ -988,7 +1093,16 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         clipboardScrollView = null
         hardwareShift = false
         handledHardwareKeys.clear()
-        inlineRequest++
+        cancelInline()
+        if (active) Core.call(this, "editor-context", json("editor_id" to "android_idle",
+            "app_id" to packageName, "no_personalized_learning" to false, "is_password" to false))
+        contextAllowed = false
+        main.removeCallbacks(syncSurrounding)
+        clipboardSearchQuery = ""
+        query = ""
+        queryCode = ""
+        queryChoices = emptyList()
+        queryField = null
         active = false
         rawKeyEditor = false
         activePackageName = ""
@@ -1011,6 +1125,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         val hadRemote = predictionActive || predictionId != 0L || visible
         predictionText = ""
         predictionCandidates = emptyList()
+        predictionContext = ""
         predictionContextAfter = ""
         predictionId = 0
         predictionActive = false
@@ -1029,6 +1144,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 passwordEditor ||
                 rawKeyEditor ||
                 noPersonalizedLearning ||
+                sensitive || !anchor.collapsed ||
                 !predictionEnabled ||
                 mode != "keys"
         ) {
@@ -1044,14 +1160,15 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                     composing ||
                     passwordEditor ||
                     rawKeyEditor ||
-                    noPersonalizedLearning
+                    sensitive || !anchor.collapsed || mode != "keys"
             ) {
                 return@Runnable
             }
             // Never request surrounding text from a password editor.
-            val ic = currentInputConnection
-            val before = ic?.getTextBeforeCursor(200, 0)?.toString().orEmpty()
-            val after = ic?.getTextAfterCursor(80, 0)?.toString().orEmpty()
+            val ic = currentInputConnection ?: return@Runnable
+            if (!liveCursor(ic, anchor)) return@Runnable
+            val before = ic.getTextBeforeCursor(200, 0)?.toString() ?: return@Runnable
+            val after = ic.getTextAfterCursor(80, 0)?.toString() ?: return@Runnable
             predictionContext = before
             predictionContextAfter = after
             predictionActive = true
@@ -1090,7 +1207,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     }
 
     private fun receivePrediction(r: JSONObject, epoch: Int, session: Int, polls: Int) {
-        if (!active || session != editor || epoch != predictionEpoch || composing || passwordEditor || mode != "keys")
+        if (!active || session != editor || epoch != predictionEpoch || composing || sensitive || !anchor.collapsed || mode != "keys")
             return
         predictionId = r.optLong("id")
         val upgrading = r.optBoolean("upgrading", false)
@@ -1101,7 +1218,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                     return
                 }
                 val task = Runnable {
-                    if (session == editor && epoch == predictionEpoch && !composing && !passwordEditor)
+                    if (session == editor && epoch == predictionEpoch && !composing && !sensitive && anchor.collapsed)
                         call("predict-poll", json("id" to predictionId), auxiliary = true) {
                             receivePrediction(it, epoch, session, polls + 1)
                         }
@@ -1130,7 +1247,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 }
                 if (upgrading && polls < 5) {
                     val task = Runnable {
-                        if (session == editor && epoch == predictionEpoch && !composing && !passwordEditor)
+                        if (session == editor && epoch == predictionEpoch && !composing && !sensitive && anchor.collapsed)
                             call("predict-poll", json("id" to predictionId), auxiliary = true) {
                                 receivePrediction(it, epoch, session, polls + 1)
                             }
@@ -1145,8 +1262,9 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         }
     }
 
-    private fun acceptPrediction(choice: String = predictionText) {
-        if (passwordEditor || composing || choice.isEmpty()) return
+    private fun acceptPrediction(choice: String = predictionText, word: Boolean = false) {
+        val expected = anchor
+        if (sensitive || !expected.collapsed || composing || choice.isEmpty()) return
         val ic = currentInputConnection ?: return
         if (
             ic.getTextBeforeCursor(200, 0)?.toString().orEmpty() != predictionContext ||
@@ -1159,22 +1277,24 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         val id = predictionId
         val epoch = predictionEpoch
         call("predict-poll", json("id" to id), auxiliary = true) { current ->
-            if (epoch != predictionEpoch || predictionId != id || passwordEditor || composing) return@call
+            if (epoch != predictionEpoch || predictionId != id || sensitive || composing || expected != anchor) return@call
             val liveCandidates = parsePredictionCandidates(current)
             val prevCandidate = current.optString("previous_candidate")
             val liveIc = currentInputConnection
             if (
                 current.optString("status") != "ready" ||
                     (text !in liveCandidates && (prevCandidate.isEmpty() || text != prevCandidate)) ||
-                    liveIc?.getTextBeforeCursor(200, 0)?.toString().orEmpty() != predictionContext ||
-                    liveIc?.getTextAfterCursor(80, 0)?.toString().orEmpty() != predictionContextAfter
+                    liveIc !== ic || !liveCursor(ic, expected) ||
+                    ic.getTextBeforeCursor(200, 0)?.toString() != predictionContext ||
+                    ic.getTextAfterCursor(80, 0)?.toString() != predictionContextAfter
             ) {
                 cancelPrediction()
                 return@call
             }
-            if (liveIc?.commitText(text, 1) != true) return@call
+            val insert = if (word) predictionWord(text) else text
+            if (insert.isEmpty() || !ic.commitText(insert, 1)) return@call
             invalidateSurroundingCache()
-            Core.call(this, "predict-accept", json("id" to id, "text" to text), auxiliary = true)
+            Core.call(this, if (word) "predict-accept-word" else "predict-accept", json("id" to id, "text" to text), auxiliary = true)
             cancelPrediction()
         }
     }
@@ -1221,6 +1341,15 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             handledHardwareKeys.add(keyCode)
             return true
         }
+        if (inlineStatus != null) {
+            cancelInline()
+            if (keyCode == KeyEvent.KEYCODE_ESCAPE) return true
+        }
+        if (voiceActive && keyCode == KeyEvent.KEYCODE_ESCAPE) {
+            cancelVoice()
+            handledHardwareKeys.add(keyCode)
+            return true
+        }
         if (keyCode == KeyEvent.KEYCODE_ESCAPE && predictionText.isNotEmpty()) {
             Core.call(
                 this,
@@ -1233,6 +1362,22 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             return true
         }
         cancelPrediction()
+        if (mode == "continuum" && keyCode in listOf(KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_BACK)) {
+            switch("keys")
+            handledHardwareKeys.add(keyCode)
+            return true
+        }
+        if (querying) {
+            val key = when (keyCode) {
+                KeyEvent.KEYCODE_DEL -> "⌫"
+                KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_BACK -> "返回"
+                KeyEvent.KEYCODE_ENTER -> "完成"
+                else -> if (event.unicodeChar in 32..0x10ffff) String(Character.toChars(event.unicodeChar)) else ""
+            }
+            if (key.isNotEmpty()) queryKey(key)
+            handledHardwareKeys.add(keyCode)
+            return true
+        }
         val shortcut = hardwareShortcut(keyCode, event)
         if (keyCode == KeyEvent.KEYCODE_SHIFT_LEFT || keyCode == KeyEvent.KEYCODE_SHIFT_RIGHT) {
             hardwareShift = shortcut == "Shift" && shortcutKeys.contains("Shift")
@@ -1335,6 +1480,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         auxiliary: Boolean = false,
         onComplete: () -> Unit = {},
         onSameEditorPanelSwitched: ((JSONObject) -> Unit)? = null,
+        onFailure: (Throwable) -> Unit = { message(it.message.orEmpty()) },
         done: (JSONObject) -> Unit = {},
     ) {
         val id = editor
@@ -1344,7 +1490,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             if (active && editor == id) {
                 if (generation == inputGeneration) {
                     it.onSuccess { v -> if (v is JSONObject) done(v) }
-                        .onFailure { e -> message(e.message.orEmpty()) }
+                        .onFailure(onFailure)
                 } else {
                     it.onSuccess { v ->
                         val r = v as? JSONObject ?: return@onSuccess
@@ -1354,7 +1500,9 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                             else ""
                         if (committed.isNotEmpty()) {
                             val clipboardCommit = r.optBoolean("clipboard_commit", false)
-                            currentInputConnection?.commitText(committed, 1)
+                            val ic = currentInputConnection
+                            if (!commitAction(ic, r, committed) || ic == null) return@onSuccess
+                            applyCursorDelta(ic, committed, r.optInt("cursor_delta"))
                             if (clipboardCommit) cancelPrediction()
                             invalidateSurroundingCache()
                             if (clipboardCommit) lastCommittedText = ""
@@ -1391,7 +1539,9 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                             else ""
                         if (committed.isNotEmpty()) {
                             val clipboardCommit = r.optBoolean("clipboard_commit", false)
-                            currentInputConnection?.commitText(committed, 1)
+                            val ic = currentInputConnection
+                            if (!commitAction(ic, r, committed) || ic == null) return@onSuccess
+                            applyCursorDelta(ic, committed, r.optInt("cursor_delta"))
                             if (clipboardCommit) cancelPrediction()
                             invalidateSurroundingCache()
                             if (clipboardCommit) lastCommittedText = ""
@@ -1424,6 +1574,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         modifiers: Int = 0,
         swipeDir: Int = 0,
         touchHint: SpatialTouchHint? = null,
+        literal: Boolean = false,
         onComplete: () -> Unit = {},
         onSameEditorPanelSwitched: ((JSONObject) -> Unit)? = null,
         done: (JSONObject) -> Unit = {},
@@ -1444,6 +1595,8 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                             touchHint.alt2Char,
                             touchHint.alt2Penalty,
                         )
+                    } else if (literal) {
+                        VitralNative.processTextChar(h, keycode, modifiers, swipeDir)
                     } else {
                         VitralNative.processKey(h, keycode, modifiers, swipeDir)
                     }
@@ -1452,14 +1605,16 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             done = done,
         )
 
-    private fun selectCandidateDirect(
-        index: Int,
-        done: (JSONObject) -> Unit = {},
-    ) =
-        runNativeAction(
-            operation = { h -> unpack(VitralNative.selectCandidate(h, index)) as JSONObject },
-            done = done,
-        )
+    private fun selectCandidateDirect(identity: JSONObject, done: (JSONObject) -> Unit) {
+        call("select-candidate-checked", identity, onFailure = {
+            if (mode == "keys" || mode == "candidates") {
+                call("candidate-state") { latest ->
+                    applyAction(latest)
+                    if (mode == "candidates") showCandidateGrid()
+                }
+            }
+        }, done = done)
+    }
 
     private fun pinCandidateDirect(
         index: Int,
@@ -1484,9 +1639,19 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     }
 
     private fun updatePaste(state: JSONObject) {
-        val visible = state.optBoolean("candidate_visible")
-        val value = state.optJSONObject("quick_paste")?.optString("id").orEmpty()
+        val visible = state.optBoolean("candidate_visible") && !sensitive
+        val entry = state.optJSONObject("quick_paste")
+        val value = entry?.optString("id").orEmpty()
         if (value != pasteId || visible != pasteVisible) {
+            quickEntities = emptyList()
+            if (visible && value.isNotEmpty() && !clipboardPaused) {
+                call("clipboard-entities", editorArgs().put("text", entry?.optString("content")).put("id", value).put("field_kind", coreFieldKind)) {
+                    if (!sensitive && pasteVisible && pasteId == value) {
+                        quickEntities = entityValues(it).take(4)
+                        candidates()
+                    }
+                }
+            }
             pasteId = value
             pasteVisible = visible
             refreshCandidates()
@@ -2021,6 +2186,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         lastKeyboardCaseEnglish = null
         lastKeyboardCaseShift = -1
         aeviouView = null
+        spaceKey = null
         sheet.removeAllViews()
 
         // Floating mode top drag pill
@@ -2059,6 +2225,15 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             switch(if (mode == "tools") "keys" else "tools")
         }
         langBadge(toolbar, weight = 0.9f) {
+            if (querying) {
+                resetQueryCode()
+                processKeyDirect(0, MOD_LANG_TOGGLE) {
+                    english = it.optString("lang_mode") == "en"
+                    queryChinese = !english && mode == "search"
+                    render()
+                }
+                return@langBadge
+            }
             manualLangOverride = true
             processKeyDirect(0, MOD_LANG_TOGGLE) {
                 applyAction(it)
@@ -2155,6 +2330,8 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         sheet.addView(bodyWrapper, LinearLayout.LayoutParams(-1, 0, 1f))
 
         when (mode) {
+            "continuum" -> showContinuum()
+            "search", "retro" -> showQueryKeyboard()
             "tools" -> showToolsSheet()
             "candidates" -> showCandidateGrid()
             "emoji" -> showEmojiPanel()
@@ -2310,7 +2487,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
 
         data class ToolTile(val iconId: Int, val title: String, val active: Boolean = false, val onTap: () -> Unit)
         val tiles =
-            listOf(
+            listOfNotNull(
                 ToolTile(R.drawable.pen, "单字查音", mode == "lookup") { switch("lookup") },
                 ToolTile(R.drawable.write, "连续手写", mode == "continuous") { switch("continuous") },
                 ToolTile(R.drawable.clipboard, "剪贴板") { switch("clipboard") },
@@ -2318,25 +2495,27 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                     editSelectMode = false
                     switch("edit")
                 },
-                ToolTile(R.drawable.translate, "翻译选区") {
+                if (!sensitive) ToolTile(R.drawable.translate, "翻译选区") {
                     mode = "keys"
                     render()
                     inlineAi("translate")
-                },
-                ToolTile(R.drawable.polish, "润色选区") {
+                } else null,
+                if (!sensitive) ToolTile(R.drawable.polish, "润色选区") {
                     mode = "keys"
                     render()
                     inlineAi("polish")
-                },
+                } else null,
+                if (!sensitive) ToolTile(R.drawable.pen, "句尾回改") { openQuery(true) } else null,
+                if (!sensitive) ToolTile(R.drawable.tools, "/ 命令 · 计算") { openQuery(false, "/") } else null,
+                if (!sensitive && !offline) ToolTile(R.drawable.window, "协同输到电脑") { switch("continuum") } else null,
                 ToolTile(R.drawable.tools, "表情符号", mode == "emoji") { switch("emoji") },
                 ToolTile(R.drawable.settings, "全部设置") { openSettingsTab(0) },
             )
 
-        for (rowIdx in 0 until 2) {
+        for (group in tiles.chunked(4)) {
             val row = LinearLayout(this)
             container.addView(row, LinearLayout.LayoutParams(-1, 0, 1f))
-            for (colIdx in 0 until 4) {
-                val tile = tiles[rowIdx * 4 + colIdx]
+            for (tile in group) {
                 val card =
                     LinearLayout(this).apply {
                         orientation = LinearLayout.VERTICAL
@@ -2395,62 +2574,159 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         }
     }
 
-    private fun inlineAi(mode: String) {
-        val original = currentInputConnection?.getSelectedText(0)?.toString().orEmpty()
-        if (original.isBlank()) {
-            message("请先在输入框选中原文")
+    private fun cancelInline() {
+        if (inlineStatus == null) return
+        inlineRequest++
+        val args = json("owner_id" to "android_ime")
+        inlineId?.let { args.put("id", it) }
+        Core.call(this, "ai-inline-cancel", args)
+        inlineId = null
+        inlineStatus = null
+        inlineApply = null
+        candidates()
+    }
+
+    private fun liveSelection(ic: InputConnection): SelectionSnapshot? {
+        if (sensitive || composing || currentInputConnection !== ic) return null
+        val selected = ic.getSelectedText(0)?.toString()
+        if (Build.VERSION.SDK_INT >= 31) {
+            val live = ic.getSurroundingText(32, 32, 0)
+            if (live != null && live.offset >= 0) return selectionSnapshot(
+                live.offset, live.selectionStart, live.selectionEnd, live.text.toString(), selected)
+        }
+        val live = ic.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0) ?: return null
+        if (live.partialStartOffset >= 0) return null
+        val snapshot = selectionSnapshot(live.startOffset, live.selectionStart, live.selectionEnd,
+            live.text?.toString() ?: return null, selected) ?: return null
+        return snapshot.takeIf { ic.getTextAfterCursor(32, 0)?.toString() == it.after }
+    }
+
+    private fun inlineAi(mode: String, instruction: String? = null) {
+        if (sensitive || composing) return
+        val expected = anchor
+        val ic = currentInputConnection ?: return
+        val snapshot = liveSelection(ic)
+        if (snapshot == null || snapshot.text.isBlank() || snapshot.start != minOf(expected.start, expected.end) ||
+            snapshot.end != maxOf(expected.start, expected.end)) {
+            message("无法核实选区，请重新选中原文")
             return
         }
+        startInline(mode, snapshot.text, instruction) { replacement ->
+            if (anchor != expected || ic !== currentInputConnection || sensitive || !ic.beginBatchEdit()) {
+                message("无法核实选区，已取消替换")
+                return@startInline
+            }
+            try {
+                if (liveSelection(ic) != snapshot) {
+                    message("选区已变化，已取消替换")
+                    return@startInline
+                }
+                var undo = false
+                val applied = commitSelection(snapshot.text, replacement,
+                    commit = { ic.commitText(it, 1) },
+                    stillSelected = { liveSelection(ic) == snapshot },
+                    restoreCursor = { /* Preserve the original selection. */ },
+                    removed = { snapshot.removedAt(liveSelection(ic)) },
+                    saveUndo = {
+                        recordDeletedUndo(ic, snapshot.text, "", snapshot.text.length, snapshot.start)
+                        undo = true
+                    })
+                if (!applied) message(if (undo) "恢复失败，可点「撤销删除」找回原文" else "编辑器拒绝替换")
+            } finally {
+                ic.endBatchEdit()
+                invalidateSurroundingCache()
+            }
+        }
+    }
+
+    private fun startInline(mode: String, original: String, instruction: String? = null, apply: (String) -> Unit) {
+        if (sensitive) return
+        cancelInline()
+        cancelPrediction()
         val request = ++inlineRequest
-        val generation = editor
-        idleStripSignature = null
-        composingStripActive = false
-        bar.removeAllViews()
-        addBarItem(
-            label("AI 处理中…（点此取消）", highlight = true) {
-                inlineRequest++
-                candidates()
-            }
-        )
-        Core.call(
-            this,
-            "ai-inline",
-            json(
-                "mode" to mode,
-                "text" to original,
-                "target_lang" to if (mode == "translate") "en" else "zh",
-            ),
-            auxiliary = true,
-        ) { response ->
-            if (!active || generation != editor || request != inlineRequest) return@call
-            if (currentInputConnection?.getSelectedText(0)?.toString() != original) {
-                candidates()
-                return@call
-            }
-            response
-                .onSuccess {
-                    val replacement = (it as JSONObject).getString("output_text")
-                    idleStripSignature = null
-                    composingStripActive = false
-                    bar.removeAllViews()
-                    addBarItem(
-                        label("点击替换：$replacement", solidAccent = true) {
-                            if (currentInputConnection?.getSelectedText(0)?.toString() == original) {
-                                currentInputConnection?.commitText(replacement, 1)
-                                invalidateSurroundingCache()
-                            }
-                            candidates()
+        val expected = anchor
+        inlineStatus = "AI 处理中…"
+        candidates()
+        fun requestUpdate(command: String, args: JSONObject) {
+            if (request != inlineRequest || expected != anchor || sensitive) return
+            Core.call(this, command, args.put("owner_id", "android_ime")
+                .put("editor_id", "android_ime:$editor").put("editor_epoch", editor)) { result ->
+                if (request != inlineRequest || expected != anchor || sensitive) return@call
+                val update = result.getOrNull() as? JSONObject
+                if (update == null) {
+                    cancelInline()
+                    message(result.exceptionOrNull()?.message ?: "AI 请求失败")
+                    return@call
+                }
+                val id = update.getLong("id")
+                inlineId = id
+                val output = update.optString("output_text")
+                when (update.optString("status")) {
+                    "running" -> {
+                        if (output.isNotBlank()) inlineStatus = clipboardPreviewText(output, 80)
+                        main.postDelayed({ requestUpdate("ai-inline-poll", json("id" to id)) }, 100)
+                    }
+                    "done" -> {
+                        if (update.optBoolean("truncated")) {
+                            inlineStatus = "结果被截断，已保留原文"
+                            message("AI 输出不完整，无法替换")
+                        } else if (output.isBlank()) inlineStatus = "没有可替换的内容"
+                        else {
+                            inlineStatus = "点击替换 · $output"
+                            inlineApply = { apply(output) }
                         }
-                    )
+                    }
+                    else -> {
+                        cancelInline()
+                        if (update.optString("status") == "error") message(update.optString("error"))
+                    }
                 }
-                .onFailure {
-                    candidates()
-                    message(it.message.orEmpty())
-                }
+                candidates()
+            }
+        }
+        requestUpdate("ai-inline-start", inlineArguments(mode, original, instruction, activePackageName))
+    }
+
+    // Select instead of deleting first. A rejected commit normally leaves the original selected.
+    private fun replaceTail(expected: EditorAnchor, original: String, snapshot: String, replacement: String): Boolean {
+        val ic = currentInputConnection ?: return false
+        val start = expected.start - original.length
+        if (start < 0 || original.isEmpty() || !snapshot.endsWith(original) ||
+            !liveCursor(ic, expected) || ic.getTextBeforeCursor(snapshot.length, 0)?.toString() != snapshot
+        ) return false
+        if (!ic.beginBatchEdit()) return false
+        try {
+            if (!ic.setSelection(start, expected.start)) return false
+            if (sensitive || ic.getSelectedText(0)?.toString() != original) {
+                ic.setSelection(expected.start, expected.start)
+                return false
+            }
+            val prefix = snapshot.dropLast(original.length)
+            return commitSelection(original, replacement,
+                commit = { ic.commitText(it, 1) },
+                stillSelected = { !sensitive && ic.getSelectedText(0)?.toString() == original },
+                restoreCursor = { ic.setSelection(expected.start, expected.start) },
+                removed = {
+                    !sensitive && extractCollapsedCursor(ic) == start &&
+                        (prefix.isEmpty() || ic.getTextBeforeCursor(prefix.length, 0)?.toString() == prefix)
+                },
+                saveUndo = {
+                    recordDeletedUndo(ic, before = original, after = "", deletedBeforeLen = original.length, fallbackCursor = start)
+                    message("恢复失败，可点「撤销删除」找回原文")
+                },
+            )
+        } finally {
+            ic.endBatchEdit()
+            invalidateSurroundingCache()
         }
     }
 
     private fun switch(next: String) {
+        if (next == "continuum" && (offline || sensitive)) return
+        if (mode == "continuum") stopRemote()
+        val resetComposition = composing || hwComposing || pendingKeyOps > 0 || queryCode.isNotEmpty()
+        queryCode = ""
+        queryChoices = emptyList()
         if (::body.isInitialized) body.cancelAllTouches()
         aeviouView?.cancelActiveTouches()
         inputGeneration++
@@ -2458,8 +2734,11 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         clearUndoCommitAnchor()
         backspaceFlight.reset()
         cancelPrediction()
-        inlineRequest++
+        cancelInline()
         canvasGeneration++
+        if (voiceActive) cancelVoice()
+        queryRevision++
+        queryField = null
         if (next != "clipboard_shortcut") clearShortcutEditorState()
         if (next != "clipboard") {
             clipboardScrollView = null
@@ -2475,7 +2754,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         hwComposing = false
         preeditText = ""
         preeditCursorUtf8 = 0
-        Core.run(this, operation = { unpack(VitralNative.processKey(it, 27, 0, 0)) })
+        if (resetComposition) Core.run(this, operation = { unpack(VitralNative.processKey(it, 27, 0, 0)) })
         if (next == "lookup" || next == "continuous") {
             hwErrorMessage = ""
             hwModelReady = null
@@ -2562,6 +2841,12 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             stripPreeditView = preeditView
             addBarItem(preeditView, marginHorizontalDp = 3)
 
+            for (clue in clueChips) {
+                addBarItem(label("[$clue]", highlight = true) {
+                    if (!sensitive && composing && clue in clueChips)
+                        call("apply-clue-chip", json("clue" to clue)) { applyAction(it) }
+                })
+            }
             val delimiterView =
                 label("分词'", subtle = true) {
                     if (canInsertDelimiterAtCursor()) {
@@ -2681,10 +2966,20 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                     maxWidth = normalMaxW
                 }
             val slot = CandidateSlot(view)
+            view.setOnTouchListener { _, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> slot.pressedIdentity = slot.identity
+                    MotionEvent.ACTION_CANCEL -> slot.pressedIdentity = null
+                }
+                false
+            }
             view.setOnClickListener {
-                selectCandidateDirect(slot.index) { applyAction(it) }
+                val identity = slot.pressedIdentity ?: slot.identity ?: return@setOnClickListener
+                slot.pressedIdentity = null
+                selectCandidateDirect(identity) { applyAction(it) }
             }
             view.setOnLongClickListener { anchor ->
+                slot.pressedIdentity = null
                 if (!slot.canMenu) return@setOnLongClickListener false
                 val targetIndex = slot.index
                 PopupMenu(this, anchor).apply {
@@ -2733,6 +3028,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 }
             val highlight = (i == 0) || isQuickPaste || isFunc
             val slot = stripCandidateSlots[i]
+            slot.identity = checkedCandidate(item)
             slot.index = item.getInt("index")
             slot.canMenu = !isQuickPaste && !isFunc
             val v = slot.view
@@ -2760,6 +3056,39 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
 
     private fun candidates() {
         if (!::bar.isInitialized) return
+        if (mode == "continuum") {
+            idleStripSignature = null
+            composingStripActive = false
+            bar.removeAllViews()
+            (bar.parent as? HorizontalScrollView)?.scrollTo(0, 0)
+            addBarItem(label(if (remote == null) "返回键盘" else "停止协同", solidAccent = true) { switch("keys") })
+            if (remoteListening) addBarItem(label("完成录音", highlight = true) { microphone.stop() })
+            addBarItem(label(remoteStatus.ifBlank { "协同输到电脑" }, subtle = true) {})
+            return
+        }
+        if (querying) {
+            idleStripSignature = null
+            composingStripActive = false
+            if (queryField?.isAttachedToWindow == true) refreshQuery()
+            return
+        }
+        val status = inlineStatus
+        if (mode == "keys" && status != null && !sensitive) {
+            idleStripSignature = null
+            composingStripActive = false
+            bar.removeAllViews()
+            val request = inlineRequest
+            val apply = inlineApply
+            addBarItem(label("取消", subtle = true) { if (request == inlineRequest) cancelInline() })
+            addBarItem(label(status, highlight = true) {
+                if (apply != null && request == inlineRequest && !sensitive) {
+                    cancelInline()
+                    apply()
+                    candidates()
+                }
+            })
+            return
+        }
         if (mode == "keys" && composing) {
             idleStripSignature = null
             updateComposingStrip()
@@ -2777,7 +3106,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 !hasDeletedUndo &&
                 lastUndoCommitText.isEmpty()
         if (idleQuickPunc) {
-            val sig = "idle:$fieldKind:$english:$isDarkTheme:$font"
+            val sig = "idle:$fieldKind:$english:$isDarkTheme:$font:$sensitive:${anchor.selected}:$quickEntities"
             if (idleStripSignature == sig && bar.childCount > 0) return
             idleStripSignature = sig
         } else {
@@ -2823,20 +3152,49 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                         val gen = canvasGeneration
                         call(
                             "hw-end",
+                            JSONObject().put("defer_learning", true),
                             onSameEditorPanelSwitched = { r ->
                                 val text = r.optString("composing_text")
+                                val cid = r.optLong("commit_id", 0L)
                                 if (text.isNotEmpty()) {
-                                    currentInputConnection?.commitText(text, 1)
+                                    val ok = currentInputConnection?.commitText(text, 1) == true
                                     invalidateSurroundingCache()
-                                    if (!passwordEditor) lastCommittedText = text
+                                    if (ok && !passwordEditor) lastCommittedText = text
+                                    if (cid > 0L) {
+                                        Core.call(
+                                            this,
+                                            "commit-receipt",
+                                            JSONObject()
+                                                .put("commit_id", cid)
+                                                .put("editor_id", editor.toString())
+                                                .put("editor_epoch", editor)
+                                                .put("text", text)
+                                                .put("committed", ok)
+                                                .put("status", if (ok) "Applied" else "Rejected"),
+                                        )
+                                    }
                                 }
                             },
                         ) { r ->
                             val text = r.optString("composing_text")
+                            val cid = r.optLong("commit_id", 0L)
                             if (text.isNotEmpty()) {
-                                currentInputConnection?.commitText(text, 1)
+                                val ok = currentInputConnection?.commitText(text, 1) == true
                                 invalidateSurroundingCache()
-                                if (!passwordEditor) lastCommittedText = text
+                                if (ok && !passwordEditor) lastCommittedText = text
+                                if (cid > 0L) {
+                                    Core.call(
+                                        this,
+                                        "commit-receipt",
+                                        JSONObject()
+                                            .put("commit_id", cid)
+                                            .put("editor_id", editor.toString())
+                                            .put("editor_epoch", editor)
+                                            .put("text", text)
+                                            .put("committed", ok)
+                                            .put("status", if (ok) "Applied" else "Rejected"),
+                                    )
+                                }
                             }
                             hwComposing = false
                             if (gen == canvasGeneration) switch(mode)
@@ -2986,145 +3344,71 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             }
         }
         if (voiceActive) {
-            val preview =
-                if (!passwordEditor && voicePartialText.isNotEmpty())
-                    "🎙 ${clipboardPreviewText(voicePartialText, 24)}"
-                else "🎙 正在聆听…"
-            addBarItem(label(preview, highlight = true) {})
+            addBarItem(label("完成", highlight = true) { voice(false) })
+            addBarItem(label("取消", subtle = true) { cancelVoice() })
+            addBarItem(label(voicePartialText.ifBlank { "正在聆听…" }, subtle = true) {})
             return
         }
-        if (
-            !composing &&
-                !passwordEditor &&
-                lastVoiceCommitted.isNotEmpty() &&
-                SystemClock.uptimeMillis() - lastVoiceCommitAtMs <= 15_000L
+        if (mode == "keys" && !sensitive && anchor.selected) {
+            listOf("润色" to "polish", "精简" to "concise", "中英互译" to "translate",
+                "改正式" to "formal", "口语" to "casual", "纠错" to "fix_grammar").forEach { (title, action) ->
+                addBarItem(label(title, highlight = action == "polish") { inlineAi(action) })
+            }
+            addBarItem(label("复制", subtle = true) {
+                if (!sensitive && anchor.selected) currentInputConnection?.performContextMenuAction(android.R.id.copy)
+            })
+            return
+        }
+        if (!composing && !sensitive && lastVoiceCommitted.isNotEmpty() &&
+            SystemClock.uptimeMillis() - lastVoiceCommitAtMs <= 15_000L
         ) {
             val voiced = lastVoiceCommitted
-            val expectedEnd = voiceCommitEnd
-            val expectedSnap = voiceCommitSnapshot
-            val expectedSeq = voiceCommitSeq
-            fun verifyLiveVoiceAnchor(ic: android.view.inputmethod.InputConnection?): Boolean {
-                if (
-                    ic == null ||
-                        voiceCommitSeq != expectedSeq ||
-                        voiceCommitAwaitingCursor ||
-                        expectedEnd < 0 ||
-                        expectedSnap.isEmpty()
-                ) {
-                    return false
+            val expected = EditorAnchor(editor, voiceCommitEnd, voiceCommitEnd)
+            val snapshot = voiceCommitSnapshot
+            val seq = voiceCommitSeq
+            val raw = lastVoiceRawTranscript
+            fun replaceVoice(text: String) {
+                if (seq != voiceCommitSeq || voiceCommitAwaitingCursor || sensitive) {
+                    message("语音原文已变化，未替换")
+                    return
                 }
-                val live = ic.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0) ?: return false
-                if (live.startOffset < 0 || live.selectionStart < 0 || live.selectionEnd < 0) return false
-                val liveStart = live.startOffset + live.selectionStart
-                val liveEnd = live.startOffset + live.selectionEnd
-                if (liveStart != expectedEnd || liveEnd != expectedEnd) return false
-                if (!ic.getSelectedText(0).isNullOrEmpty()) return false
-                val snapLen = expectedSnap.length.coerceAtLeast(voiced.length)
-                return ic.getTextBeforeCursor(snapLen, 0)?.toString() == expectedSnap
+                val ok = replaceTail(expected, voiced, snapshot, text)
+                clearVoiceCommitAnchor()
+                if (!ok) message("原文已变化或编辑器拒绝替换")
+                else if (text.isNotEmpty()) rememberVoice(expected.start - voiced.length, text, raw)
+                candidates()
             }
-            addBarItem(
-                label("↩ 撤回语音", subtle = true) {
-                    val ic = currentInputConnection
-                    if (verifyLiveVoiceAnchor(ic) && ic!!.deleteSurroundingText(voiced.length, 0)) {
-                        invalidateSurroundingCache()
-                    }
-                    clearVoiceCommitAnchor()
-                    candidates()
-                }
-            )
-            if (lastVoiceCleaned && lastVoiceRawTranscript.isNotEmpty() && lastVoiceRawTranscript != voiced) {
-                val rawText = lastVoiceRawTranscript
-                addBarItem(
-                    label("↩ 还原原话", subtle = true) {
-                        val ic = currentInputConnection
-                        if (verifyLiveVoiceAnchor(ic)) {
-                            ic!!.beginBatchEdit()
-                            var ok = false
-                            var deletedWithoutRestore = false
-                            try {
-                                if (ic.deleteSurroundingText(voiced.length, 0)) {
-                                    ok = ic.commitText(rawText, 1)
-                                    if (!ok) {
-                                        // Restore deleted transcript if target editor rejects replacement.
-                                        if (!ic.commitText(voiced, 1)) {
-                                            deletedWithoutRestore = true
-                                        }
-                                    }
-                                }
-                            } finally {
-                                ic.endBatchEdit()
-                            }
-                            invalidateSurroundingCache()
-                            if (deletedWithoutRestore) {
-                                holdDeletedBefore = ""
-                                holdDeletedAfter = ""
-                                batchDeleteStep = 0
-                                recordDeletedUndo(
-                                    ic,
-                                    before = voiced,
-                                    after = "",
-                                    deletedBeforeLen = voiced.length,
-                                    fallbackCursor = (expectedEnd - voiced.length).coerceAtLeast(0),
-                                )
-                                clearVoiceCommitAnchor()
-                                message("编辑器拒绝替换，可点击「撤销删除」恢复原转写")
-                            } else {
-                                val baseStart = expectedEnd - voiced.length
-                                if (ok && baseStart >= 0 && rawText.length <= 4000) {
-                                    val snapLen = (rawText.length + 32).coerceAtMost(4096)
-                                    val snap = ic.getTextBeforeCursor(snapLen, 0)?.toString().orEmpty()
-                                    if (snap.endsWith(rawText)) {
-                                        lastVoiceCommitted = rawText
-                                        lastVoiceRawTranscript = ""
-                                        lastVoiceCleaned = false
-                                        lastVoiceCommitAtMs = SystemClock.uptimeMillis()
-                                        voiceCommitEnd = baseStart + rawText.length
-                                        voiceCommitAwaitingCursor = true
-                                        voiceCommitSnapshot = snap
-                                        voiceCommitSeq += 1
-                                    } else {
-                                        clearVoiceCommitAnchor()
-                                    }
-                                } else {
-                                    clearVoiceCommitAnchor()
-                                }
-                            }
-                        } else {
-                            clearVoiceCommitAnchor()
+            addBarItem(label("撤回语音", subtle = true) { replaceVoice("") })
+            if (lastVoiceCleaned && raw.isNotEmpty() && raw != voiced)
+                addBarItem(label("还原口语", subtle = true) { replaceVoice(raw) })
+            addBarItem(label("润色", highlight = true) {
+                if (seq == voiceCommitSeq && !sensitive) startInline("polish", voiced, apply = ::replaceVoice)
+            })
+            addBarItem(label("语音改字", subtle = true) {
+                if (seq != voiceCommitSeq || sensitive) return@label
+                voice(true) { command ->
+                    call("voice-edit-command", json("command" to command, "current_draft" to voiced)) { result ->
+                        val edit = result.optJSONObject("edit")
+                        if (edit == null || edit.optString("expected_source") != voiced) message("未识别改字指令")
+                        else if (seq == voiceCommitSeq) {
+                            inlineStatus = "确认改字 · " + edit.getString("result_text").ifEmpty { "撤回" }
+                            inlineApply = { replaceVoice(edit.getString("result_text")) }
+                            candidates()
                         }
-                        candidates()
-                    }
-                )
-            }
-            addBarItem(
-                label("✨ 润色语音", highlight = true) {
-                    val id = editor
-                    val polishSeq = expectedSeq
-                    lastVoiceCommitted = ""
-                    candidates()
-                    call(
-                        "ai-inline",
-                        json("mode" to "polish", "text" to voiced, "target_lang" to "zh"),
-                        auxiliary = true,
-                    ) { res ->
-                        if (!active || editor != id || voiceCommitSeq != polishSeq) return@call
-                        val polished = res.optString("output_text").trim()
-                        val ic = currentInputConnection
-                        if (
-                            polished.isNotEmpty() &&
-                                polished != voiced &&
-                                verifyLiveVoiceAnchor(ic) &&
-                                ic!!.deleteSurroundingText(voiced.length, 0)
-                        ) {
-                            ic.commitText(polished, 1)
-                            invalidateSurroundingCache()
-                        }
-                        clearVoiceCommitAnchor()
                     }
                 }
-            )
+            })
+            addBarItem(label("继续说", subtle = true) { voice(true) })
         }
-        if (!composing && lastUndoCommitText.isNotEmpty()) {
+        if (!sensitive && mode == "keys" && pasteVisible && !clipboardPaused) {
+            val source = pasteId
+            quickEntities.forEach { value ->
+                addBarItem(label(clipboardPreviewText(value, 24), highlight = true) {
+                    if (!sensitive && source == pasteId && pasteVisible && !clipboardPaused) pasteFragment(value)
+                })
+            }
+        }
+        if (!sensitive && !composing && lastUndoCommitText.isNotEmpty()) {
             addBarItem(
                 label("↩ 重选", subtle = true) {
                     currentInputConnection?.let { ic ->
@@ -3136,7 +3420,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 }
             )
         }
-        if (!composing && hasDeletedUndo) {
+        if (!sensitive && !composing && hasDeletedUndo) {
             addBarItem(
                 label("↩ 撤销删除", highlight = true) {
                     val undoBefore = lastDeletedBefore
@@ -3169,7 +3453,9 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 }
             )
         }
-        if (!composing && !passwordEditor && mode == "keys" && predictionCandidates.isNotEmpty()) {
+        if (!composing && !sensitive && anchor.collapsed && mode == "keys" && predictionCandidates.isNotEmpty()) {
+            if (predictionWord(predictionText) != predictionText)
+                addBarItem(label("接受一词", subtle = true) { acceptPrediction(word = true) })
             val maxChipW = resources.displayMetrics.widthPixels * 2 / 3
             predictionCandidates.forEachIndexed { idx, choice ->
                 val chipText = if (idx == 0) "✨ $choice" else choice
@@ -3206,7 +3492,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                         display,
                         highlight = (i == 0 && composing) || isQuickPaste || isFunc,
                     ) {
-                        selectCandidateDirect(item.getInt("index")) {
+                        selectCandidateDirect(checkedCandidate(item)) {
                             applyAction(it)
                         }
                     }
@@ -3441,7 +3727,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 val displayText = if (isUser) "$text ·" else text
                 val cell =
                     label(displayText, highlight = pos == 0) {
-                        selectCandidateDirect(item.getInt("index")) { r ->
+                        selectCandidateDirect(checkedCandidate(item)) { r ->
                             applyAction(r)
                             if (mode == "candidates") {
                                 showCandidateGrid()
@@ -4039,6 +4325,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                         darkOverride = dark,
                         sublabelMode = SublabelMode.CLEAN,
                     )
+                if (s == "空格") spaceKey = key
                 line.addView(key, LinearLayout.LayoutParams(0, -1, weightFn(s)))
             }
             if (sideSpacerWeight > 0f) {
@@ -4226,6 +4513,352 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         }
     }
 
+    private fun stopRemote() {
+        val offer = remote ?: return
+        main.removeCallbacks(expireRemote)
+        offer.stop()
+        remote = null
+        remoteStatus = ""
+        remoteListening = false
+        microphone.cancel()
+    }
+
+    private fun sendRemote(offer: ContinuumOffer, data: JSONObject) {
+        if (remote !== offer || sensitive || offline || mode != "continuum") return
+        if (!offer.live) {
+            switch("keys")
+            return
+        }
+        offer.send(this, data) { result ->
+            if (remote !== offer) return@send
+            result.onFailure {
+                message("发送失败，请检查电脑授权和网络")
+                switch("keys")
+            }.onSuccess {
+                if (!remoteListening) remoteStatus = "已发送 · 请在电脑确认"
+                candidates()
+            }
+        }
+    }
+
+    private fun startRemote(offer: ContinuumOffer) {
+        if (remote != null || sensitive || offline || mode != "continuum" ||
+            offer !== ContinuumOffer.pending || !offer.live) return
+        if (offer.capability == "voice_mic" && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            message("请先在设置中启用麦克风")
+            return
+        }
+        remote = offer
+        remoteRevision = 0
+        remoteStatus = offer.name + " · " + continuumModes[offer.capability]
+        main.postDelayed(expireRemote, (offer.expires - System.currentTimeMillis()).coerceAtLeast(0))
+        if (offer.capability == "voice_mic") {
+            remoteListening = true
+            microphone.start(this, onPartial = { text ->
+                if (remote === offer) {
+                    remoteStatus = text
+                    candidates()
+                    sendRemote(offer, json("type" to "preview_text", "text" to text,
+                        "stable_prefix" to "", "revision" to ++remoteRevision))
+                }
+            }) { result ->
+                if (remote !== offer) return@start
+                remoteListening = false
+                result.getOrNull()?.let { reportCommit(it.action, false) }
+                val text = result.getOrNull()?.transcript
+                if (text.isNullOrBlank()) {
+                    message(result.exceptionOrNull()?.message ?: "未检测到有效语音")
+                    switch("keys")
+                } else {
+                    remoteStatus = text
+                    candidates()
+                    sendRemote(offer, json("type" to "final_offer", "text" to text,
+                        "commit_id" to java.util.UUID.randomUUID().toString(), "revision" to ++remoteRevision))
+                }
+            }
+        }
+        render()
+    }
+
+    private fun showContinuum() {
+        if (sensitive || offline) return
+        val offer = remote
+        if (offer == null) {
+            val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            body.addView(ScrollView(this).apply { addView(list) }, -1, -1)
+            list.addView(label("扫码或粘贴一次性会话票据", highlight = true) { openSettingsTab(1) })
+            call("continuum-state") { state ->
+                if (!state.optBoolean("available") || !list.isAttachedToWindow || sensitive || offline) return@call
+                val ticket = ContinuumOffer.pending ?: return@call
+                if (ticket.live && ticket.phone == state.getString("device_id")) {
+                    val name = continuumModes.getValue(ticket.capability)
+                    list.addView(label("${ticket.name} · $name · 开始", highlight = true) { startRemote(ticket) })
+                }
+            }
+            return
+        }
+        when (offer.capability) {
+            "handwriting_pad" -> body.addView(InkView(this, true, isDarkTheme) { xs, ys, times ->
+                val points = JSONArray()
+                for (i in xs.indices) points.put(JSONArray().put(xs[i].toDouble()).put(ys[i].toDouble()).put(times[i]))
+                sendRemote(offer, json("type" to "stroke_batch", "strokes" to points, "pen_up" to true))
+            }, -1, -1)
+            "draft_handoff", "clue_assist" -> {
+                val clue = offer.capability == "clue_assist"
+                val expected = anchor
+                fun draftText() = if (sensitive || anchor != expected) null
+                    else if (expected.selected) selectedText()
+                    else currentInputConnection?.getTextBeforeCursor(200, 0)?.toString()
+                val text = draftText()
+                val kind = if (clue) "线索" else "草稿"
+                val send = label("发送下方${kind}到 " + offer.name, highlight = true) {
+                    if (text.isNullOrBlank() || text != draftText() || remoteRevision > 0) {
+                        message("${kind}为空、已变化或已发送")
+                        return@label
+                    }
+                    val now = System.currentTimeMillis()
+                    if (clue) {
+                        remoteRevision++
+                        sendRemote(offer, json("type" to "clue_hint", "clue_text" to text))
+                        return@label
+                    }
+                    sendRemote(offer, json("draft_id" to java.util.UUID.randomUUID().toString(),
+                        "owner_device" to offer.phone, "revision" to ++remoteRevision, "base_revision" to 0,
+                        "text" to text, "locked_spans" to JSONArray(), "language" to if (english) "en" else "zh",
+                        "updated_at_ms" to now, "expires_at_ms" to offer.expires))
+                }
+                body.addView(send, -1, dp(42))
+                body.addView(ScrollView(this).apply {
+                    addView(label(text.orEmpty().ifBlank { "请先选择$kind" }, subtle = true) {}.apply { setSingleLine(false) })
+                }, LinearLayout.LayoutParams(-1, 0, 1f))
+            }
+            "voice_mic" -> body.addView(label("无线麦克风 · 电脑确认后上屏", highlight = true) {}, -1, -1)
+        }
+    }
+
+    private fun pasteFragment(value: String) {
+        if (sensitive || value.isBlank() || currentInputConnection?.commitText(value, 1) != true) return
+        lastCommittedText = ""
+        Core.call(this, "reset-commit-context")
+        cancelPrediction()
+        invalidateSurroundingCache()
+        if (mode != "keys") switch("keys")
+    }
+
+    private fun openQuery(retro: Boolean, initial: String = "") {
+        if (sensitive) return
+        query = initial
+        queryChinese = false
+        querySymbols = initial.startsWith("=")
+        switch(if (retro) "retro" else "search")
+    }
+
+    private fun showQueryKeyboard() {
+        val field = label("", subtle = true) {}.apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setSingleLine(true)
+            ellipsize = android.text.TextUtils.TruncateAt.START
+        }
+        queryField = field
+        val header = LinearLayout(this)
+        header.addView(label("返回", subtle = true) { queryKey("返回") })
+        header.addView(field, LinearLayout.LayoutParams(0, -1, 1f))
+        if (mode == "search" && !english) {
+            val title = if (flypy) "双拼" else "拼音"
+            header.addView(label(title, highlight = queryChinese) { queryKey("拼音") })
+        }
+        header.addView(label("清空", subtle = true) { queryKey("清空") })
+        body.addView(header, LinearLayout.LayoutParams(-1, dp(34)))
+        val lines = if (querySymbols) listOf("1234567890", "+-*/=().%", "_@:#,;!?") else rows
+        val bottom = listOf(if (querySymbols) "ABC" else "123", "/", "=", "空格", "选区", "⌫", "完成")
+        for (keys in lines.map { line -> line.map { it.toString() } } + listOf(bottom)) {
+            val row = LinearLayout(this)
+            for (key in keys) {
+                val button = Key(this, key, false, "", ::queryKey, darkOverride = isDarkTheme,
+                    role = if (key == "完成") KeyRole.ACCENT else KeyRole.PRIMARY, canScrubSpace = { false })
+                row.addView(button, LinearLayout.LayoutParams(0, -1, if (key.length > 1) 1.5f else 1f))
+            }
+            body.addView(row, LinearLayout.LayoutParams(-1, 0, 1f))
+        }
+        refreshQuery()
+    }
+
+    private fun resetQueryCode() {
+        if (queryCode.isNotEmpty()) Core.run(this, operation = { unpack(VitralNative.processKey(it, 27, 0, 0)) })
+        queryCode = ""
+        queryChoices = emptyList()
+    }
+
+    private fun chooseQueryWord(word: String) {
+        resetQueryCode()
+        query = (query + word).take(160)
+        refreshQuery()
+    }
+
+    private fun queryKey(key: String) {
+        if (!querying || sensitive) return
+        if (key == "拼音") {
+            resetQueryCode()
+            queryChinese = !queryChinese
+            render()
+            return
+        }
+        if (queryChinese && !english && mode == "search") {
+            val letter = key.singleOrNull()?.takeIf { it in 'a'..'z' }
+            val back = key in listOf("⌫", "⌫-repeat") && queryCode.isNotEmpty()
+            if (letter != null || back) {
+                if (letter != null && queryCode.length >= 48) return
+                queryCode = if (back) queryCode.dropLast(1) else queryCode + letter
+                val code = queryCode
+                queryChoices = emptyList()
+                refreshQuery()
+                // Search preedit must never be reflected to the host connection, even after a panel switch.
+                val generation = inputGeneration
+                Core.run(this, operation = { h ->
+                    unpack(if (back) VitralNative.processKey(h, 8, 1, 0)
+                        else VitralNative.processTextChar(h, letter!!.code, 0, 0))
+                }) { result ->
+                    if (generation != inputGeneration || sensitive || queryCode != code || code.isEmpty()) return@run
+                    val items = (result.getOrNull() as? JSONObject)?.optJSONArray("candidates") ?: return@run
+                    queryChoices = (0 until items.length()).mapNotNull { i ->
+                        val item = items.getJSONObject(i)
+                        val effect = item.optJSONObject("effect")
+                        if (item.has("function_action") || (effect != null && !textEffect(effect.optString("type")))) null
+                        else item.optString("text").takeIf { it.isNotEmpty() }
+                    }
+                    refreshQuery()
+                }
+                return
+            }
+            if (queryCode.isNotEmpty() && (key == "空格" || key == "完成")) {
+                chooseQueryWord(queryChoices.firstOrNull() ?: queryCode)
+                return
+            }
+            if (key == "清空" || key == "选区") resetQueryCode()
+            else if (queryCode.isNotEmpty() && key != "返回") return
+        }
+        when (key) {
+            "返回" -> switch(if (mode == "retro") "keys" else "clipboard")
+            "完成" -> {
+                if (mode == "search" && !query.startsWith("/") && !query.startsWith("=")) {
+                    clipboardSearchQuery = query
+                    clipboardScrollY = 0
+                    switch("clipboard")
+                } else refreshQuery()
+            }
+            "123", "ABC" -> { querySymbols = !querySymbols; render() }
+            else -> {
+                query = if (key == "选区") selectedText()?.take(160) ?: query else editQuery(query, key)
+                refreshQuery()
+            }
+        }
+    }
+
+    private fun refreshQuery() {
+        val rev = ++queryRevision
+        bar.removeAllViews()
+        (bar.parent as? HorizontalScrollView)?.scrollTo(0, 0)
+        if (sensitive || !querying) return
+        val retro = mode == "retro"
+        queryField?.text = query.ifEmpty { if (retro) "输入读音，如 yan" else "搜索文字、/命令或 =算式" }
+        if (queryCode.isNotEmpty()) {
+            queryField?.text = "$query 〔$queryCode〕"
+            for (word in queryChoices + queryCode) addBarItem(label(word, highlight = true) {
+                if (rev == queryRevision && !sensitive) chooseQueryWord(word)
+            })
+            return
+        }
+        val expected = anchor
+        if (retro) {
+            if (!expected.collapsed || query.isBlank()) {
+                addBarItem(label("请将光标放在句尾，输入要改的字音", subtle = true) {})
+                return
+            }
+            val before = currentInputConnection?.getTextBeforeCursor(200, 0)?.toString()
+            call("retroactive-query", editorArgs().put("query", query).put("text", before)) { result ->
+                if (rev != queryRevision || sensitive || anchor != expected) return@call
+                val targets = result.getJSONArray("targets")
+                val original = result.getString("surface")
+                for (i in 0 until targets.length()) {
+                    val target = targets.getJSONObject(i)
+                    val choices = target.getJSONArray("candidates")
+                    for (j in 0 until minOf(choices.length(), 12)) {
+                        val text = choices.getString(j)
+                        val title = target.getString("before_preview") + "〔" + target.getString("target_text") +
+                            "→" + text + "〕" + target.getString("after_preview")
+                        addBarItem(label(title, highlight = j == 0) {
+                            if (rev != queryRevision || sensitive || anchor != expected) return@label
+                            val ic = currentInputConnection ?: return@label
+                            if (original.isEmpty() || before == null || !before.endsWith(original) ||
+                                !liveCursor(ic, expected) || ic.getTextBeforeCursor(before.length, 0)?.toString() != before
+                            ) {
+                                message("仅预览，无法确认句尾原文")
+                                return@label
+                            }
+                            val args = editorArgs().put("expected_revision", result.get("revision"))
+                                .put("composition_id", result.get("composition_id")).put("span_id", target.get("span_id"))
+                                .put("observed_editor_text", original).put("replacement", text)
+                            call("retroactive-apply", args) patch@{ response ->
+                                if (rev != queryRevision || sensitive || expected != anchor) return@patch
+                                val patch = response.getJSONObject("patch")
+                                val range = patch.getJSONArray("utf16_range")
+                                val changed = response.getString("text")
+                                if (patch.getString("expected_full_text") == original &&
+                                    validTailPatch(original, range.getInt(0), range.getInt(1),
+                                        target.getString("target_text"), text, changed) &&
+                                    replaceTail(expected, original, before, changed)
+                                ) {
+                                    switch("keys")
+                                } else message("仅预览，未能确认替换")
+                            }
+                        })
+                    }
+                }
+                if (bar.childCount == 0) addBarItem(label("没有匹配的字", subtle = true) {})
+            }
+            return
+        }
+        val command = query.startsWith("/") || query.startsWith("=")
+        if (!command) {
+            filterClipboardItems(clipboardItems.orEmpty(), query, clipboardFilterPreset).take(12).forEach { item ->
+                val content = item.ocrText?.takeIf { it.contains(query, true) } ?: item.content
+                if (content.isNotBlank()) addBarItem(label(clipboardPreviewText(content, 20), subtle = true) {
+                    if (queryRevision == rev) pasteFragment(content)
+                })
+            }
+        }
+        val selection = selectedText()
+        val input = if (command) query else "/tpl $query"
+        call("palette-query", editorArgs().put("input", input).put("selection", selection)) { result ->
+            if (rev != queryRevision || sensitive || expected != anchor) return@call
+            val hits = result.getJSONArray("candidates")
+            for (i in 0 until minOf(24, hits.length())) {
+                val hit = hits.getJSONObject(i)
+                val effect = hit.getJSONObject("effect")
+                addBarItem(label(clipboardPreviewText(hit.getString("label"), 32), highlight = true) {
+                    if (sensitive || rev != queryRevision || expected != anchor || selectedText() != selection) return@label
+                    if (effect.optString("type") == "complete_command") {
+                        query = effect.getString("command")
+                        refreshQuery()
+                        return@label
+                    }
+                    val args = editorArgs().put("idx", i).put("snapshot_revision", result.get("snapshot_revision"))
+                    Core.call(this, "palette-execute", args) execute@{ response ->
+                        if (sensitive || rev != queryRevision || expected != anchor || selectedText() != selection) return@execute
+                        val action = response.getOrNull() as? JSONObject
+                        if (action == null) {
+                            message(response.exceptionOrNull()?.message.orEmpty())
+                            return@execute
+                        }
+                        switch("keys")
+                        applyAction(action)
+                    }
+                })
+            }
+            if (bar.childCount == 0) addBarItem(label("没有匹配结果", subtle = true) {})
+        }
+    }
+
     private fun showRing(items: List<ClipboardItemSnapshot>) {
         val dark = isDarkTheme
         clipboardScrollView?.scrollY?.let { clipboardScrollY = it }
@@ -4321,14 +4954,19 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         })
 
         val cards = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        // An ordinary editor surface lets the selected IME compose Chinese search text.
-        val search = label(clipboardSearchQuery.ifBlank { "搜索内容、文件名或图片文字" }, subtle = true) {
-            getSharedPreferences("vitral", 0).edit().putString("clipboard_search_query", clipboardSearchQuery).apply()
-            startActivity(Intent(this, SettingsActivity::class.java).setAction(ACTION_CLIPBOARD_SEARCH)
-                .putExtra("return_package", currentInputEditorInfo?.packageName)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS))
-        }.apply { contentDescription = "搜索剪贴板"; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
-        list.addView(search, LinearLayout.LayoutParams(-1, dp(44)))
+        if (!sensitive) {
+            val search = label(clipboardSearchQuery.ifBlank { "搜索剪贴板、图片文字、模板或 / 命令" }, subtle = true) {
+                openQuery(false, clipboardSearchQuery)
+            }.apply { contentDescription = "搜索剪贴板"; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
+            list.addView(search, LinearLayout.LayoutParams(-1, dp(40)))
+            val entities = LinearLayout(this)
+            list.addView(HorizontalScrollView(this).apply { addView(entities) })
+            call("clipboard-entities", editorArgs().put("field_kind", coreFieldKind)) { result ->
+                if (!sensitive && entities.isAttachedToWindow) entityValues(result).take(8).forEach { value ->
+                    entities.addView(label(clipboardPreviewText(value, 30), highlight = true) { pasteFragment(value) })
+                }
+            }
+        }
         list.addView(cards)
         showClipboardCards(cards, items)
         val targetScrollY = clipboardScrollY
@@ -4534,8 +5172,14 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     }
 
     private fun showClipboardTokenize(content: String) {
+        if (sensitive) return
+        call("clipboard-entities", editorArgs().put("text", content).put("field_kind", coreFieldKind)) {
+            if (!sensitive && mode == "clipboard") showFragments(clipboardFragments(content, entityValues(it)))
+        }
+    }
+
+    private fun showFragments(tokens: List<String>) {
         val dark = isDarkTheme
-        val tokens = tokenizeClipboardSegments(content)
         val picked = LinkedHashSet<Int>()
         val scroll = ScrollView(this)
         val container =
@@ -4783,7 +5427,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                         flypy && !english,
                         upper,
                         ::key,
-                        if (s == "空格") ::voice else null,
+                        if (s == "空格") { start -> voice(start) } else null,
                         roleFor(s),
                         displayLabel = display,
                         shiftState = if (s == "⇧") shiftState else 0,
@@ -4793,6 +5437,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                         isComposing = { composing },
                         canScrubSpace = { true },
                     )
+                if (s == "空格") spaceKey = key
                 line.addView(key, LinearLayout.LayoutParams(0, -1, weightFn(s)))
             }
             if (sideSpacerWeight > 0f) {
@@ -4825,6 +5470,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                     shiftState = shiftState,
                     leftHanded = aeviouLeftHanded,
                     darkOverride = dark,
+                    onVoice = ::voice,
                     onSyllable = { syl ->
                         commitAeviouSyllable(syl)
                     },
@@ -4882,19 +5528,14 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
 
     private fun commitAeviouSyllable(syl: String) {
         if (syl.isEmpty()) return
-        if (syl.length == 1) {
+        if (syl.length == 1 && (english || !AeviouKeyboard.isSyllable(syl))) {
             key(if (syl[0] == ' ') "空格" else syl)
             return
         }
         cancelPrediction()
-        inlineRequest++
+        cancelInline()
         val ic = currentInputConnection ?: return
-        vibrator?.vibrate(
-            VibrationEffect.createOneShot(
-                T.Ergonomics.hapticLetterTickMs.toLong(),
-                VibrationEffect.DEFAULT_AMPLITUDE,
-            )
-        )
+        vibrateKey(true)
         val effective =
             if (english && shiftState > 0) {
                 if (shiftState == 1) {
@@ -4914,7 +5555,16 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             if (english && fieldKind == "text" && !passwordEditor && effective.endsWith(" "))
                 SystemClock.uptimeMillis()
             else 0L
-        if (passwordEditor && english && !composing) {
+        if (english || !AeviouKeyboard.isSyllable(effective)) {
+            // Mixed-mode swipes can also produce English words or unfinished pinyin.
+            if (!english && AeviouKeyboard.isIncompleteSyllable(effective)) {
+                effective.forEach { key(it.toString()) }
+                return
+            }
+            if (composing) {
+                processKeyDirect(32) { applyAction(it); commitSmartText(effective) }
+                return
+            }
             ic.commitText(effective, 1)
             invalidateSurroundingCache()
             updateAutoCap(redraw = true)
@@ -4925,26 +5575,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         pendingKeyOps += 1
         runNativeAction(
             operation = { h ->
-                val committed = StringBuilder()
-                var cursorDelta = 0
-                var last: JSONObject? = null
-                var i = 0
-                while (i < effective.length) {
-                    val cp = effective.codePointAt(i)
-                    i += Character.charCount(cp)
-                    val act = unpack(VitralNative.processKey(h, cp, 0, 0)) as JSONObject
-                    val c =
-                        if (act.has("commit_text") && !act.isNull("commit_text"))
-                            act.optString("commit_text")
-                        else ""
-                    if (c.isNotEmpty()) committed.append(c)
-                    cursorDelta += act.optInt("cursor_delta", 0)
-                    last = act
-                }
-                val merged = last ?: JSONObject()
-                if (committed.isNotEmpty()) merged.put("commit_text", committed.toString())
-                if (cursorDelta != 0) merged.put("cursor_delta", cursorDelta)
-                merged
+                unpack(VitralNative.processBatchSyllables(h, JSONArray(listOf(effective)).toString())) as JSONObject
             },
             onComplete = {
                 if (editor == reqEditor && generation == inputGeneration && pendingKeyOps > 0) {
@@ -4979,7 +5610,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 else -> rawLabel
             }
         cancelPrediction()
-        inlineRequest++
+        cancelInline()
         val ic = currentInputConnection ?: return
         vibrateKey(label.length == 1 && label[0].isLetter())
         val isDeleteKey =
@@ -4990,6 +5621,8 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 label == "⌦-batch" ||
                 label == "delete-before-cursor" ||
                 label == "delete-after-cursor"
+        if (sensitive && isDeleteKey && label != "⌫") return
+        if (voiceActive && label != "cancel-voice") cancelVoice()
         if (!isDeleteKey && label != "cancel-voice") {
             if (
                 hasDeletedUndo ||
@@ -5130,7 +5763,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 english &&
                 !composing &&
                 fieldKind == "text" &&
-                !passwordEditor
+                !sensitive
         ) {
             val now = SystemClock.uptimeMillis()
             if (now - lastSpaceTapMs <= 340L) {
@@ -5262,6 +5895,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 nativeCode,
                 modifiers = keyModifiers,
                 touchHint = touchHint,
+                literal = code.codePointCount(0, code.length) == 1,
                 onComplete = onComplete,
                 done = onResult,
             )
@@ -5271,6 +5905,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     }
 
     private fun extractCollapsedCursor(ic: android.view.inputmethod.InputConnection): Int? {
+        if (sensitive) return null
         val extracted = ic.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0) ?: return null
         if (extracted.startOffset < 0 || extracted.selectionStart < 0 || extracted.selectionEnd < 0) return null
         if (extracted.selectionStart != extracted.selectionEnd) return null
@@ -5284,7 +5919,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         deletedBeforeLen: Int = 0,
         fallbackCursor: Int? = null,
     ) {
-        if (passwordEditor || (before.isEmpty() && after.isEmpty())) return
+        if (sensitive || (before.isEmpty() && after.isEmpty())) return
         val liveCursor = extractCollapsedCursor(ic)
         val expected =
             liveCursor
@@ -5306,6 +5941,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     }
 
     private fun verifyLiveDeletedUndoAnchor(ic: android.view.inputmethod.InputConnection): Boolean {
+        if (sensitive) return false
         val extracted = ic.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0)
         val liveSelStart =
             if (extracted != null && extracted.startOffset >= 0 && extracted.selectionStart >= 0) {
@@ -5337,7 +5973,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         ic: android.view.inputmethod.InputConnection,
         allowUnsettledCursor: Boolean,
     ): Boolean {
-        if (composing || pendingKeyOps > 0 || lastUndoCommitText.isEmpty()) return false
+        if (sensitive || composing || pendingKeyOps > 0 || lastUndoCommitText.isEmpty()) return false
         val withinWindow = SystemClock.uptimeMillis() - lastUndoCommitAtMs <= 4500L
         val expectedEnd = lastUndoCommitEnd
         val wasAwaitingCursor = awaitingUndoCommitCursor
@@ -5379,7 +6015,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         ) { r ->
             val liveIc = currentInputConnection
             val undoChars = r.optInt("undo_commit_chars", 0)
-            if (undoChars > 0 && liveIc != null) {
+            if (!sensitive && undoChars > 0 && liveIc != null) {
                 val stillAtPos =
                     (currentSelStart == expectedEnd && currentSelEnd == expectedEnd) ||
                         (allowUnsettledCursor &&
@@ -5429,6 +6065,10 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         coreAlreadyNotifiedOne: Boolean = false,
         isRepeatDelete: Boolean = false,
     ) {
+        if (sensitive) {
+            sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+            return
+        }
         val selected = ic.getSelectedText(0)?.toString().orEmpty()
         if (selected.isNotEmpty()) {
             if (ic.commitText("", 1)) {
@@ -5514,6 +6154,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         if (lastVoiceCommitted.isNotEmpty() || voiceCommitEnd >= 0) clearVoiceCommitAnchor()
         lastSpaceTapMs = 0L
         val hadUndo = hasDeletedUndo
+        if (sensitive) return
         val selected = ic.getSelectedText(0)?.toString().orEmpty()
         if (selected.isNotEmpty()) {
             if (ic.commitText("", 1)) {
@@ -5584,6 +6225,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             processKeyDirect(27) { applyAction(it) }
             return
         }
+        if (sensitive) return
         val selected = ic.getSelectedText(0)?.toString().orEmpty()
         if (selected.isNotEmpty()) {
             if (ic.commitText("", 1)) {
@@ -5638,6 +6280,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         if (lastVoiceCommitted.isNotEmpty() || voiceCommitEnd >= 0) clearVoiceCommitAnchor()
         lastCommittedText = ""
         val step = batchDeleteStep
+        if (sensitive) return
         val selected = ic.getSelectedText(0)?.toString().orEmpty()
         if (selected.isNotEmpty()) {
             if (ic.commitText("", 1)) {
@@ -5698,6 +6341,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         if (lastVoiceCommitted.isNotEmpty() || voiceCommitEnd >= 0) clearVoiceCommitAnchor()
         lastCommittedText = ""
         val step = batchDeleteStep
+        if (sensitive) return
         val selected = ic.getSelectedText(0)?.toString().orEmpty()
         if (selected.isNotEmpty()) {
             if (ic.commitText("", 1)) {
@@ -5757,6 +6401,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         before: Boolean,
         capture: Boolean,
     ): Pair<String, Int> {
+        if (sensitive) return "" to 0
         val chunkSize = 65_536
         val maxIterations = 4096
         val beforeChunks = if (capture && before) ArrayList<String>() else null
@@ -5805,6 +6450,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     }
 
     private fun deleteBeforeCursor(ic: android.view.inputmethod.InputConnection) {
+        if (sensitive) return
         ic.finishComposingText()
         ic.beginBatchEdit()
         var deletedCount = 0
@@ -5825,6 +6471,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         lastCommittedText = ""
         predictionText = ""
         predictionCandidates = emptyList()
+        predictionContext = ""
         predictionContextAfter = ""
         clearUndoCommitAnchor()
         clearVoiceCommitAnchor()
@@ -5864,7 +6511,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     }
 
     private fun deleteAfterCursor(ic: android.view.inputmethod.InputConnection) {
-        if (composing || pendingKeyOps > 0) return
+        if (sensitive || composing || pendingKeyOps > 0) return
         ic.finishComposingText()
         ic.beginBatchEdit()
         var deletedCount = 0
@@ -5885,6 +6532,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         lastCommittedText = ""
         predictionText = ""
         predictionCandidates = emptyList()
+        predictionContext = ""
         predictionContextAfter = ""
         clearUndoCommitAnchor()
         clearVoiceCommitAnchor()
@@ -5906,7 +6554,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     }
 
     private fun detectAeviouEnvFromContext(): AeviouEnv {
-        if (passwordEditor) return if (english) AeviouEnv.PURE_EN else AeviouEnv.PURE_ZH
+        if (sensitive) return if (english) AeviouEnv.PURE_EN else AeviouEnv.PURE_ZH
         val ic = currentInputConnection
         val before = readBeforeCursor(ic, 48)
         val after = readAfterCursor(ic)
@@ -6000,7 +6648,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     private fun refreshAeviouContextHints() {
         val hintEpoch = ++aeviouHintEpoch
         val view = aeviouView ?: return
-        if (passwordEditor || noPersonalizedLearning) {
+        if (sensitive) {
             view.setContextHints(emptyMap())
             return
         }
@@ -6068,25 +6716,59 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         }
     }
 
+    private fun applyCursorDelta(ic: InputConnection, committed: String, delta: Int) {
+        if (delta == 0) return
+        invalidateSurroundingCache()
+        if (delta < 0 && delta >= -committed.codePointCount(0, committed.length)) {
+            val cursor = if (!sensitive && Build.VERSION.SDK_INT >= 31) {
+                ic.getSurroundingText(1, 1, 0)?.takeIf { it.offset >= 0 && it.selectionStart == it.selectionEnd }
+                    ?.let { it.offset + it.selectionStart }
+            } else extractCollapsedCursor(ic)
+            val moved = cursor?.let { it - committed.length + committed.offsetByCodePoints(committed.length, delta) }
+            if (moved != null && moved >= 0 && ic.setSelection(moved, moved)) return
+        }
+        val key = if (delta < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
+        repeat(kotlin.math.abs(delta)) { sendDownUpKeyEvents(key) }
+    }
+
+    private fun reportCommit(action: JSONObject, applied: Boolean) {
+        commitReceipt(action, editor, applied)?.let { Core.call(this, "commit-receipt", it) }
+    }
+
+    private fun commitAction(ic: InputConnection?, action: JSONObject, text: String): Boolean {
+        val applied = ic?.commitText(text, 1) == true
+        reportCommit(action, applied)
+        return applied
+    }
+
     private fun applyAction(r: JSONObject, allowUndoAnchor: Boolean = true) {
-        val ic = currentInputConnection ?: return
+        val ic = currentInputConnection ?: return reportCommit(r, false)
         if (r.optString("function_action") == "toggle_language") manualLangOverride = true
         val wasComposing = composing
         val clipboardCommit = r.optBoolean("clipboard_commit", false)
-        val committed = if (!r.isNull("commit_text")) r.getString("commit_text") else ""
+        executedTransform(r)?.let { transform ->
+            if (composing || mode != "keys") switch("keys")
+            inlineAi(transform.getString("mode"), transform.opt("instruction") as? String)
+            return
+        }
+        val effect = r.optJSONObject("effect")
+        val committed = if (!r.isNull("commit_text") && (effect == null || textEffect(effect.optString("type"))))
+            r.getString("commit_text") else ""
         if (committed.isNotEmpty()) {
             val baseStart =
                 if (lastComposingStart >= 0) lastComposingStart
                 else if (currentSelStart >= 0 && currentSelEnd >= 0) minOf(currentSelStart, currentSelEnd)
                 else -1
-            val committedOk = ic.commitText(committed, 1)
+            if (!commitAction(ic, r, committed)) {
+                message("编辑器拒绝输入")
+                return
+            }
             invalidateSurroundingCache()
-            if (!passwordEditor) {
-                if (committedOk) lastCommittedText = if (clipboardCommit) "" else committed
+            if (!sensitive) {
+                lastCommittedText = if (clipboardCommit) "" else committed
                 if (
                     allowUndoAnchor &&
                         !rawKeyEditor &&
-                        committedOk &&
                         !clipboardCommit &&
                         wasComposing &&
                         baseStart >= 0
@@ -6107,11 +6789,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 }
             }
         }
-        val delta = r.optInt("cursor_delta", 0)
-        if (delta < 0) {
-            repeat((-delta).coerceAtMost(4)) { sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_LEFT) }
-            invalidateSurroundingCache()
-        }
+        applyCursorDelta(ic, committed, r.optInt("cursor_delta"))
         val preObj = r.optJSONObject("preedit")
         val pre = preObj?.optString("text").orEmpty()
         preeditText = pre
@@ -6122,6 +6800,11 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             } else {
                 0
             }
+        val chips = r.optJSONArray("clue_chips")
+        val nextClues = if (chips == null || sensitive) emptyList() else
+            List(chips.length()) { chips.getJSONObject(it).getString("label") }
+        if (clueChips != nextClues) composingStripActive = false
+        clueChips = nextClues
         shown = r.optJSONArray("candidates") ?: JSONArray()
         if (!rawKeyEditor) {
             if (pre.isNotEmpty()) ic.setComposingText(displayPreedit(), 1)
@@ -6163,6 +6846,8 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             "clipboard" -> switch("clipboard")
             "lookup" -> switch("lookup")
             "handwriting" -> switch("continuous")
+            "retroactive_fix" -> openQuery(true)
+            "continuum_assist" -> if (!sensitive && !offline) switch("continuum")
         }
     }
 
@@ -6175,31 +6860,55 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         }
     }
 
-    private fun voice(start: Boolean) {
+    private fun rememberVoice(start: Int, text: String, raw: String) {
+        if (sensitive || text.length > 4000) return
+        val snapshot = currentInputConnection?.getTextBeforeCursor(text.length + 32, 0)?.toString() ?: return
+        if (!snapshot.endsWith(text)) return
+        lastVoiceCommitted = text
+        lastVoiceRawTranscript = raw
+        lastVoiceCleaned = raw.isNotEmpty() && raw != text
+        lastVoiceCommitAtMs = SystemClock.uptimeMillis()
+        voiceCommitEnd = start + text.length
+        voiceCommitAwaitingCursor = !anchor.collapsed || currentSelStart != voiceCommitEnd
+        voiceCommitSnapshot = snapshot
+        voiceCommitSeq++
+        val seq = voiceCommitSeq
+        main.postDelayed({
+            if (seq == voiceCommitSeq) {
+                clearVoiceCommitAnchor()
+                candidates()
+            }
+        }, 15_000L)
+    }
+
+    private fun voice(start: Boolean, command: ((String) -> Unit)? = null) {
         if (!start) {
             microphone.stop()
             return
         }
-        if (passwordEditor) {
-            message("密码框不支持语音输入")
+        if (voiceActive || remote != null) return
+        val ic = currentInputConnection ?: return
+        val expected = anchor
+        if (sensitive || composing || pendingKeyOps != 0 || !liveCursor(ic, expected)) {
+            message("请在普通输入框中确认光标位置后再录音")
             return
         }
-        if (
-            checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
-                PackageManager.PERMISSION_GRANTED
-        ) {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             message("请在设置中启用麦克风")
             return
         }
-        val id = editor
+        val before = ic.getTextBeforeCursor(32, 0)?.toString() ?: return
+        val after = ic.getTextAfterCursor(32, 0)?.toString() ?: return
+        cancelInline()
+        cancelPrediction()
         voiceActive = true
         voicePartialText = ""
-        clearVoiceCommitAnchor()
+        if (command == null) clearVoiceCommitAnchor()
         candidates()
-        microphone.start(
-            this,
+        microphone.start(this,
+            onLevel = { spaceKey?.updateVoiceLevel(it) },
             onPartial = { partial ->
-                if (active && id == editor && voiceActive && !passwordEditor) {
+                if (expected == anchor && voiceActive && !sensitive) {
                     voicePartialText = partial
                     candidates()
                 }
@@ -6207,44 +6916,28 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         ) { result ->
             voiceActive = false
             voicePartialText = ""
-            if (active && id == editor && !passwordEditor) {
-                result
-                    .onSuccess { outcome ->
-                        val text = outcome.transcript
-                        if (text.isNotEmpty()) {
-                            val ic = currentInputConnection
-                            val baseStart =
-                                if (currentSelStart >= 0 && currentSelEnd >= 0)
-                                    minOf(currentSelStart, currentSelEnd)
-                                else -1
-                            val ok = ic?.commitText(text, 1) == true
-                            invalidateSurroundingCache()
-                            if (ok && baseStart >= 0 && text.length <= 4000) {
-                                val snapLen = (text.length + 32).coerceAtMost(4096)
-                                val snap = ic?.getTextBeforeCursor(snapLen, 0)?.toString().orEmpty()
-                                if (snap.endsWith(text)) {
-                                    lastVoiceCommitted = text
-                                    lastVoiceRawTranscript = outcome.rawTranscript
-                                    lastVoiceCleaned = outcome.cleaned
-                                    lastVoiceCommitAtMs = SystemClock.uptimeMillis()
-                                    voiceCommitEnd = baseStart + text.length
-                                    voiceCommitAwaitingCursor = true
-                                    voiceCommitSnapshot = snap
-                                    voiceCommitSeq += 1
-                                }
-                            }
-                            candidates()
-                            schedulePrediction("live")
-                        } else {
-                            candidates()
-                            message("未检测到有效语音")
-                        }
-                    }
-                    .onFailure {
-                        candidates()
-                        message(it.message.orEmpty())
-                    }
+            candidates()
+            if (!liveCursor(ic, expected) || composing || pendingKeyOps != 0 ||
+                ic.getTextBeforeCursor(32, 0)?.toString() != before ||
+                ic.getTextAfterCursor(32, 0)?.toString() != after
+            ) {
+                result.getOrNull()?.let { reportCommit(it.action, false) }
+                return@start
             }
+            result.onSuccess { outcome ->
+                val text = outcome.transcript
+                when {
+                    text.isEmpty() -> message("未检测到有效语音")
+                    command != null -> { reportCommit(outcome.action, false); command(text) }
+                    !commitAction(ic, outcome.action, text) -> message("编辑器拒绝语音输入")
+                    else -> {
+                        invalidateSurroundingCache()
+                        rememberVoice(expected.start, text, outcome.rawTranscript)
+                        candidates()
+                        schedulePrediction("live")
+                    }
+                }
+            }.onFailure { message(it.message.orEmpty()) }
         }
     }
 

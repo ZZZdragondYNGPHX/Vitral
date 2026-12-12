@@ -33,8 +33,12 @@
 | F17 | Windows 注册、TSF 预编辑与候选窗 | `crates/vitral-tsf` |
 | F18 | Windows 桌面管理中心和安装包 | `apps/desktop-tauri/src-tauri`、`scripts/package-windows.sh` |
 | F19 | 选区翻译、润色、录音摘要与设备恢复 | `ai.rs`、`commands.rs`、各平台设置界面 |
-| F20 | 工具链、解码、手写、语音和平台设计说明 | `docs/research/` |
+| F20 | 工具链、解码、手写、语音、平台与活句蓝图说明 | `docs/research/` |
 | F21 | 跨模块与平台验收 | [测试指南](TEST_INFRA.md) |
+| F22 | 活句回改、信息熵线索收束与中英分段解码 | `living.rs`、`eng/clues.rs`、`eng/segmenter.rs` |
+| F23 | 光标命令面板、离线算力、语义实体与参数化模板 | `entities.rs`、`palette.rs` |
+| F24 | 作用域个人记忆图谱、风格指纹、隐私策略与意图语音编辑 | `memory.rs`、`voice_edit.rs` |
+| F25 | 跨设备光标连续体（配对授权、票据、手写/语音协同、草稿接力）与 v2 加密暂存收件 | `continuum.rs`、`sync.rs`、`dav.rs`、`lan.rs` |
 
 表中 Rust 核心模块位于 `crates/vitral-core/src/`。C ABI 的字段和缓冲区释放函数见 [vitral_core.h](../../crates/vitral-ffi/include/vitral_core.h)。拼音与手写返回预编辑内容、候选和最终提交文本。宿主只向持有焦点的编辑器提交结果。应用切换、输入法关闭以及选择快捷粘贴分别触发独立的核心操作。
 

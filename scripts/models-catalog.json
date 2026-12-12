@@ -134,7 +134,7 @@
       "id": "voice-qwen3-asr-0.6b",
       "capability": "voice",
       "name": "Qwen3-ASR-0.6B 高精语音",
-      "description": "支持 52 种语言与 22 种中文方言，结合个人高频词与前文热词偏置显著提升识别率",
+      "description": "支持 30 种语言与 22 种中文方言（共 52 种），结合个人高频词与前文热词偏置显著提升识别率",
       "version": "2026-03-25-int8",
       "engine": "onnx",
       "license": "Apache-2.0",

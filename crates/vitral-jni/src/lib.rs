@@ -88,6 +88,24 @@ fn read_opt_jstring(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Result<Option<Stri
     read_jstring(env, s).map(Some)
 }
 
+fn envelope<T: Serialize>(env: &mut JNIEnv<'_>, result: Result<T, VitralError>) -> jstring {
+    match result {
+        Ok(data) => ok_envelope(env, &data),
+        Err(e) => err_envelope(env, status_code(&e), &e.to_string()),
+    }
+}
+
+fn swipe_direction(value: jint) -> Result<SwipeDir, VitralError> {
+    match value {
+        0 => Ok(SwipeDir::None),
+        1 => Ok(SwipeDir::Up),
+        2 => Ok(SwipeDir::Down),
+        3 => Ok(SwipeDir::Left),
+        4 => Ok(SwipeDir::Right),
+        _ => Err(VitralError::InvalidArgument("invalid swipeDir".into())),
+    }
+}
+
 fn guard_jstring<F>(env: &mut JNIEnv<'_>, f: F) -> jstring
 where
     F: FnOnce(&mut JNIEnv<'_>) -> jstring,
@@ -278,6 +296,43 @@ pub extern "system" fn Java_dev_vitral_ime_core_VitralNative_processKey(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_dev_vitral_ime_core_VitralNative_processTextChar(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    codepoint: jint,
+    modifiers: jint,
+    swipe_dir: jint,
+) -> jstring {
+    guard_jstring(&mut env, |env| {
+        let result = core_from_handle(handle).and_then(|core| {
+            let ch = char::from_u32(codepoint as u32)
+                .ok_or_else(|| VitralError::InvalidArgument("invalid Unicode scalar".into()))?;
+            core.process_text_char(ch, modifiers as u32, swipe_direction(swipe_dir)?)
+        });
+        envelope(env, result)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_vitral_ime_core_VitralNative_processBatchSyllables(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    syllables_json: JString<'_>,
+) -> jstring {
+    guard_jstring(&mut env, |env| {
+        let result = core_from_handle(handle).and_then(|core| {
+            let json = read_jstring(env, &syllables_json)?;
+            let syllables: Vec<String> = serde_json::from_str(&json)
+                .map_err(|e| VitralError::Parse(e.to_string()))?;
+            core.process_batch_syllables(&syllables)
+        });
+        envelope(env, result)
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_dev_vitral_ime_core_VitralNative_processTouchKey(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
@@ -295,13 +350,9 @@ pub extern "system" fn Java_dev_vitral_ime_core_VitralNative_processTouchKey(
             Ok(c) => c,
             Err(e) => return err_envelope(env, status_code(&e), &e.to_string()),
         };
-        let dir = match swipe_dir {
-            0 => SwipeDir::None,
-            1 => SwipeDir::Up,
-            2 => SwipeDir::Down,
-            3 => SwipeDir::Left,
-            4 => SwipeDir::Right,
-            _ => return err_envelope(env, 3, "invalid swipeDir"),
+        let dir = match swipe_direction(swipe_dir) {
+            Ok(dir) => dir,
+            Err(_) => return err_envelope(env, 3, "invalid swipeDir"),
         };
         let hint = TouchKeyHint::from_keycodes(
             keycode as u32,
@@ -810,38 +861,55 @@ pub extern "system" fn Java_dev_vitral_ime_core_VitralNative_voicePushPcm(
             Ok(c) => c,
             Err(e) => return status_code(&e),
         };
-        if len < 0 {
-            return 3;
-        }
-        if pcm.is_null() {
-            return 1;
-        }
-        let n = len as usize;
-        if n == 0 {
-            return match core.voice_push_pcm(&[]) {
-                Ok(()) => 0,
-                Err(e) => status_code(&e),
-            };
-        }
-        let pcm_len = match env.get_array_length(&pcm) {
-            Ok(m) if m >= 0 => m as usize,
-            _ => {
-                let _ = env.exception_clear();
-                return 3;
-            }
-        };
-        if n > pcm_len {
-            return 3;
-        }
-        let mut buf = vec![0i16; n];
-        if env.get_short_array_region(&pcm, 0, &mut buf).is_err() {
-            let _ = env.exception_clear();
-            return 11;
-        }
-        match core.voice_push_pcm(&buf) {
+        match read_pcm(&env, &pcm, len).and_then(|buf| core.voice_push_pcm(&buf)) {
             Ok(()) => 0,
-            Err(e) => status_code(&e),
+            Err(e) => {
+                let _ = env.exception_clear();
+                status_code(&e)
+            }
         }
+    })
+}
+
+fn read_pcm(env: &JNIEnv<'_>, pcm: &JShortArray<'_>, len: jint) -> Result<Vec<i16>, VitralError> {
+    if len < 0 { return Err(VitralError::InvalidArgument("negative PCM length".into())); }
+    if pcm.is_null() { return Err(VitralError::NullPointer("pcm".into())); }
+    if len == 0 { return Ok(vec![]); }
+    if len > env.get_array_length(pcm).unwrap_or(-1) {
+        return Err(VitralError::InvalidArgument("invalid PCM length".into()));
+    }
+    let mut buf = vec![0i16; (len as usize).min(vitral_core::ai::VoiceSession::MAX_SAMPLES)];
+    env.get_short_array_region(pcm, 0, &mut buf).map_err(|e| VitralError::Internal(e.to_string()))?;
+    Ok(buf)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_vitral_ime_core_VitralNative_voicePushPcmWithRms(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    pcm: JShortArray<'_>,
+    len: jint,
+) -> jstring {
+    guard_jstring(&mut env, |env| {
+        let result = core_from_handle(handle).and_then(|core| {
+            core.voice_push_pcm_status(&read_pcm(env, &pcm, len)?)
+        });
+        envelope(env, result)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_vitral_ime_core_VitralNative_voiceCancel(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) -> jstring {
+    guard_jstring(&mut env, |env| {
+        envelope(env, core_from_handle(handle).map(|core| {
+            core.voice_cancel();
+            serde_json::json!({"ok":true})
+        }))
     })
 }
 

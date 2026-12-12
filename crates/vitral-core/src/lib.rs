@@ -10,22 +10,28 @@ pub mod clip;
 pub mod clip_media;
 pub mod clip_ocr;
 pub mod commands;
+pub mod continuum;
 pub mod dav;
 pub mod eng;
+pub mod entities;
 pub mod error;
 pub mod hw;
 pub mod imp;
 pub mod lan;
+pub mod living;
 mod local;
+pub mod memory;
 pub mod models;
 pub mod offline_guard;
 #[cfg(any(feature = "native-voice", feature = "native-onnx"))]
 mod onnx_env;
+pub mod palette;
 pub mod ret;
 pub mod profile;
 pub mod predict;
 pub mod sync;
 pub mod shortcuts;
+pub mod voice_edit;
 
 use crate::ai::{
     AiChat, AiClient, AiInlineResult, AiMode, InlineRequest, InlineTasks, PrivacyAudit, VoiceResult,
@@ -35,7 +41,7 @@ use crate::clip::{
     ClipboardManager, ClipboardPayload, ClipboardState, QuickPasteConsumeResult, QuickPasteState,
 };
 use crate::dav::{
-    cleanup_koofr_orphans_with_config, fetch_backup_from_koofr, poll_koofr_relay_with_config,
+    cleanup_koofr_orphans_with_config, fetch_backup_from_koofr,
     upload_lexicon_snapshot, upload_profile_config,
     upload_retention_crdt_delta, DavConfig,
 };
@@ -51,10 +57,12 @@ use crate::hw::{
 #[cfg(test)]
 use crate::imp::compile_and_index;
 use crate::imp::{
-    compile_lexicon_file, finalize_compiled_lexicon_sync, ImportReport, ImportedLexiconIndex,
+    compile_lexicon_file, finalize_compiled_lexicon_sync_with_key, ImportReport, ImportedLexiconIndex,
     LexiconFormat, SyncContext,
 };
 use crate::lan::send_via_relay_with_config;
+use crate::living::{CompositionSpan, SpanLock, SpanOrigin};
+use crate::palette::{CandidateEffect, PaletteCandidate};
 use crate::offline_guard::OfflineGuard;
 use crate::ret::{RetentionEngine, DEFAULT_FRECENCY_HALF_LIFE_SEC};
 use crate::sync::{
@@ -96,19 +104,408 @@ fn clipboard_entry_available(
     })
 }
 
+#[derive(Default, Clone, Copy)]
+struct VoiceTarget<'a> {
+    owner: Option<&'a str>,
+    session: Option<u64>,
+}
+
+impl VoiceTarget<'_> {
+    fn recorder(self) -> bool { self.owner == Some("desktop_recorder") }
+
+    fn key<'a>(&'a self, st: &InputState) -> Option<&'a str> {
+        self.owner.filter(|owner| self.recorder() || (!owner.is_empty() && *owner != st.editor_id))
+    }
+
+    fn get<'a>(&self, st: &'a mut InputState) -> Result<&'a mut VoiceSession, VitralError> {
+        let voice = match self.key(st) {
+            None => &mut st.voice,
+            Some(owner) => st.voice_owners.get_mut(owner).ok_or(VitralError::NotInitialized)?,
+        };
+        if self.session.is_some_and(|id| id != voice.session_id) {
+            return Err(VitralError::InvalidArgument("语音会话已变化".into()));
+        }
+        Ok(voice)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CommitStamp {
+    commit_id: u64,
+    composition_revision: u64,
+    is_partial: bool,
+}
+
+struct PendingCommit {
+    stamp: CommitStamp,
+    editor_id: String,
+    editor_epoch: u64,
+    text: String,
+    voice_session: Option<u64>,
+    snapshot: Option<living::LivingComposition>,
+    learning: Vec<eng::CommitLearning>,
+    sources: Vec<memory::TermSourceRef>,
+}
+
 pub struct InputState {
+    pending_commits: std::collections::VecDeque<PendingCommit>,
+    held_learning: Vec<eng::CommitLearning>,
     pub engine: EngineState,
     pub hw: HandwritingSession,
     pub retention: RetentionEngine,
     pub profile: profile::ProfileEngine,
     pub voice: VoiceSession,
+    pub living: living::LivingSession,
+    pub memory: memory::ScopedMemoryStore,
+    pub templates: Vec<entities::SnippetTemplate>,
+    pub editor_id: String,
+    pub editor_epoch: u64,
+    pub field_kind: entities::FieldKind,
+    pub is_password: bool,
+    pub no_personalized_learning: bool,
+    pub context_before: String,
+    pub context_after: String,
+    allow_remote_ai: bool,
+    restricted: bool,
+    memory_expiry: Option<u64>,
+    // Only the current decoder tail may be replaced on the next keystroke.
+    decoded_tail: usize,
+    palette_input: String,
+    palette_candidates: Vec<PaletteCandidate>,
+    palette_revision: u64,
+    voice_owners: std::collections::HashMap<String, VoiceSession>,
+    next_voice_id: u64,
+    hw_refining: Option<u64>,
     #[cfg(feature = "native-onnx")]
     semantic_worker_running: bool,
     #[cfg(feature = "native-onnx")]
     neural_rerank_worker_running: bool,
 }
 
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+pub struct EditorContext {
+    pub editor_id: Option<String>,
+    pub editor_epoch: Option<u64>,
+    pub app_id: Option<String>,
+    pub field_kind: Option<entities::FieldKind>,
+    pub is_password: Option<bool>,
+    pub no_personalized_learning: Option<bool>,
+    pub allow_remote_ai: Option<bool>,
+    pub context_before: Option<String>,
+    pub context_after: Option<String>,
+}
+
+impl InputState {
+    fn app(&self) -> &str {
+        self.engine.active_app_id.as_deref().unwrap_or("unknown")
+    }
+
+    fn privacy(&self, pure_offline: bool) -> memory::PrivacyPolicy {
+        memory::PrivacyPolicy {
+            is_password: self.is_password || self.field_kind == entities::FieldKind::Password,
+            no_personalized_learning: self.no_personalized_learning,
+            is_private_app: self.engine.is_active_privacy_app(),
+            pure_offline,
+            allow_remote_ai: self.allow_remote_ai,
+        }
+    }
+
+    fn inline_owner(&self, owner: Option<&str>, editor_bound: bool) -> String {
+        let owner = owner.unwrap_or("default");
+        if !editor_bound && matches!(owner, "desktop_recorder" | "desktop_workbench") {
+            format!("standalone:{owner}")
+        } else if self.editor_id.is_empty() && self.editor_epoch == 0 && owner == "default" {
+            owner.to_owned()
+        } else {
+            format!("editor:{}:{}:{}:{}", self.editor_epoch, self.editor_id.len(), self.editor_id, owner)
+        }
+    }
+
+    fn personal_memory_allowed(&self) -> bool {
+        !self.restricted && self.privacy(false).can_use_personal_memory()
+    }
+
+    fn require_context(&self) -> Result<(), VitralError> {
+        if self.privacy(false).can_read_context() {
+            Ok(())
+        } else {
+            Err(VitralError::InvalidArgument("当前输入框禁止读取上下文".into()))
+        }
+    }
+
+    fn decode(
+        &mut self,
+        clipboard: &ClipboardManager,
+        operation: impl FnOnce(
+            &mut EngineState,
+            &ClipboardManager,
+            &mut RetentionEngine,
+        ) -> Result<InputAction, VitralError>,
+    ) -> Result<InputAction, VitralError> {
+        let private = !self.personal_memory_allowed();
+        let empty = private.then(|| ClipboardManager::new(1));
+        let mut isolated = private.then(RetentionEngine::default);
+        // An unacknowledged prefix must never enter a phrase learned from the next selection.
+        if self.pending_commits.iter().rev().find(|p| p.voice_session.is_none())
+            .is_some_and(|p| p.stamp.is_partial) {
+            self.engine.clear_pending_phrase();
+        }
+        self.engine.deferred = Some(Default::default());
+        let result = operation(
+            &mut self.engine,
+            empty.as_ref().unwrap_or(clipboard),
+            isolated.as_mut().unwrap_or(&mut self.retention),
+        );
+        let learning = self.engine.deferred.take().expect("decode learning");
+        if !private && result.as_ref().is_ok_and(|action| action.commit_text.is_some() && !action.clipboard_commit) {
+            self.held_learning.push(learning);
+        }
+        result
+    }
+
+    fn refresh_memory(&mut self) {
+        let now = RetentionEngine::now_epoch_ms();
+        let mut boosts = Vec::new();
+        let mut expiry = None;
+        if self.personal_memory_allowed() {
+            let app = self.app().to_owned();
+            self.memory
+                .set_active_session(&app, None, (!self.editor_id.is_empty()).then_some(&self.editor_id));
+            for (i, term) in self
+                .memory
+                .recall_terms_for_context(&app, None, "", now)
+                .iter()
+                .enumerate()
+            {
+                if let Some(end) = term.expires_at_ms {
+                    expiry = Some(expiry.unwrap_or(end).min(end));
+                }
+                for reading in &term.readings {
+                    boosts.push((term.canonical.clone(), reading.clone(), 40.0 + 10.0 / (i + 1) as f64, (*term).into()));
+                }
+            }
+        } else {
+            self.memory.set_active_session("", None, None);
+        }
+        self.memory_expiry = expiry;
+        self.engine.set_scoped_memory_boosts(boosts);
+    }
+
+    fn clear_editor(&mut self) {
+        self.pending_commits.clear();
+        self.engine.clear_composition_state();
+        self.engine.reset_commit_context();
+        self.engine.last_committed_char = None;
+        self.engine.lookup_hints.clear();
+        self.context_before.clear();
+        self.context_after.clear();
+        self.clear_living();
+        self.hw.clear();
+        self.hw_refining = None;
+        self.cancel_voice();
+        self.memory.set_active_session("", None, None);
+    }
+
+    fn cancel_voice(&mut self) {
+        self.voice.cancel();
+        self.voice.session_id = 0;
+        self.voice_owners.retain(|owner, _| owner == "desktop_recorder");
+        self.pending_commits.retain(|p| p.voice_session.is_none());
+    }
+
+    fn clear_living(&mut self) {
+        self.held_learning.clear();
+        self.living.clear();
+        self.decoded_tail = 0;
+        self.palette_input.clear();
+        self.palette_candidates.clear();
+    }
+
+    fn begin_living(&mut self) {
+        let app = self.engine.active_app_id.as_deref().unwrap_or("unknown");
+        self.living.begin(&self.editor_id, app);
+    }
+
+    fn freeze_preedit(&mut self) -> Result<(), VitralError> {
+        self.require_context()?;
+        if !self.engine.raw_input().is_empty() && self.decoded_tail == 0 {
+            return Err(VitralError::InvalidArgument("请先选择未解析的编码".into()));
+        }
+        self.begin_living();
+        self.decoded_tail = 0;
+        self.engine.clear_composition_state();
+        Ok(())
+    }
+
+    fn show_living(&self, action: &mut InputAction) {
+        let Some(active) = &self.living.active else { return };
+        action.living_spans.clone_from(&active.spans);
+        for span in active.spans[..active.spans.len().saturating_sub(self.decoded_tail)]
+            .iter()
+            .rev()
+        {
+            action.preedit.text.insert_str(0, &span.surface);
+            action.preedit.cursor_utf8 += span.surface.len();
+        }
+    }
+
+    fn snapshot_text(&mut self, text: &str, origin: SpanOrigin) {
+        if text.is_empty() || !self.privacy(false).can_read_context() {
+            return;
+        }
+        self.begin_living();
+        self.living.push_span(CompositionSpan::new(text, origin));
+        if !self.living.has_unfilled_holes() {
+            let _ = self.living.commit_snapshot(RetentionEngine::now_epoch_ms());
+        }
+    }
+
+    fn stage_commit(&mut self, text: &str, partial: bool, voice_session: Option<u64>,
+        snapshot: Option<living::LivingComposition>, learning: Vec<eng::CommitLearning>) -> CommitStamp {
+        use std::sync::atomic::AtomicU64;
+        static NEXT_COMMIT: AtomicU64 = AtomicU64::new(1);
+        let commit_id = NEXT_COMMIT.fetch_add(1, Ordering::Relaxed);
+        let stamp = CommitStamp {
+            commit_id, is_partial: partial,
+            composition_revision: snapshot.as_ref().map_or(commit_id, |s| s.revision),
+        };
+        let mut sources: Vec<_> = learning.iter().flat_map(|l| l.sources.iter().cloned()).collect();
+        // Frozen spans, speech and palette insertions may have no current decoder edge.
+        if !sources.iter().any(|source| source.scope != memory::MemoryScope::Global) {
+            for term in self.memory.recall_terms_for_context(self.app(),None,"",RetentionEngine::now_epoch_ms()) {
+                if term.scope != memory::MemoryScope::Global && text.contains(&term.canonical) {
+                    sources.push(term.into());
+                }
+            }
+        }
+        if sources.iter().any(|s| s.scope != memory::MemoryScope::Global) {
+            self.engine.clear_pending_phrase();
+            self.engine.last_committed_char = None;
+        }
+        if self.pending_commits.len() >= 64 { self.pending_commits.pop_front(); }
+        self.pending_commits.push_back(PendingCommit {
+            stamp, editor_id: self.editor_id.clone(), editor_epoch: self.editor_epoch,
+            text: text.into(), voice_session, snapshot, learning, sources,
+        });
+        stamp
+    }
+
+    fn stage_action(&mut self, action: &mut InputAction) {
+        let Some(text) = action.commit_text.as_deref().filter(|s| !s.is_empty()) else { return };
+        let learning = std::mem::take(&mut self.held_learning);
+        if !self.personal_memory_allowed() || action.clipboard_commit || self.living.has_unfilled_holes() {
+            return;
+        }
+        let partial = !self.engine.raw_input().is_empty();
+        let snapshot = self.living.last_committed.take();
+        let stamp = self.stage_commit(text, partial, None, snapshot, learning);
+        action.commit_id = Some(stamp.commit_id);
+        action.composition_revision = stamp.composition_revision;
+        action.is_partial = stamp.is_partial;
+    }
+
+    fn update_living(&mut self, action: &mut InputAction) {
+        if !self.privacy(false).can_read_context() || action.clipboard_commit {
+            self.clear_living();
+            action.living_spans.clear();
+            return;
+        }
+        let tail = std::mem::take(&mut self.decoded_tail);
+        let decoded = self
+            .living
+            .active
+            .as_mut()
+            .map(|c| c.spans.split_off(c.spans.len().saturating_sub(tail)))
+            .unwrap_or_default();
+        if let Some(text) = action.commit_text.take() {
+            self.begin_living();
+            let prefix = self.living.render_surface();
+            if !decoded.is_empty() && decoded.iter().map(|s| s.surface.as_str()).collect::<String>() == text {
+                for span in decoded {
+                    self.living.push_span(span);
+                }
+            } else if !text.is_empty() {
+                self.living.push_span(CompositionSpan::new(&text, SpanOrigin::Pinyin));
+            }
+            if !self.living.has_unfilled_holes() && (!prefix.is_empty() || !text.is_empty()) {
+                let now = RetentionEngine::now_epoch_ms();
+                self.living.expire_recent(now);
+                // A partial selection may already have committed the start of this sentence.
+                if let Some(previous) = self.living.last_committed.take() {
+                    if previous.committed_text.as_ref().is_some_and(|s| {
+                        !s.ends_with(['。', '！', '？', '\n']) && s.chars().count() + text.chars().count() <= 200
+                    }) {
+                        let active = self.living.active.as_mut().expect("active composition");
+                        active.spans.splice(..0, previous.spans);
+                    }
+                }
+                let _ = self.living.commit_snapshot(now);
+                action.commit_text = Some(prefix + &text);
+                self.stage_action(action);
+            }
+        }
+        if !action.living_spans.is_empty() {
+            self.begin_living();
+            self.decoded_tail = action.living_spans.len();
+            for span in std::mem::take(&mut action.living_spans) {
+                self.living.push_span(span);
+            }
+        } else if self.living.active.as_ref().is_some_and(|c| c.spans.is_empty()) {
+            self.living.active = None;
+        }
+        self.show_living(action);
+    }
+
+    fn retroactive_targets(
+        &mut self,
+        query: &str,
+        clue: Option<&str>,
+    ) -> Result<Vec<living::RetroactiveTarget>, VitralError> {
+        self.require_context()?;
+        let now = RetentionEngine::now_epoch_ms();
+        self.living.expire_recent(now);
+        let clue = clue
+            .filter(|c| !c.is_empty())
+            .map(|c| {
+                eng::clues::ClueQuery::parse(c).ok_or_else(|| VitralError::InvalidArgument("无效线索".into()))
+            })
+            .transpose()?;
+        let reading = query.trim_start_matches(';').trim().to_ascii_lowercase();
+        let allowed = self.personal_memory_allowed();
+        let mut words: Vec<_> = if allowed {
+            self.memory
+                .recall_terms_for_context(self.app(), None, &reading, now)
+                .into_iter()
+                .map(|t| t.canonical.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        words.extend(
+            self.engine
+                .pure_rust
+                .get_corpus()
+                .spaced_pinyin_words(&reading)
+                .filter(|(word, _)| !allowed || !self.retention.erased_words.contains(*word))
+                .map(|(word, _)| self.engine.convert_opencc(word)),
+        );
+        let ids = self
+            .engine
+            .resolved_assets_dir
+            .as_deref()
+            .filter(|_| clue.is_some())
+            .map(|path| hw::ids_exta::IdsIndex::load_cached(Some(path)));
+        Ok(self
+            .living
+            .query_retroactive_targets(query, clue.as_ref(), &words, ids.as_deref()))
+    }
+}
+
 pub struct SyncState {
+    pub continuum: continuum::ContinuumManager,
+    pub staged_relay_files: Vec<sync::StagedRelayFile>,
+    ocr_cache: std::collections::HashMap<String, clip_ocr::OcrResult>,
     pub clipboard: ClipboardManager,
     pub devices: Vec<RelayDevice>,
     pub dav_config: Option<DavConfig>,
@@ -130,6 +527,7 @@ pub struct SyncState {
 
 #[derive(Debug, serde::Serialize)]
 pub struct SyncHealthStatus {
+    pub encryption_security_level: sync::EncryptionSecurityLevel,
     pub pure_offline: bool,
     pub lan_enabled: bool,
     pub lan_peer_count: usize,
@@ -175,6 +573,24 @@ struct SyncStateIo {
     clipboard_current_dirty: bool,
 }
 
+struct InlineContext {
+    client: Arc<AiClient>,
+    model: Option<models::LocalLlmModel>,
+    tone: Option<String>,
+    protected: Vec<String>,
+}
+
+#[derive(Default)]
+struct InlineOptions<'a> {
+    app: Option<&'a str>,
+    owner: Option<&'a str>,
+    editor_id: Option<&'a str>,
+    editor_epoch: Option<u64>,
+    instruction: Option<String>,
+    password: bool,
+    disable_remote: bool,
+}
+
 pub struct VitralCore {
     local_dir: Option<std::path::PathBuf>,
     clipboard_blobs: Option<clip_media::ClipboardBlobStore>,
@@ -186,6 +602,8 @@ pub struct VitralCore {
     tier1_io: Mutex<()>,
     tier1_upload: Mutex<()>,
     lan_session: Mutex<Option<lan::DiscoverySession>>,
+    relay_io: Mutex<()>,
+    memory_io: Mutex<()>,
     ai: RwLock<Arc<AiClient>>,
     ai_inline_tasks: InlineTasks,
     privacy_audit: PrivacyAudit,
@@ -296,7 +714,18 @@ impl VitralCore {
 
         let mut retention = RetentionEngine::with_half_life(half_life_sec);
         let mut clipboard = ClipboardManager::with_device(ring_cap, &device_id);
+        let offline_guard = OfflineGuard::new(pure_offline);
+        let mut continuum = continuum::ContinuumManager::for_receiver(&device_id, &offline_guard);
+        let mut memory = memory::ScopedMemoryStore::default();
+        let mut templates = Vec::new();
+        let mut staged_relay_files = Vec::new();
         if let Some(dir) = &local_dir {
+            memory = local::load(dir, "scoped-memory.json")?.unwrap_or_default();
+            templates = local::load(dir, "templates.json")?.unwrap_or_default();
+            for grant in local::load::<Vec<continuum::PairedDeviceGrant>>(dir, "continuum-grants.json")?.unwrap_or_default() {
+                continuum.grants.insert(grant.device_id.clone(), grant);
+            }
+            staged_relay_files = Self::load_staged_files(dir)?;
             if let Some(remembered) = local::load::<Vec<RelayDevice>>(dir, "relay-devices.json")? {
                 for mut peer in remembered {
                     if peer.device_id != device_id && !devices.iter().any(|d| d.device_id == peer.device_id) {
@@ -350,8 +779,7 @@ impl VitralCore {
         };
         let profile = profile::ProfileEngine::new(local_dir.clone())?;
         let privacy_audit = PrivacyAudit::default();
-        let offline_guard = OfflineGuard::new(pure_offline);
-        Ok(Self {
+        let core = Self {
             prediction: predict::PredictEngine::with_audit(privacy_audit.clone(), offline_guard.clone()),
             local_dir,
             clipboard_blobs,
@@ -362,6 +790,8 @@ impl VitralCore {
             tier1_io: Mutex::new(()),
             tier1_upload: Mutex::new(()),
             lan_session: Mutex::new(None),
+            relay_io: Mutex::new(()),
+            memory_io: Mutex::new(()),
             ai: RwLock::new(Arc::new(ai)),
             ai_inline_tasks: InlineTasks::default(),
             privacy_audit,
@@ -371,11 +801,33 @@ impl VitralCore {
             imported_lexicon,
             models,
             input: Arc::new(Mutex::new(InputState {
+                pending_commits: Default::default(),
+                held_learning: vec![],
                 engine,
                 hw,
                 retention,
                 profile,
                 voice,
+                living: living::LivingSession::new(),
+                memory,
+                templates,
+                editor_id: String::new(),
+                editor_epoch: 0,
+                field_kind: entities::FieldKind::General,
+                is_password: false,
+                no_personalized_learning: false,
+                context_before: String::new(),
+                context_after: String::new(),
+                allow_remote_ai: true,
+                restricted: false,
+                memory_expiry: None,
+                decoded_tail: 0,
+                palette_input: String::new(),
+                palette_candidates: Vec::new(),
+                palette_revision: 0,
+                voice_owners: Default::default(),
+                next_voice_id: 0,
+                hw_refining: None,
                 #[cfg(feature = "native-onnx")]
                 semantic_worker_running: false,
                 #[cfg(feature = "native-onnx")]
@@ -386,6 +838,9 @@ impl VitralCore {
             #[cfg(feature = "native-onnx")]
             neural_rerank_worker: Mutex::new(None),
             sync: Arc::new(Mutex::new(SyncState {
+                continuum,
+                staged_relay_files,
+                ocr_cache: Default::default(),
                 clipboard,
                 devices,
                 clipboard_sync_key,
@@ -404,7 +859,9 @@ impl VitralCore {
                 last_cloud_sync_ms: 0,
                 last_cloud_error: None,
             })),
-        })
+        };
+        core.input.lock().refresh_memory();
+        Ok(core)
     }
 
     pub fn imported_lexicon(&self) -> Arc<RwLock<ImportedLexiconIndex>> {
@@ -1157,6 +1614,8 @@ impl VitralCore {
         let mut writes = ClipboardWrites::default();
         if s.dav_config.is_some() || self.local_dir.is_some() {
             let after = s.clipboard.export_ring();
+            s.ocr_cache.retain(|sha, _| after.iter().chain(&s.clipboard.current().current_copy)
+                .any(|entry| entry.media.as_ref().is_some_and(|media| media.sha256 == *sha)));
             if s.dav_config.is_some() {
                 s.clipboard_changes.record(before, &after);
                 writes.changes = self.local_dir.as_ref().map(|_| s.clipboard_changes.clone());
@@ -1217,7 +1676,8 @@ impl VitralCore {
             if !was_offline {
                 self.ai_inline_tasks.cancel_remote();
             }
-            self.lan_session.lock().take();
+            self.detach_receiver(&mut sync);
+            sync.continuum.cancel_on_focus_or_policy("offline");
         });
         if st.engine.schema != cfg.schema { st.engine.set_schema(cfg.schema); }
         st.engine.set_opencc_mode(cfg.opencc_mode);
@@ -1269,9 +1729,10 @@ impl VitralCore {
             let was_private = st.engine.is_active_privacy_app();
             st.engine.config.privacy_apps = cfg.privacy_apps;
             if st.engine.is_active_privacy_app() != was_private {
-                st.engine.clear_composition_state();
-                st.engine.reset_commit_context();
-                st.engine.last_committed_char = None;
+                st.clear_editor();
+                st.refresh_memory();
+                self.ai_inline_tasks.clear_editor();
+                self.cancel_continuum(&mut sync);
             }
             st.engine.set_syllable_split(cfg.syllable_split)?;
             st.engine.pure_rust.typo_correction_level = typo_correction_level;
@@ -1301,7 +1762,7 @@ impl VitralCore {
             active.schema = cfg.schema;
             active.opencc_mode = cfg.opencc_mode;
             active.clipboard_ring_capacity = cfg.clipboard_ring_capacity;
-            if active.localsend_port != cfg.localsend_port { self.lan_session.lock().take(); }
+            if active.localsend_port != cfg.localsend_port { self.detach_receiver(&mut sync); }
             active.localsend_port = cfg.localsend_port;
             active.clipboard_media_quota_mb = cfg.clipboard_media_quota_mb;
             active.clipboard_media_ttl_days = cfg.clipboard_media_ttl_days;
@@ -1323,8 +1784,8 @@ impl VitralCore {
             }
             if split_changed || correction_changed || fuzzy_changed {
                 let imported = self.imported_lexicon.read();
-                let InputState { engine, retention, .. } = &mut *st;
-                engine.refresh_candidates(&sync.clipboard, &imported, retention)?;
+                st.decode(&sync.clipboard, |engine, clipboard, retention|
+                    engine.refresh_candidates(clipboard, &imported, retention))?;
             }
             Ok(())
         })();
@@ -1369,11 +1830,13 @@ impl VitralCore {
     }
 
     pub fn set_pure_offline(&self, enabled: bool) {
+        let mut sync = self.sync.lock();
         self.offline_guard.set_pure_offline_with(enabled, |was_offline| {
             if !was_offline {
                 self.ai_inline_tasks.cancel_remote();
             }
-            self.lan_session.lock().take();
+            self.detach_receiver(&mut sync);
+            sync.continuum.cancel_on_focus_or_policy("offline");
         });
     }
 
@@ -1419,6 +1882,7 @@ impl VitralCore {
         };
         let lan_enabled = !pure_offline && (lan_peer_count > 0 || self.lan_session.lock().is_some());
         SyncHealthStatus {
+            encryption_security_level: sync::encryption_security_level(sync.clipboard_sync_key.as_deref()),
             pure_offline,
             lan_enabled,
             lan_peer_count,
@@ -1495,6 +1959,120 @@ impl VitralCore {
         self.models.refresh_catalog(url, &self.offline_guard)
     }
 
+    fn persist_memory(&self) -> Result<(), VitralError> {
+        let _writer = self.memory_io.lock();
+        let snapshot = self.input.lock().memory.clone();
+        self.persist("scoped-memory.json", &snapshot)
+    }
+
+    fn persist(&self, name: &str, value: &impl serde::Serialize) -> Result<(), VitralError> {
+        if let Some(dir) = &self.local_dir {
+            local::save(dir, name, value).map_err(|e| VitralError::Io(format!("{name}: {e}")))?;
+        }
+        Ok(())
+    }
+
+    fn invalidate_editor(&self, st: &mut InputState) {
+        st.clear_editor();
+        self.prediction.clear_cache();
+        self.ai_inline_tasks.clear_editor();
+        self.cancel_continuum(&mut self.sync.lock());
+    }
+
+    pub fn editor_context(&self, context: EditorContext) -> Result<u64, VitralError> {
+        let mut st = self.input.lock();
+        let app_changed = context.app_id.as_ref().is_some_and(|app| app != st.app());
+        let new_editor = app_changed || context.editor_id.as_ref().is_some_and(|id| *id != st.editor_id);
+        let changed = new_editor || context.editor_epoch.is_some_and(|epoch| epoch != st.editor_epoch);
+        let field = context.field_kind.unwrap_or(if new_editor {
+            entities::FieldKind::General
+        } else {
+            st.field_kind
+        });
+        let password =
+            field == entities::FieldKind::Password || context.is_password.unwrap_or(!new_editor && st.is_password);
+        let no_learning = context
+            .no_personalized_learning
+            .unwrap_or(!app_changed && st.no_personalized_learning);
+        let remote = context.allow_remote_ai.unwrap_or(new_editor || st.allow_remote_ai);
+        if let Some(app) = context.app_id.as_deref().filter(|_| app_changed) {
+            st.engine
+                .on_app_focus_with_learning_flag(app, password || no_learning)?;
+        }
+        if changed || password != st.is_password || no_learning != st.no_personalized_learning {
+            self.invalidate_editor(&mut st);
+            st.editor_epoch = context.editor_epoch.unwrap_or_else(|| st.editor_epoch.wrapping_add(1));
+        } else if !remote && st.allow_remote_ai {
+            self.ai_inline_tasks.cancel_remote();
+        }
+        if let Some(id) = context.editor_id {
+            st.editor_id = id;
+        } else if app_changed {
+            st.editor_id = st.app().to_owned();
+        }
+        st.field_kind = field;
+        st.is_password = password;
+        st.no_personalized_learning = no_learning;
+        st.allow_remote_ai = remote;
+        st.engine.active_app_no_learning = no_learning || password;
+        if st.privacy(self.is_pure_offline()).can_read_context() {
+            if let Some(before) = context.context_before {
+                if st
+                    .living
+                    .last_committed
+                    .as_ref()
+                    .and_then(|c| c.committed_text.as_deref())
+                    .is_some_and(|text| !before.ends_with(text))
+                {
+                    st.living.last_committed = None;
+                }
+                let start = before.char_indices().rev().nth(199).map_or(0, |(i, _)| i);
+                st.context_before = before[start..].into();
+            }
+            if let Some(after) = context.context_after {
+                st.context_after = after.chars().take(200).collect();
+            }
+        }
+        let InputState {
+            engine,
+            context_before,
+            context_after,
+            ..
+        } = &mut *st;
+        engine.set_editor_surrounding_context(context_before, context_after);
+        st.refresh_memory();
+        Ok(st.editor_epoch)
+    }
+
+    fn apply_commit(&self, st: &mut InputState, pending: PendingCommit) -> (bool, bool) {
+        let policy = st.privacy(self.is_pure_offline());
+        if !st.personal_memory_allowed() || !policy.can_learn() { return (false,false); }
+        if pending.sources.iter().any(|s| s.scope != memory::MemoryScope::Global) {
+            st.engine.reset_commit_context();
+            let changed = st.engine.config.adaptive_learning && st.memory.confirm_sources(
+                &pending.sources, RetentionEngine::now_epoch_ms());
+            if changed { st.refresh_memory(); }
+            return (changed,false);
+        }
+        let before = st.retention.crdt_seq;
+        let imported = self.imported_lexicon.read();
+        let InputState {engine,retention,..} = st;
+        for learning in pending.learning {
+            engine.apply_learning(learning, &imported, retention);
+        }
+        drop(imported);
+        if let Some(snapshot) = pending.snapshot {
+            st.living.last_committed = Some(snapshot);
+        } else if pending.voice_session.is_some() && st.living.active.is_none() {
+            st.snapshot_text(&pending.text, SpanOrigin::Speech);
+        }
+        let app = st.app().to_owned();
+        let memory_changed = st.engine.config.adaptive_learning
+            && st.memory.observe_committed_text(&app, &pending.text, &policy);
+        self.record_profile_commit(st, &pending.text);
+        (memory_changed, before != st.retention.crdt_seq)
+    }
+
     pub fn on_app_focus(&self, app_id: &str) -> Result<AppFocusState, VitralError> {
         self.on_app_focus_with_learning_flag(app_id, false)
     }
@@ -1505,7 +2083,21 @@ impl VitralCore {
         no_personalized_learning: bool,
     ) -> Result<AppFocusState, VitralError> {
         let mut st = self.input.lock();
-        let state = st.engine.on_app_focus_with_learning_flag(app_id, no_personalized_learning)?;
+        let changed = st.engine.active_app_id.as_deref() != Some(app_id);
+        let private = no_personalized_learning || (!changed && st.is_password);
+        let state = st.engine.on_app_focus_with_learning_flag(app_id, private)?;
+        if changed || st.no_personalized_learning != no_personalized_learning {
+            self.invalidate_editor(&mut st);
+            st.editor_epoch = st.editor_epoch.wrapping_add(1);
+            if changed {
+                st.editor_id = app_id.into();
+                st.field_kind = entities::FieldKind::General;
+                st.is_password = false;
+                st.allow_remote_ai = true;
+            }
+        }
+        st.no_personalized_learning = no_personalized_learning;
+        st.refresh_memory();
         self.prediction.cancel();
         Ok(state)
     }
@@ -1517,18 +2109,21 @@ impl VitralCore {
         st.engine.current_page.page_index = 0;
         let sync = self.sync.lock();
         let imported = self.imported_lexicon.read();
-        let InputState {
-            engine, retention, ..
-        } = &mut *st;
-        engine.refresh_candidates(&sync.clipboard, &imported, retention)
+        let mut action = st.decode(&sync.clipboard, |engine, clipboard, retention|
+            engine.refresh_candidates(clipboard, &imported, retention))?;
+        st.update_living(&mut action);
+        Ok(action)
     }
 
     pub fn candidate_state(&self) -> Result<InputAction, VitralError> {
         let mut st = self.input.lock();
+        if !st.palette_input.is_empty() { return Ok(Self::palette_action(&mut st)); }
         let sync = self.sync.lock();
         let imported = self.imported_lexicon.read();
-        let InputState { engine, retention, .. } = &mut *st;
-        engine.refresh_candidates(&sync.clipboard, &imported, retention)
+        let mut action = st.decode(&sync.clipboard, |engine, clipboard, retention|
+            engine.refresh_candidates(clipboard, &imported, retention))?;
+        st.update_living(&mut action);
+        Ok(action)
     }
 
     fn select_quick_paste(&self, engine: &mut EngineState, index: usize) -> Option<InputAction> {
@@ -1557,15 +2152,20 @@ impl VitralCore {
         Some(action)
     }
 
-    fn select_function(engine: &mut EngineState, index: usize) -> Option<InputAction> {
-        let action = engine.current_candidates.get(index)?.function_action?;
-        Some(Self::run_function(engine, action))
+    fn select_function(st: &mut InputState, index: usize) -> Option<InputAction> {
+        let action = st.engine.current_candidates.get(index)?.function_action?;
+        Some(Self::run_function(st, action))
     }
 
-    fn run_function(engine: &mut EngineState, action: shortcuts::ShortcutAction) -> InputAction {
-        engine.clear_composition_state();
-        if action == shortcuts::ShortcutAction::ToggleLanguage { engine.toggle_lang_mode(); }
-        let mut result = engine.empty_action(None);
+    fn run_function(st: &mut InputState, action: shortcuts::ShortcutAction) -> InputAction {
+        use shortcuts::ShortcutAction::*;
+        if !matches!(action, Handwriting | Lookup | RetroactiveFix | ContinuumAssist) {
+            st.engine.clear_composition_state();
+            st.clear_living();
+        }
+        if action == ToggleLanguage { st.engine.toggle_lang_mode(); }
+        let mut result = st.engine.empty_action(None);
+        st.show_living(&mut result);
         result.function_action = Some(action);
         result
     }
@@ -1575,9 +2175,226 @@ impl VitralCore {
         let mut st = self.input.lock();
         let normalized = shortcuts::normalize_key(key).map_err(VitralError::InvalidArgument)?;
         let action = st.engine.config.shortcuts.iter().find(|b| !b.key.is_empty() && b.key == normalized).map(|b| b.action);
-        let result = action.map(|a| Self::run_function(&mut st.engine, a));
+        let result = action.map(|a| Self::run_function(&mut st, a));
         if action == Some(shortcuts::ShortcutAction::ToggleLanguage) { self.save_local("app-languages.json", &st.engine.app_lang_memory); }
         Ok(result)
+    }
+
+    fn palette_query(
+        &self,
+        st: &InputState,
+        input: &str,
+        selection: Option<&str>,
+        clipboard: Option<&str>,
+    ) -> Result<Vec<PaletteCandidate>, VitralError> {
+        st.require_context()?;
+        let mut ctx = palette::PaletteContext {
+            field_kind: st.field_kind,
+            ..Default::default()
+        };
+        if input.starts_with('/') {
+            ctx.selection = selection.map(str::to_owned);
+            ctx.clipboard_text = clipboard.map(str::to_owned);
+            ctx.templates = st
+                .templates
+                .iter()
+                .filter(|tpl| tpl.scope_app.as_deref().is_none_or(|app| app == st.app()))
+                .cloned()
+                .collect();
+            if !st.restricted {
+                let sync = self.sync.lock();
+                if ctx.clipboard_text.is_none() {
+                    ctx.clipboard_text = sync
+                        .clipboard
+                        .current()
+                        .current_copy
+                        .as_ref()
+                        .map(|c| c.content.clone());
+                }
+                if input.starts_with("/clip") || input.starts_with("/ocr") {
+                    ctx.clipboard_items = sync
+                        .clipboard
+                        .export_ring()
+                        .into_iter()
+                        .map(|e| (e.id, e.content, e.media.and_then(|m| m.ocr_text)))
+                        .collect();
+                }
+                drop(sync);
+                if let Some(query) = input.strip_prefix("/mem") {
+                    ctx.memory_items = st
+                        .memory
+                        .search_facts_and_terms(query.trim(), st.app(), None, RetentionEngine::now_epoch_ms())
+                        .into_iter()
+                        .map(|s| (s, "记忆".into(), query.trim().into()))
+                        .collect();
+                }
+            }
+        }
+        let mut candidates = palette::query_palette(input, &ctx);
+        for candidate in &mut candidates {
+            candidate.id = (candidate.id & ((1 << 53) - 1)).max(1);
+        }
+        Ok(candidates)
+    }
+
+    fn palette_action(st: &mut InputState) -> InputAction {
+        let mut action = st.engine.empty_action(None);
+        action.preedit.text.clone_from(&st.palette_input);
+        action.preedit.cursor_utf8 = st.palette_input.len();
+        action.candidates = st
+            .palette_candidates
+            .iter()
+            .enumerate()
+            .map(|(index, c)| eng::CandidateItem {
+                index,
+                text: c.label.clone(),
+                comment: c.badge.clone(),
+                effect: Some(c.effect.clone()),
+                candidate_id: c.id,
+                snapshot_revision: st.palette_revision,
+                ..Default::default()
+            })
+            .collect();
+        action
+    }
+
+    fn refresh_palette(&self, st: &mut InputState) -> Result<InputAction, VitralError> {
+        st.palette_candidates = self.palette_query(st, &st.palette_input, None, None)?;
+        st.palette_revision = st.palette_revision.wrapping_add(1);
+        Ok(Self::palette_action(st))
+    }
+
+    fn execute_effect(&self, st: &mut InputState, effect: CandidateEffect) -> Result<InputAction, VitralError> {
+        st.require_context()?;
+        st.palette_input.clear();
+        st.palette_candidates.clear();
+        let clipboard = matches!(
+            effect,
+            CandidateEffect::CommitText { from_clipboard: true, .. }
+                | CandidateEffect::InsertTemplate { from_clipboard: true, .. }
+                | CandidateEffect::InsertEntity { .. }
+        );
+        let (text, delta) = match effect {
+            CandidateEffect::CommitText { text, cursor_delta, .. }
+            | CandidateEffect::InsertTemplate {
+                rendered: text,
+                cursor_delta,
+                ..
+            } => (text, cursor_delta),
+            CandidateEffect::EvalResult { text, .. } | CandidateEffect::InsertEntity { text, .. } => (text, 0),
+            CandidateEffect::RunShortcut { action } => return Ok(Self::run_function(st, action)),
+            CandidateEffect::OpenContinuum { .. } => {
+                return Ok(Self::run_function(st, shortcuts::ShortcutAction::ContinuumAssist))
+            }
+            CandidateEffect::CompleteCommand { command } => {
+                st.palette_input = command;
+                return self.refresh_palette(st);
+            }
+            CandidateEffect::InsertHole { hint } => {
+                st.freeze_preedit()?;
+                st.living.insert_hole(hint);
+                let mut action = st.engine.empty_action(None);
+                st.show_living(&mut action);
+                return Ok(action);
+            }
+            CandidateEffect::AiTransform { .. } | CandidateEffect::PatchSpan { .. } => {
+                // The host must obtain confirmation for a transform or replacement.
+                let mut action = st.engine.empty_action(None);
+                action.candidates = vec![eng::CandidateItem {
+                    effect: Some(effect),
+                    ..Default::default()
+                }];
+                return Ok(action);
+            }
+        };
+        let mut action = st.engine.commit_action(Some(text), false);
+        action.cursor_delta = delta;
+        if clipboard {
+            action.clipboard_commit = true;
+            st.engine.reset_commit_context();
+            st.engine.last_committed_char = None;
+            st.clear_living();
+            self.prediction.clear_cache();
+        } else {
+            st.update_living(&mut action);
+        }
+        Ok(action)
+    }
+
+    fn palette_key(
+        &self,
+        st: &mut InputState,
+        key: u32,
+        literal: Option<char>,
+    ) -> Result<InputAction, VitralError> {
+        if literal.is_none() {
+            match key {
+                0x1b | 0xff1b => {
+                    st.palette_input.clear();
+                    st.palette_candidates.clear();
+                    return Ok(st.engine.empty_action(None));
+                }
+                0x08 | 0xff08 => {
+                    st.palette_input.pop();
+                }
+                32 if st.palette_input.starts_with('/') && st.palette_input.contains(' ') => {
+                    st.palette_input.push(' ');
+                }
+                13 | 0xff0d | 32 if !st.palette_candidates.is_empty() => {
+                    let effect = st.palette_candidates[0].effect.clone();
+                    return self.execute_effect(st, effect);
+                }
+                13 | 0xff0d => {
+                    let raw = std::mem::take(&mut st.palette_input);
+                    return Ok(st.engine.commit_action(Some(raw), false));
+                }
+                0x20..=0x7e => st.palette_input.push(key as u8 as char),
+                _ => return Ok(Self::palette_action(st)),
+            }
+        } else if let Some(ch) = literal {
+            st.palette_input.push(ch);
+        }
+        self.refresh_palette(st)
+    }
+
+    pub fn process_text_char(
+        &self,
+        ch: char,
+        modifiers: u32,
+        swipe: SwipeDir,
+    ) -> Result<InputAction, VitralError> {
+        let literal = (!ch.is_ascii() || ch.is_ascii_digit()).then_some(ch);
+        self.process_input(ch as u32, modifiers, swipe, TouchKeyHint::default(), literal)
+    }
+
+    pub fn process_batch_syllables(&self, syllables: &[String]) -> Result<InputAction, VitralError> {
+        let normalized: Vec<_> = syllables.iter().map(|s| imp::xiaohe::normalize_syllable(s)).collect();
+        if normalized.is_empty()
+            || normalized
+                .iter()
+                .any(|s| !imp::xiaohe::canonical_syllable_set().contains(s.as_str()))
+        {
+            return Err(VitralError::InvalidArgument("无效的拼音音节".into()));
+        }
+        let mut st = self.input.lock();
+        if st.engine.lang_mode != eng::LangMode::Zh || !st.palette_input.is_empty() {
+            return Err(VitralError::InvalidArgument("当前状态不能输入音节".into()));
+        }
+        let raw = match st.engine.schema {
+            SchemaKind::DoublePinyinFlypy => imp::xiaohe::pinyin_phrase_to_xiaohe(&normalized.join(" ")),
+            SchemaKind::RimeIce => normalized.join("'"),
+        };
+        let sync = self.sync.lock();
+        let imported = self.imported_lexicon.read();
+        let mut action = st.decode(&sync.clipboard, |engine, clipboard, retention| {
+            let mut action = engine.empty_action(None);
+            for ch in raw.chars() {
+                action = engine.process_key(ch as u32, 0, SwipeDir::None, clipboard, &imported, retention)?;
+            }
+            Ok(action)
+        })?;
+        st.update_living(&mut action);
+        Ok(action)
     }
 
     pub fn process_key(
@@ -1596,10 +2413,65 @@ impl VitralCore {
         swipe_dir: SwipeDir,
         hint: TouchKeyHint,
     ) -> Result<InputAction, VitralError> {
-        let (act, sync_now, raw_commit) = {
+        self.process_input(keycode, modifiers, swipe_dir, hint, None)
+    }
+
+    fn process_input(
+        &self,
+        keycode: u32,
+        modifiers: u32,
+        swipe_dir: SwipeDir,
+        hint: TouchKeyHint,
+        literal: Option<char>,
+    ) -> Result<InputAction, VitralError> {
+        let (act, sync_now) = {
             let mut st = self.input.lock();
+            let unmodified = modifiers == 0 && swipe_dir == SwipeDir::None && literal.is_none();
+            if unmodified && matches!(keycode, 27 | 0xff1b) {
+                st.clear_living();
+            }
+            let policy = st.privacy(self.is_pure_offline());
+            if st
+                .memory_expiry
+                .is_some_and(|end| end <= RetentionEngine::now_epoch_ms())
+            {
+                st.refresh_memory();
+            }
+            if !st.palette_input.is_empty()
+                || (unmodified
+                    && matches!(keycode, 47 | 61)
+                    && st.engine.lang_mode == eng::LangMode::Zh
+                    && st.engine.raw_input.is_empty()
+                    && st.living.active.is_none()
+                    && policy.can_read_context())
+            {
+                return self.palette_key(&mut st, keycode, literal);
+            }
+            if unmodified && st.engine.raw_input.is_empty() && st.living.active.is_some() {
+                if matches!(keycode, 13 | 0xff0d | 32) {
+                    let text = st
+                        .living
+                        .commit_snapshot(RetentionEngine::now_epoch_ms())
+                        .map_err(VitralError::InvalidArgument)?
+                        .render_surface();
+                    let mut action = st.engine.commit_action(Some(text), false);
+                    st.stage_action(&mut action);
+                    return Ok(action);
+                }
+                if matches!(keycode, 8 | 0xff08) {
+                    let active = st.living.active.as_mut().unwrap();
+                    active.spans.pop();
+                    active.revision += 1;
+                    if active.spans.is_empty() {
+                        st.living.active = None;
+                    }
+                    let mut action = st.engine.empty_action(None);
+                    st.show_living(&mut action);
+                    return Ok(action);
+                }
+            }
             let before_seq = st.retention.crdt_seq;
-            if st.engine.config.platform == "android" && modifiers == 0 && swipe_dir == SwipeDir::None {
+            if st.engine.config.platform == "android" && unmodified && policy.can_read_context() {
                 if matches!(keycode, 0x08 | 0xff08) && st.engine.raw_input.is_empty() {
                     let visible = self.sync.lock().clipboard.visible_quick_paste().is_some();
                     if visible {
@@ -1613,7 +2485,13 @@ impl VitralCore {
                                 None
                             }
                         };
-                        self.save_clipboard(&mut io, ClipboardWrites { current, ..Default::default() });
+                        self.save_clipboard(
+                            &mut io,
+                            ClipboardWrites {
+                                current,
+                                ..Default::default()
+                            },
+                        );
                         drop(io);
                         let InputState { engine, retention, .. } = &mut *st;
                         let sync_st = self.sync.lock();
@@ -1624,144 +2502,232 @@ impl VitralCore {
                     self.sync.lock().clipboard.hide_for_input();
                 }
             }
-            let unmodified = modifiers == 0 && swipe_dir == SwipeDir::None;
-            let raw_commit = unmodified && matches!(keycode, 0x0d | 0xff0d)
-                && !st.engine.raw_input.is_empty();
+            let raw_commit = unmodified && matches!(keycode, 0x0d | 0xff0d) && !st.engine.raw_input.is_empty();
             if unmodified && !st.engine.is_filter_tone_key(keycode) {
                 let index = match keycode {
                     0x20 if st.engine.lang_mode == eng::LangMode::Zh => Some(0),
-                    0x31..=0x35 if st.engine.lang_mode == eng::LangMode::Zh && !st.engine.raw_input.is_empty() => Some((keycode - 0x31) as usize),
+                    0x31..=0x35 if st.engine.lang_mode == eng::LangMode::Zh && !st.engine.raw_input.is_empty() => {
+                        Some((keycode - 0x31) as usize)
+                    }
                     _ => None,
                 };
-                if let Some(action) = index.and_then(|i| Self::select_function(&mut st.engine, i)) {
+                if let Some(action) = index.and_then(|i| Self::select_function(&mut st, i)) {
                     return Ok(action);
                 }
             }
-            let InputState {
-                ref mut engine,
-                ref mut retention,
-                ..
-            } = *st;
             let mut sync_st = self.sync.lock();
-            let act = if raw_commit {
-                let passthrough = engine.is_passthrough_active();
-                let raw = engine.raw_commit_text();
-                engine.settle_undo_regret(None, retention);
-                engine.clear_composition_state();
-                engine.commit_action(Some(raw), !passthrough)
-            } else {
-                let imported = self.imported_lexicon.read();
-                engine.process_touch_key(keycode, modifiers, swipe_dir, hint, &sync_st.clipboard, &imported, retention)?
-            };
-            let changed = retention.crdt_seq != before_seq || modifiers & eng::MOD_LANG_TOGGLE != 0;
-            let background_sync = engine.config.background_sync;
+            let mut act = st.decode(&sync_st.clipboard, |engine, clipboard, retention| {
+                if let Some(ch) = literal {
+                    let imported = self.imported_lexicon.read();
+                    engine.process_text_char(ch, modifiers, swipe_dir, clipboard, &imported, retention)
+                } else if raw_commit {
+                    let passthrough = engine.is_passthrough_active();
+                    let raw = engine.raw_commit_text();
+                    if policy.can_learn() && engine.config.adaptive_learning {
+                        engine.learn_casing(retention);
+                    }
+                    engine.settle_undo_regret(None, retention);
+                    engine.clear_composition_state();
+                    Ok(engine.commit_action(Some(raw), !passthrough))
+                } else {
+                    let imported = self.imported_lexicon.read();
+                    engine.process_touch_key(keycode, modifiers, swipe_dir, hint, clipboard, &imported, retention)
+                }
+            })?;
+            let changed = st.retention.crdt_seq != before_seq || modifiers & eng::MOD_LANG_TOGGLE != 0;
+            let background_sync = st.engine.config.background_sync;
             if changed && background_sync {
                 self.mark_tier1_dirty(&mut sync_st, true);
             }
-            if let Some(text) = act.commit_text.as_deref().filter(|_| !raw_commit && !act.clipboard_commit) {
-                self.record_profile_commit(&mut st, text);
-            }
-            (act, changed && !background_sync, raw_commit)
+            st.update_living(&mut act);
+            (act, changed && !background_sync)
         };
         self.schedule_neural_rerank();
         if sync_now {
             self.sync_tier1_best_effort(Tier1Sync::Changed);
-        }
-        if act.commit_text.is_some() && !raw_commit && !act.clipboard_commit {
-            self.schedule_semantic_context();
         }
         Ok(act)
     }
 
     pub fn set_preedit_cursor(&self, cursor_utf8: usize) -> Result<InputAction, VitralError> {
         let mut st = self.input.lock();
-        let InputState { engine, retention, .. } = &mut *st;
         let sync = self.sync.lock();
         let imported = self.imported_lexicon.read();
-        engine.set_preedit_cursor(cursor_utf8, &sync.clipboard, &imported, retention)
+        let mut action = st.decode(&sync.clipboard, |engine, clipboard, retention|
+            engine.set_preedit_cursor(cursor_utf8, clipboard, &imported, retention))?;
+        st.update_living(&mut action);
+        Ok(action)
     }
 
     pub fn reset_commit_context(&self) {
-        self.input.lock().engine.reset_commit_context();
+        let mut st = self.input.lock();
+        st.engine.reset_commit_context();
+        st.engine.lookup_hints.clear();
+        st.engine.clear_pending_phrase();
+        st.pending_commits.clear();
+        st.cancel_voice();
+        self.ai_inline_tasks.clear_editor();
+        st.living.last_committed = None;
+        st.context_before.clear();
+        st.context_after.clear();
     }
 
     pub fn notify_deleted_chars(&self, count: usize) {
-        self.input.lock().engine.notify_deleted_chars(count);
+        let mut st = self.input.lock();
+        st.engine.notify_deleted_chars(count);
+        if count > 0 {
+            st.living.last_committed = None;
+            let keep = st.context_before.char_indices().rev().nth(count - 1).map_or(0, |(i, _)| i);
+            st.context_before.truncate(keep);
+        }
+    }
+
+    #[cfg(test)]
+    fn acknowledge(&self, action: InputAction) -> InputAction {
+        if action.commit_text.is_some() && !action.clipboard_commit {
+            let result = commands::execute(self, "commit-receipt", &serde_json::json!({
+                "commit_id":action.commit_id.expect("dispatched commit"),
+                "composition_revision":action.composition_revision,
+                "is_partial":action.is_partial,"status":"Applied","text":action.commit_text,
+            })).unwrap();
+            assert_eq!(result["accepted"],true);
+        }
+        action
     }
 
     pub fn select_candidate(&self, index: usize) -> Result<InputAction, VitralError> {
+        self.select_candidate_checked(index, None, None)
+    }
+
+    pub fn select_candidate_checked(&self, index: usize, revision: Option<u64>, id: Option<u64>) -> Result<InputAction, VitralError> {
         let (act, sync_now) = {
             let mut st = self.input.lock();
-            if let Some(action) = Self::select_function(&mut st.engine, index).or_else(|| self.select_quick_paste(&mut st.engine, index)) {
+            if !st.palette_input.is_empty() {
+                let candidate = st.palette_candidates.get(index)
+                    .filter(|c| revision.is_none_or(|r| r == st.palette_revision) && id.is_none_or(|i| i == c.id))
+                    .ok_or_else(|| VitralError::InvalidArgument("候选已更新".into()))?;
+                let effect = candidate.effect.clone();
+                return self.execute_effect(&mut st, effect);
+            }
+            st.engine.select_candidate_checked(index, revision, id)?;
+            if let Some(action) = Self::select_function(&mut st, index).or_else(|| self.select_quick_paste(&mut st.engine, index)) {
+                if action.clipboard_commit { st.clear_living(); }
                 return Ok(action);
             }
             let before_seq = st.retention.crdt_seq;
             let mut sync_st = self.sync.lock();
             let imported = self.imported_lexicon.read();
-            let InputState {
-                ref mut engine,
-                ref mut retention,
-                ..
-            } = *st;
-            let action = engine.select_candidate_action(
-                index,
-                &sync_st.clipboard,
-                &imported,
-                retention,
-            )?;
-            let changed = retention.crdt_seq != before_seq;
-            let background_sync = engine.config.background_sync;
+            let mut action = st.decode(&sync_st.clipboard, |engine, clipboard, retention|
+                engine.select_candidate_action(index, clipboard, &imported, retention))?;
+            let changed = st.retention.crdt_seq != before_seq;
+            let background_sync = st.engine.config.background_sync;
             if changed && background_sync {
                 self.mark_tier1_dirty(&mut sync_st, true);
             }
-            if let Some(text) = action.commit_text.as_deref().filter(|_| !action.clipboard_commit) {
-                self.record_profile_commit(&mut st, text);
-            }
+            st.update_living(&mut action);
             (action, changed && !background_sync)
         };
         self.schedule_neural_rerank();
         if sync_now {
             self.sync_tier1_best_effort(Tier1Sync::Changed);
         }
-        if act.commit_text.is_some() && !act.clipboard_commit {
-            self.schedule_semantic_context();
-        }
         Ok(act)
     }
 
     pub fn pin_candidate(&self, index: usize) -> Result<InputAction, VitralError> {
-        let act = {
+        let (act, sync_global, persist_memory) = {
             let mut st = self.input.lock();
+            if !st.palette_input.is_empty() { return Ok(Self::palette_action(&mut st)); }
+            st.require_context()?;
             if st.engine.current_candidates.get(index).is_some_and(|c| c.quick_paste_id.is_some() || c.function_action.is_some()) {
                 return Ok(st.engine.empty_action(None));
             }
-            let InputState {
-                ref mut engine,
-                ref mut retention,
-                ..
-            } = *st;
-            engine.pin_candidate_in_state(index, retention)?;
-            engine.empty_action(None)
+            let non_global_sources: Vec<_> = st
+                .engine
+                .current_candidates
+                .get(index)
+                .map(|c| {
+                    c.scoped_sources
+                        .iter()
+                        .filter(|s| s.scope != memory::MemoryScope::Global)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !non_global_sources.is_empty() {
+                let now = RetentionEngine::now_epoch_ms();
+                let mut changed = false;
+                for source in &non_global_sources {
+                    changed |= st.memory.lock_term(&source.id, now);
+                }
+                if changed {
+                    st.refresh_memory();
+                }
+                (st.engine.empty_action(None), false, changed)
+            } else {
+                let InputState {
+                    ref mut engine,
+                    ref mut retention,
+                    ..
+                } = *st;
+                engine.pin_candidate_in_state(index, retention)?;
+                (engine.empty_action(None), true, false)
+            }
         };
-        self.sync_tier1_best_effort(Tier1Sync::Changed);
+        if persist_memory {
+            let _ = self.persist_memory();
+        }
+        if sync_global {
+            self.sync_tier1_best_effort(Tier1Sync::Changed);
+        }
         Ok(act)
     }
 
     pub fn erase_candidate(&self, index: usize) -> Result<InputAction, VitralError> {
-        let act = {
+        let (act, sync_global, persist_memory) = {
             let mut st = self.input.lock();
+            if !st.palette_input.is_empty() { return Ok(Self::palette_action(&mut st)); }
+            st.require_context()?;
             if st.engine.current_candidates.get(index).is_some_and(|c| c.quick_paste_id.is_some() || c.function_action.is_some()) {
                 return Ok(st.engine.empty_action(None));
             }
-            let InputState {
-                ref mut engine,
-                ref mut retention,
-                ..
-            } = *st;
-            engine.erase_candidate_in_state(index, retention)?;
-            engine.empty_action(None)
+            let non_global_sources: Vec<_> = st
+                .engine
+                .current_candidates
+                .get(index)
+                .map(|c| {
+                    c.scoped_sources
+                        .iter()
+                        .filter(|s| s.scope != memory::MemoryScope::Global)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !non_global_sources.is_empty() {
+                let mut changed = false;
+                for source in &non_global_sources {
+                    changed |= st.memory.delete_term(&source.id);
+                }
+                if changed {
+                    st.refresh_memory();
+                }
+                (st.engine.empty_action(None), false, changed)
+            } else {
+                let InputState {
+                    ref mut engine,
+                    ref mut retention,
+                    ..
+                } = *st;
+                engine.erase_candidate_in_state(index, retention)?;
+                (engine.empty_action(None), true, false)
+            }
         };
-        self.sync_tier1_best_effort(Tier1Sync::Changed);
+        if persist_memory {
+            let _ = self.persist_memory();
+        }
+        if sync_global {
+            self.sync_tier1_best_effort(Tier1Sync::Changed);
+        }
         Ok(act)
     }
 
@@ -1786,6 +2752,7 @@ impl VitralCore {
         }
         let gram = st.engine.model_paths.grammar.as_ref().and_then(|p| crate::eng::gram::RimeGramDb::open_cached(p).ok());
         let imported = self.imported_lexicon.read();
+        let isolated = (!st.personal_memory_allowed()).then(RetentionEngine::default);
         let InputState {
             ref mut hw,
             ref retention,
@@ -1794,7 +2761,7 @@ impl VitralCore {
         let ctx = HwDecodeContext {
             imported: &imported,
             gram: gram.as_deref(),
-            retention,
+            retention: isolated.as_ref().unwrap_or(retention),
             tier3: None,
             offline_guard: Some(&self.offline_guard),
         };
@@ -1802,94 +2769,162 @@ impl VitralCore {
     }
 
     pub fn hw_end(&self) -> Result<HandwritingPayload, VitralError> {
-        let (payload, revision, refine, app_id, private) = {
-            let mut st = self.input.lock();
-            if st.hw.active_mode.is_none() {
-                return Err(VitralError::NotInitialized);
-            }
-            if st.engine.model_paths.handwriting.is_none() {
-                return Err(VitralError::ModelUnavailable(
-                    "尚未下载或已禁用离线手写识别模型，请在模型中心下载并启用".into(),
-                ));
-            }
-            let gram = st.engine.model_paths.grammar.as_ref().and_then(|p| crate::eng::gram::RimeGramDb::open_cached(p).ok());
-            let imported = self.imported_lexicon.read();
-            let private = st.engine.is_active_privacy_app();
-            let app_id = st.engine.active_app_id.clone();
-            let refine = st.engine.config.ai_tier3_enabled && !private;
-            let InputState { hw, retention, .. } = &mut *st;
-            let ctx = HwDecodeContext {imported:&imported,gram:gram.as_deref(),retention,tier3:None,offline_guard:Some(&self.offline_guard)};
-            let payload = hw.end_with_context(&ctx)?;
-            let revision = hw.revision;
-            let refine = refine && !hw.confirmed_since_edit;
-            if let HandwritingPayload::Mode1(result) = &payload {
-                st.engine.lookup_hints.clone_from(&result.candidates);
-            }
-            (payload, revision, refine, app_id, private)
+        let mut st = self.input.lock();
+        if st.hw.active_mode.is_none() {
+            return Err(VitralError::NotInitialized);
+        }
+        if st.engine.model_paths.handwriting.is_none() {
+            return Err(VitralError::ModelUnavailable(
+                "尚未下载或已禁用离线手写识别模型，请在模型中心下载并启用".into(),
+            ));
+        }
+        let gram = st
+            .engine
+            .model_paths
+            .grammar
+            .as_ref()
+            .and_then(|p| eng::gram::RimeGramDb::open_cached(p).ok());
+        let imported = self.imported_lexicon.read();
+        let learn = st.personal_memory_allowed();
+        let mut isolated = (!learn).then(RetentionEngine::default);
+        let InputState {
+            hw, engine, retention, ..
+        } = &mut *st;
+        let ctx = HwDecodeContext {
+            imported: &imported,
+            gram: gram.as_deref(),
+            retention: isolated.as_ref().unwrap_or(retention),
+            tier3: None,
+            offline_guard: Some(&self.offline_guard),
         };
-        let HandwritingPayload::Mode2(local) = &payload else { return Ok(payload) };
-        let mut choices = Vec::new();
-        let local_llm = self.input.lock().engine.model_paths.local_llm.clone();
-        let ai = Arc::clone(&self.ai.read());
-        let local_model = local_llm.as_ref().filter(|model| ai.uses_local(&self.offline_guard, Some(model)));
-        let local_refine = local_model.is_some();
-        if refine {
-            let pure_offline = self.is_pure_offline();
-            for slot in local.slots.iter().filter(|s| !s.locked_by_entropy && !s.manually_locked && s.top8.len() > 1) {
-                if pure_offline && !local_refine {
-                    self.privacy_audit.record("handwriting_refine", "blocked_offline", true);
-                    break;
+        let payload = hw.end_with_context(&ctx)?;
+        if let HandwritingPayload::Mode1(result) = &payload {
+            if learn { engine.lookup_hints.clone_from(&result.candidates); }
+            return Ok(payload);
+        }
+        // Legacy hw-end confirms the local lattice exactly once.
+        if !hw.confirmed_since_edit {
+            if let Some(text) = Self::confirm_handwriting(hw, engine, isolated.as_mut().unwrap_or(retention), &imported, learn).filter(|_| learn) {
+                self.record_profile_commit(&mut st, &text);
+                drop(imported);
+                drop(st);
+                self.schedule_semantic_context();
+                self.sync_tier1_best_effort(Tier1Sync::Changed);
+            }
+        }
+        Ok(payload)
+    }
+
+    pub(crate) fn hw_end_deferred(&self) -> Result<(HandwritingPayload, Option<u64>), VitralError> {
+        let mut st = self.input.lock();
+        if st.hw.active_mode.is_none() {
+            return Err(VitralError::NotInitialized);
+        }
+        if st.engine.model_paths.handwriting.is_none() {
+            return Err(VitralError::ModelUnavailable(
+                "尚未下载或已禁用离线手写识别模型，请在模型中心下载并启用".into(),
+            ));
+        }
+        let gram = st
+            .engine
+            .model_paths
+            .grammar
+            .as_ref()
+            .and_then(|p| eng::gram::RimeGramDb::open_cached(p).ok());
+        let learn = st.personal_memory_allowed();
+        let imported = self.imported_lexicon.read();
+        let InputState {
+            hw,
+            engine,
+            retention,
+            ..
+        } = &mut *st;
+        let mut isolated = (!learn).then(RetentionEngine::default);
+        let ctx = HwDecodeContext {
+            imported: &imported,
+            gram: gram.as_deref(),
+            retention: isolated.as_ref().unwrap_or(retention),
+            tier3: None,
+            offline_guard: Some(&self.offline_guard),
+        };
+        let payload = hw.end_with_context(&ctx)?;
+        if let HandwritingPayload::Mode1(result) = &payload {
+            if learn { engine.lookup_hints.clone_from(&result.candidates); }
+            return Ok((payload, None));
+        }
+        let mut commit_id = None;
+        if !hw.confirmed_since_edit {
+            if let Some(text) = Self::confirm_handwriting(hw, engine, isolated.as_mut().unwrap_or(retention), &imported, false) {
+                drop(imported);
+                if learn {
+                    let stamp = st.stage_commit(&text, false, None, None, vec![]);
+                    commit_id = Some(stamp.commit_id);
                 }
-                let options:Vec<_> = slot.top8.iter().map(|c| c.ch.as_str()).collect();
+            }
+        }
+        Ok((payload, commit_id))
+    }
+
+    pub fn hw_disambiguate_async(&self) -> Result<bool, VitralError> {
+        let mut st = self.input.lock();
+        if !st.personal_memory_allowed() { return Ok(false); }
+        let revision = st.hw.revision;
+        if !st.engine.config.ai_tier3_enabled || st.hw.confirmed_since_edit || st.hw_refining == Some(revision) {
+            return Ok(false);
+        }
+        let HandwritingPayload::Mode2(local) = st.hw.snapshot()? else {
+            return Ok(false);
+        };
+        let ai = Arc::clone(&self.ai.read());
+        let guard = self.offline_guard.clone();
+        let model = st
+            .engine
+            .model_paths
+            .local_llm
+            .clone()
+            .filter(|m| ai.uses_local(&guard, Some(m)));
+        if model.is_none()
+            && (!st.privacy(self.is_pure_offline()).can_call_remote_ai() || !ai.has_remote_endpoint())
+        {
+            return Ok(false);
+        }
+        let input = Arc::downgrade(&self.input);
+        let audit = self.privacy_audit.clone();
+        std::thread::Builder::new().name("vitral-hw-refine".into()).spawn(move || {
+            let mut choices = Vec::new();
+            for slot in local.slots.iter().filter(|s| !s.locked_by_entropy && !s.manually_locked && s.top8.len() > 1) {
+                let Some(input) = input.upgrade() else { return };
+                let valid = |st: &InputState| st.personal_memory_allowed() && st.hw.revision == revision && !st.hw.confirmed_since_edit
+                    && st.hw_refining == Some(revision) && st.engine.config.ai_tier3_enabled
+                    && (model.is_some() || st.privacy(guard.is_pure_offline()).can_call_remote_ai());
+                if !valid(&input.lock()) { break; }
+                let options: Vec<_> = slot.top8.iter().map(|c| c.ch.as_str()).collect();
                 let prompt = "Choose one character from these handwriting candidates. Return JSON with slot_index equal to its zero-based array index. Preserve the local choice if uncertain.";
                 let question = serde_json::json!({"candidates":options,"local_choice":slot.ch,"text":local.composing_text,"position":slot.slot_idx});
-                let activity = self.privacy_audit.record(
-                    "handwriting_refine", if local_refine { "local" } else { "remote" }, self.is_pure_offline(),
-                );
-                let chat = AiChat { guard: &self.offline_guard, local_model, activity: Some(&activity) };
+                let activity = audit.record("handwriting_refine", if model.is_some() { "local" } else { "remote" }, guard.is_pure_offline());
+                let chat = AiChat { guard: &guard, local_model: model.as_ref(), activity: Some(&activity) };
                 let choice = ai.chat_with_route(chat, prompt, &question.to_string()).ok()
                     .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
                     .and_then(|v| v["slot_index"].as_u64())
                     .and_then(|i| usize::try_from(i).ok())
                     .and_then(|i| options.get(i).copied());
-                if let Some(ch) = choice {choices.push((slot.slot_idx,ch.to_owned()));}
+                if let Some(ch) = choice { choices.push((slot.slot_idx, ch.to_owned())); }
             }
-        }
-        let (payload, confirmed) = {
-            let mut st = self.input.lock();
-            let imported = self.imported_lexicon.read();
-            let InputState {
-                hw,
-                engine,
-                retention,
-                ..
-            } = &mut *st;
-            if hw.revision != revision {
-                return Err(VitralError::InvalidArgument(
-                    "handwriting changed during recognition".into(),
-                ));
-            }
-            if !hw.confirmed_since_edit && (!self.is_pure_offline() || local_refine) {
-                for (i,ch) in choices {
-                    let slot=&mut hw.last_slots[i];
+            let Some(input) = input.upgrade() else { return };
+            let mut st = input.lock();
+            if st.hw_refining != Some(revision) { return; }
+            st.hw_refining = None;
+            if !st.personal_memory_allowed() || st.hw.revision != revision || st.hw.confirmed_since_edit || !st.engine.config.ai_tier3_enabled
+                || (model.is_none() && !st.privacy(guard.is_pure_offline()).can_call_remote_ai()) { return; }
+            for (index, ch) in choices {
+                if let Some(slot) = st.hw.last_slots.get_mut(index).filter(|s| !s.manually_locked && !s.locked_by_entropy) {
                     slot.changed_retroactively |= slot.ch != ch;
-                    slot.ch=ch;
+                    slot.ch = ch;
                 }
             }
-            let snapshot = hw.snapshot()?;
-            let newly_confirmed = !hw.confirmed_since_edit;
-            let learn = !private && app_id == engine.active_app_id;
-            let committed = Self::confirm_handwriting(hw, engine, retention, &imported, learn);
-            if let Some(text) = committed.as_deref().filter(|_| newly_confirmed && learn) {
-                self.record_profile_commit(&mut st, text);
-            }
-            (snapshot, newly_confirmed && committed.is_some())
-        };
-        if confirmed {
-            self.schedule_semantic_context();
-            self.sync_tier1_best_effort(Tier1Sync::Changed);
-        }
-        Ok(payload)
+        }).map_err(|e| VitralError::Internal(e.to_string()))?;
+        st.hw_refining = Some(revision);
+        Ok(true)
     }
 
     pub fn hw_clear(&self) {
@@ -1947,8 +2982,15 @@ impl VitralCore {
     }
 
     pub fn hw_confirm(&self) -> Result<String, VitralError> {
-        let committed = {
+        let (committed, _) = self.hw_confirm_with_defer(false)?;
+        Ok(committed)
+    }
+
+    pub(crate) fn hw_confirm_with_defer(&self, defer_learning: bool) -> Result<(String, Option<u64>), VitralError> {
+        let (committed, commit_id) = {
             let mut st = self.input.lock();
+            let newly_confirmed = !st.hw.confirmed_since_edit;
+            let learn = st.personal_memory_allowed();
             let imported = self.imported_lexicon.read();
             let InputState {
                 hw,
@@ -1956,14 +2998,35 @@ impl VitralCore {
                 retention,
                 ..
             } = &mut *st;
-            let committed = Self::confirm_handwriting(hw, engine, retention, &imported, true)
-                .ok_or_else(|| VitralError::NotFound("no handwriting result to confirm".into()))?;
-            self.record_profile_commit(&mut st, &committed);
-            committed
+            let mut isolated = (!learn || defer_learning).then(RetentionEngine::default);
+            let committed = Self::confirm_handwriting(
+                hw,
+                engine,
+                isolated.as_mut().unwrap_or(retention),
+                &imported,
+                learn && !defer_learning,
+            )
+            .ok_or_else(|| VitralError::NotFound("no handwriting result to confirm".into()))?;
+            drop(imported);
+            let mut cid = None;
+            if newly_confirmed && learn {
+                if defer_learning {
+                    let stamp = st.stage_commit(&committed, false, None, None, vec![]);
+                    cid = Some(stamp.commit_id);
+                } else {
+                    self.record_profile_commit(&mut st, &committed);
+                    self.mark_tier1_dirty(&mut self.sync.lock(), true);
+                }
+            }
+            if learn && !defer_learning && st.living.active.is_none() {
+                st.snapshot_text(&committed, SpanOrigin::Handwriting);
+            }
+            (committed, cid)
         };
-        self.schedule_semantic_context();
-        self.sync_tier1_best_effort(Tier1Sync::Changed);
-        Ok(committed)
+        if !defer_learning {
+            self.schedule_semantic_context();
+        }
+        Ok((committed, commit_id))
     }
 
     pub fn import_lexicon(
@@ -1971,7 +3034,7 @@ impl VitralCore {
         path: &Path,
         format_hint: LexiconFormat,
     ) -> Result<ImportReport, VitralError> {
-        let (data_dir, koofr_endpoint, koofr_username, koofr_password, koofr_root) = {
+        let (data_dir, koofr_endpoint, koofr_username, koofr_password, koofr_root, sync_key) = {
             let st = self.input.lock();
             let cfg = &st.engine.config;
             (
@@ -1980,6 +3043,7 @@ impl VitralCore {
                 cfg.koofr_username.clone(),
                 cfg.koofr_password.clone(),
                 cfg.koofr_root.clone(),
+                cfg.sync_key.clone(),
             )
         };
         let corpus = {
@@ -1991,7 +3055,7 @@ impl VitralCore {
             let mut index = self.imported_lexicon.write();
             index.inject_hotwords(&compiled.entries);
         }
-        let rep = finalize_compiled_lexicon_sync(
+        let rep = finalize_compiled_lexicon_sync_with_key(
             compiled,
             Some(SyncContext {
                 guard: &self.offline_guard,
@@ -2001,6 +3065,7 @@ impl VitralCore {
                 koofr_password: koofr_password.as_deref(),
                 koofr_root: koofr_root.as_deref(),
             }),
+            sync_key.as_deref(),
         );
         if rep.imported_count > 0 {
             self.sync_tier1_best_effort(Tier1Sync::Changed);
@@ -2125,7 +3190,17 @@ impl VitralCore {
                 .current_copy
                 .as_ref()
                 .map(|entry| (entry.timestamp_ms, entry.id.clone()));
-            let state = sync.clipboard.push(payload);
+            // A local copy is a new event even when the host clock is invalid.
+            // Keep the stricter future-timestamp rejection for remote observations.
+            let mut entry = sync.clipboard.alloc_entry(payload);
+            if clip::clamp_future_timestamp(&mut entry) {
+                if let Some((ts, _)) = previous.as_ref() {
+                    entry.timestamp_ms = entry.timestamp_ms.max(ts.saturating_add(1));
+                }
+            }
+            let entry = sync.clipboard.push_deduplicated_entry(entry);
+            sync.clipboard.observe_current(entry);
+            let state = sync.clipboard.state();
             let mut writes = self.record_clipboard_change(&mut sync, &before);
             writes.current = self
                 .local_dir
@@ -2711,14 +3786,19 @@ impl VitralCore {
         sha256: Option<&str>,
     ) -> Result<serde_json::Value, VitralError> {
         let sha = self.clipboard_ocr_sha(id, sha256)?;
+        let cached = self.sync.lock().ocr_cache.get(&sha).cloned();
+        if let Some(result) = cached {
+            return Ok(serde_json::json!({"text":result.text,"ocr_text":result.text,"blocks":result.blocks,
+                "truncated":result.truncated,"sha256":sha,"state":self.clipboard_state()}));
+        }
         let path = self
             .clipboard_blobs
             .as_ref()
             .and_then(|store| store.blob_path(&sha))
             .ok_or_else(|| VitralError::NotFound("local clipboard image not found".into()))?;
         // The external engine runs without input, sync or persistence locks.
-        let text = clip_ocr::extract_text_from_png(&path)?;
-        self.clipboard_set_ocr_text(None, Some(&sha), &text)
+        let result = clip_ocr::extract_structured_ocr(&path)?;
+        self.cache_ocr(&sha, result, true)
     }
 
     pub fn clipboard_set_ocr_text(
@@ -2728,14 +3808,23 @@ impl VitralCore {
         text: &str,
     ) -> Result<serde_json::Value, VitralError> {
         let sha = self.clipboard_ocr_sha(id, sha256)?;
-        let text = clip::normalize_ocr_text(text)
+        self.cache_ocr(&sha, clip_ocr::OcrResult::from_text(text), false)
+    }
+
+    fn cache_ocr(&self, sha: &str, result: clip_ocr::OcrResult, recognized: bool) -> Result<serde_json::Value, VitralError> {
+        let text = clip::normalize_ocr_text(&result.text)
             .ok_or_else(|| VitralError::InvalidArgument("OCR returned no text".into()))?;
         let state = {
             let mut io = self.sync_state_io.lock();
             let (state, writes) = {
                 let mut sync = self.sync.lock();
                 let before = sync.clipboard.export_ring();
-                sync.clipboard.set_ocr_text(&sha, &text);
+                sync.clipboard.set_ocr_text(sha, &text);
+                if recognized {
+                    sync.ocr_cache.insert(sha.into(), result.clone());
+                } else {
+                    sync.ocr_cache.remove(sha);
+                }
                 let mut writes = self.record_clipboard_change(&mut sync, &before);
                 writes.current = self
                     .local_dir
@@ -2746,7 +3835,7 @@ impl VitralCore {
             self.save_clipboard(&mut io, writes);
             state
         };
-        Ok(serde_json::json!({"text":text,"sha256":sha,"state":state}))
+        Ok(serde_json::json!({"text":text,"ocr_text":text,"blocks":result.blocks,"truncated":result.truncated,"sha256":sha,"state":state}))
     }
 
     pub fn clipboard_set_paused(&self, paused: bool) -> ClipboardState {
@@ -2962,7 +4051,7 @@ impl VitralCore {
 
     fn record_profile_commit(&self, st: &mut InputState, text: &str) {
         if !st.engine.config.adaptive_learning || !st.engine.config.profile_distill_enabled
-            || st.engine.is_active_privacy_app()
+            || !st.privacy(self.is_pure_offline()).can_learn()
         {
             return;
         }
@@ -3164,7 +4253,8 @@ impl VitralCore {
         if !st.engine.config.prediction_enabled
             || !st.engine.raw_input.is_empty()
             || !st.engine.composing.is_empty()
-            || st.engine.is_active_privacy_app()
+            || !st.palette_input.is_empty() || st.living.active.is_some()
+            || !st.personal_memory_allowed()
             || eng::is_privacy_app(&request.app_id, &st.engine.config.privacy_apps)
             || (st.engine.config.prediction_skip_dev_apps && eng::is_dev_app(&request.app_id))
         {
@@ -3177,7 +4267,7 @@ impl VitralCore {
             return skipped;
         }
         self.prediction.request(
-            request,
+            request.with_scoped_memory(&st.memory, None, RetentionEngine::now_epoch_ms()),
             &st.engine.config,
             &st.profile.profile,
             latest,
@@ -3197,10 +4287,29 @@ impl VitralCore {
     }
     pub fn predict_poll(&self, id: Option<u64>) -> predict::PredictResult { self.prediction.poll(id) }
     pub fn predict_cancel(&self) -> predict::PredictResult { self.prediction.cancel() }
+    pub fn predict_accept_word(&self, id: u64, text: &str) -> Result<bool, VitralError> {
+        self.predict_accept_with_options(id, &predict::extract_word_prefix(text), false)
+    }
+    pub(crate) fn predict_accept_word_with_options(
+        &self,
+        id: u64,
+        text: &str,
+        unconfirmed: bool,
+    ) -> Result<bool, VitralError> {
+        self.predict_accept_with_options(id, &predict::extract_word_prefix(text), unconfirmed)
+    }
     pub fn predict_accept(&self, id: u64, text: &str) -> Result<bool, VitralError> {
-        let (learned, persisted) = {
+        self.predict_accept_with_options(id, text, false)
+    }
+    pub(crate) fn predict_accept_with_options(
+        &self,
+        id: u64,
+        text: &str,
+        unconfirmed: bool,
+    ) -> Result<bool, VitralError> {
+        let (learned, profile_to_persist) = {
             let mut st = self.input.lock();
-            if st.engine.is_active_privacy_app() {
+            if !st.privacy(self.is_pure_offline()).can_learn() {
                 return Ok(false);
             }
             let Some(request) = self.prediction.accept(id, text) else {
@@ -3209,26 +4318,38 @@ impl VitralCore {
             if st.retention.erased_words.contains(text) {
                 return Ok(false);
             }
+            if unconfirmed {
+                return Ok(true);
+            }
             let learn = st.engine.config.adaptive_learning;
+            if !request.sources.is_empty() {
+                let sources = request.sources.into_iter().map(|(_,source)| source).collect::<Vec<_>>();
+                let changed = learn && st.memory.confirm_sources(&sources, RetentionEngine::now_epoch_ms());
+                st.engine.reset_commit_context();
+                if changed { st.refresh_memory(); }
+                drop(st);
+                if changed { self.persist_memory()?; }
+                return Ok(true);
+            }
             let profile_learn = learn && st.engine.config.profile_distill_enabled;
             st.profile.feedback(Some((&request.app_id, text)), profile_learn);
             if learn && profile::safe_text(text) {
                 st.retention.record_contextual_selection(
                     text,
                     "",
-                    Some(&request.context_before),
+                    Some(&predict::safe_learning_context_tail(&request.context_before)),
                     Some(&request.app_id),
                     RetentionEngine::now_epoch_ms(),
                     1.0,
                     true,
                 );
             }
-            (learn, st.profile.persist())
+            (learn, st.profile.clone())
         };
         if learned {
             self.sync_tier1_best_effort(Tier1Sync::Changed);
         }
-        persisted?;
+        profile_to_persist.persist()?;
         Ok(true)
     }
     pub fn predict_dismiss(&self, id: u64) -> Result<bool, VitralError> {
@@ -3236,12 +4357,15 @@ impl VitralCore {
     }
 
     pub(crate) fn predict_dismiss_with_text(&self, id: u64, text: Option<&str>) -> Result<bool, VitralError> {
-        let mut st = self.input.lock();
-        if st.engine.is_active_privacy_app() || !self.prediction.dismiss(id, text) {
-            return Ok(false);
-        }
-        st.profile.feedback(None, false);
-        st.profile.persist()?;
+        let profile_to_persist = {
+            let mut st = self.input.lock();
+            if st.engine.is_active_privacy_app() || !self.prediction.dismiss(id, text) {
+                return Ok(false);
+            }
+            st.profile.feedback(None, false);
+            st.profile.clone()
+        };
+        profile_to_persist.persist()?;
         Ok(true)
     }
 
@@ -3410,7 +4534,19 @@ impl VitralCore {
     }
 
     pub fn on_ime_close(&self) -> QuickPasteState {
+        // Closing the panel need not change the editor. Keep its pending word undo.
         self.prediction.cancel();
+        {
+            let mut st = self.input.lock();
+            st.engine.lookup_hints.clear();
+            st.hw_refining = None;
+            st.engine.clear_pending_phrase();
+            st.pending_commits.clear();
+            st.held_learning.clear();
+            self.ai_inline_tasks.clear_editor();
+            st.cancel_voice();
+            self.cancel_continuum(&mut self.sync.lock());
+        }
         let state = self.sync.lock().clipboard.on_ime_close();
         self.sync_tier1_best_effort(Tier1Sync::Local);
         state
@@ -3499,24 +4635,209 @@ impl VitralCore {
         state
     }
 
+    // Lock order is input → sync → LAN. The receiver owns live sessions while
+    // listening, with a copy of grants in SyncState for a fail-closed detach.
+    fn with_continuum<T>(
+        &self,
+        sync: &mut SyncState,
+        operation: impl FnOnce(&mut continuum::ContinuumManager) -> Result<T, VitralError>,
+    ) -> Result<T, VitralError> {
+        let lan = self.lan_session.lock();
+        if let Some(receiver) = lan.as_ref() {
+            let mut manager = receiver
+                .try_continuum()
+                .ok_or_else(|| VitralError::Io("continuum receiver busy".into()))?;
+            let result = operation(&mut manager);
+            if sync.continuum.grants != manager.grants {
+                sync.continuum.grants.clone_from(&manager.grants);
+            }
+            result
+        } else {
+            operation(&mut sync.continuum)
+        }
+    }
+
+    fn cancel_continuum(&self, sync: &mut SyncState) {
+        if self
+            .with_continuum(sync, |manager| {
+                manager.cancel_on_focus_or_policy("editor changed");
+                Ok(())
+            })
+            .is_err()
+        {
+            self.detach_receiver(sync);
+            sync.continuum.cancel_on_focus_or_policy("editor changed");
+        }
+    }
+
+    fn detach_receiver(&self, sync: &mut SyncState) {
+        if let Some(session) = self.lan_session.lock().take() {
+            sync.staged_relay_files.extend(session.take_staged_files());
+            if let Some(mut manager) = session.try_continuum() {
+                std::mem::swap(&mut sync.continuum, &mut manager);
+            }
+            sync.continuum.cancel_on_focus_or_policy("receiver stopped");
+        }
+    }
+
+    fn load_staged_files(dir: &Path) -> Result<Vec<sync::StagedRelayFile>, VitralError> {
+        use sha2::Digest;
+        let root = dir.join("relay-staged");
+        let io = |e: std::io::Error| VitralError::Io(e.to_string());
+        let meta = match std::fs::symlink_metadata(&root) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            result => result.map_err(io)?,
+        };
+        if !meta.is_dir() {
+            return Err(VitralError::Integrity("invalid relay staging directory".into()));
+        }
+        let mut index: Vec<sync::StagedRelayFile> = local::load(dir, "relay-staged.json")?.unwrap_or_default();
+        let mut files = Vec::new();
+        let mut repaired = false;
+        for entry in std::fs::read_dir(&root).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.len() != 32
+                || !name.bytes().all(|c| c.is_ascii_hexdigit())
+                || !entry.file_type().map_err(io)?.is_file()
+            {
+                continue;
+            }
+            let path = entry.path();
+            if let Some(i) = index.iter().position(|f| Path::new(&f.local_path) == path) {
+                let mut item = index.swap_remove(i);
+                // The random filename is stable across restarts, including legacy ID collisions.
+                if item.transfer_id != name {
+                    if item.protocol_id.is_empty() {
+                        item.protocol_id = item.transfer_id;
+                        item.is_file = true;
+                    }
+                    item.transfer_id = name;
+                    repaired = true;
+                }
+                files.push(item);
+                continue;
+            }
+            // An acknowledged transfer may outlive a crash before index publication.
+            let mut hash = sha2::Sha256::new();
+            let size_bytes = std::io::copy(&mut std::fs::File::open(&path).map_err(io)?, &mut hash).map_err(io)?;
+            files.push(sync::StagedRelayFile {
+                transfer_id: name,
+                protocol_id: String::new(),
+                is_file: true,
+                file_name: "payload.bin".into(),
+                local_path: path.to_string_lossy().into_owned(),
+                size_bytes,
+                sha256: format!("{:x}", hash.finalize()),
+                sender_device: String::new(),
+                received_at_ms: RetentionEngine::now_epoch_ms(),
+                source: "recovered".into(),
+            });
+        }
+        if repaired || !index.is_empty() {
+            local::save(dir, "relay-staged.json", &files).map_err(io)?;
+        }
+        Ok(files)
+    }
+
+    pub fn relay_poll_staged(&self) -> Result<Vec<sync::StagedRelayFile>, VitralError> {
+        let _io = self.relay_io.lock();
+        self.receive_staged().map(|(files, _)| files)
+    }
+
+    fn receive_staged(&self) -> Result<(Vec<sync::StagedRelayFile>, usize), VitralError> {
+        self.offline_guard.require_online("relay-poll-staged")?;
+        let dir = self.local_dir.as_ref().map(|dir| dir.join("relay-staged"));
+        let (cfg, id) = {
+            let sync = self.sync.lock();
+            (sync.dav_config.clone(), sync.device_id.clone())
+        };
+        let result = dav::poll_relay(&self.offline_guard, cfg.as_ref(), &id, dir.as_deref());
+        let (mut files, deleted) = if cfg.is_some() {
+            self.track_cloud(result)?
+        } else {
+            result?
+        };
+        let snapshot = {
+            let mut sync = self.sync.lock();
+            if let Some(session) = self.lan_session.lock().as_ref() {
+                files.extend(session.take_staged_files());
+            }
+            sync.staged_relay_files.extend(files.iter().cloned());
+            sync.staged_relay_files.clone()
+        };
+        if !files.is_empty() {
+            self.persist("relay-staged.json", &snapshot)?;
+        }
+        Ok((files, deleted))
+    }
+
+    pub fn relay_list_staged(&self) -> Vec<sync::StagedRelayFile> {
+        self.sync.lock().staged_relay_files.clone()
+    }
+
+    pub fn relay_discard_staged(&self, id: &str) -> Result<bool, VitralError> {
+        let _io = self.relay_io.lock();
+        let file = {
+            let sync = self.sync.lock();
+            let mut matches = sync.staged_relay_files.iter().filter(|f| f.transfer_id == id);
+            let Some(file) = matches.next() else { return Ok(false) };
+            if matches.next().is_some() {
+                return Err(VitralError::Integrity("ambiguous relay transfer ID".into()));
+            }
+            file.clone()
+        };
+        let path = Path::new(&file.local_path);
+        let dir = self
+            .local_dir
+            .as_ref()
+            .ok_or(VitralError::NotInitialized)?
+            .join("relay-staged");
+        if path.parent() != Some(dir.as_path()) || !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            return Err(VitralError::Integrity("invalid relay staging path".into()));
+        }
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(VitralError::Io(e.to_string())),
+            _ => {}
+        }
+        let snapshot = {
+            let mut sync = self.sync.lock();
+            sync.staged_relay_files.retain(|f| f != &file);
+            sync.staged_relay_files.clone()
+        };
+        self.persist("relay-staged.json", &snapshot)?;
+        Ok(true)
+    }
+
     pub fn discover_devices(&self) -> Result<Vec<RelayDevice>, VitralError> {
         let result = self.discover_lan_devices();
         self.sync.lock().record_lan_result(&result);
         result
     }
 
+    fn ensure_receiver(&self, sync: &mut SyncState, port: Option<u16>) -> Result<(), VitralError> {
+        self.offline_guard.require_online("device discovery")?;
+        let mut lan = self.lan_session.lock();
+        if lan.is_none() {
+            let receiver = lan::DiscoverySession::start_on_port(&self.offline_guard,
+                &sync.device_id, &sync.device_name, sync.clipboard_sync_key.clone(), port)?;
+            if let Some(dir) = &self.local_dir { receiver.stage_incoming_files(&dir.join("relay-staged")); }
+            {
+                let mut manager = receiver.try_continuum().ok_or_else(|| VitralError::Io("continuum receiver busy".into()))?;
+                std::mem::swap(&mut *manager, &mut sync.continuum);
+                sync.continuum.grants.clone_from(&manager.grants);
+            }
+            *lan = Some(receiver);
+        }
+        Ok(())
+    }
+
     fn discover_lan_devices(&self) -> Result<Vec<RelayDevice>, VitralError> {
         let port = self.input.lock().engine.config.localsend_port;
         let id = {
-            let s = self.sync.lock();
-            let mut session = self.lan_session.lock();
-            let (id, name, key) = (s.device_id.clone(), s.device_name.clone(), s.clipboard_sync_key.clone());
-            drop(s);
-            self.offline_guard.require_online("device discovery")?;
-            if session.is_none() {
-                *session = Some(lan::DiscoverySession::start_on_port(&self.offline_guard, &id, &name, key, port)?);
-            }
-            id
+            let mut sync = self.sync.lock();
+            self.ensure_receiver(&mut sync, port)?;
+            sync.device_id.clone()
         };
         let peers = lan::LocalSendTransport::discover_mdns_peers(&self.offline_guard,
             std::time::Duration::from_millis(1500))?;
@@ -3541,8 +4862,7 @@ impl VitralCore {
 
     pub fn stop_discovery(&self) {
         self.consume_lan_clipboard();
-        let stopped = self.lan_session.lock().take();
-        drop(stopped);
+        self.detach_receiver(&mut self.sync.lock());
     }
 
     pub fn relay_devices_mru(&self) -> Vec<RelayDevice> {
@@ -3607,23 +4927,25 @@ impl VitralCore {
     }
 
     pub fn relay_poll_inbox(&self) -> Result<RelayPollResult, VitralError> {
-        let (dav_cfg, local_id) = {
-            let sync_st = self.sync.lock();
-            (sync_st.dav_config.clone(), sync_st.device_id.clone())
-        };
-        let polled = poll_koofr_relay_with_config(&self.offline_guard, dav_cfg.as_ref(), &local_id);
-        let mut result = if dav_cfg.is_some() { self.track_cloud(polled)? } else { polled? };
-        let received = self.lan_session.lock().as_ref()
-            .map(lan::DiscoverySession::take_received)
-            .unwrap_or_default();
-        if !received.is_empty() {
-            self.sync.lock().record_lan_result(&Ok(()));
-        }
-        for item in received {
-            let id = format!("{}-{}", item.session_id, item.file_id);
-            result.received.push(id.clone());
-            result.received_items.push(sync::RelayReceivedItem { transfer_id: id,
-                raw_bytes: item.data, is_file: true, file_name: Some(item.file_name) });
+        let _io = self.relay_io.lock();
+        let (files, deleted_count) = self.receive_staged()?;
+        let mut result = RelayPollResult { received: vec![], received_items: vec![], deleted_count };
+        for file in files {
+            let raw_bytes = std::fs::read(&file.local_path).map_err(|e| VitralError::Io(e.to_string()))?;
+            if sync::sha256_hex(&raw_bytes) != file.sha256 {
+                return Err(VitralError::Integrity("staged relay file changed".into()));
+            }
+            result.received.push(if file.source == "lan" {
+                file.protocol_id.clone()
+            } else {
+                String::from_utf8_lossy(&raw_bytes).into_owned()
+            });
+            result.received_items.push(sync::RelayReceivedItem {
+                transfer_id: file.protocol_id,
+                raw_bytes,
+                is_file: file.is_file,
+                file_name: file.is_file.then_some(file.file_name),
+            });
         }
         Ok(result)
     }
@@ -3638,60 +4960,164 @@ impl VitralCore {
     }
 
     pub fn voice_start(&self) {
+        let _ = self.start_voice_session(VoiceTarget::default());
+    }
+
+    fn start_voice_session(&self, target: VoiceTarget<'_>) -> Result<u64, VitralError> {
         let mut st = self.input.lock();
-        st.voice.start();
+        if target.session.is_some() { target.get(&mut st)?; }
+        st.next_voice_id = st.next_voice_id.wrapping_add(1).max(1);
+        let id = st.next_voice_id;
+        let voice = if let Some(key) = target.key(&st) {
+            st.voice_owners.entry(key.into()).or_default()
+        } else { &mut st.voice };
+        let previous = voice.session_id;
+        voice.start();
+        voice.session_id = id;
+        st.pending_commits.retain(|p| p.voice_session != Some(previous));
+        Ok(id)
+    }
+
+    pub fn voice_cancel(&self) {
+        let _ = self.cancel_voice_target(VoiceTarget::default());
+    }
+
+    fn cancel_voice_target(&self, target: VoiceTarget<'_>) -> Result<(), VitralError> {
+        let mut st = self.input.lock();
+        let voice = target.get(&mut st)?;
+        let id = voice.session_id;
+        voice.cancel();
+        voice.session_id = 0;
+        st.pending_commits.retain(|p| p.voice_session != Some(id));
+        Ok(())
     }
 
     pub fn voice_push_pcm(&self, pcm: &[i16]) -> Result<(), VitralError> {
+        self.voice_push_pcm_with_rms(pcm).map(|_| ())
+    }
+
+    pub fn voice_push_pcm_status(&self, pcm: &[i16]) -> Result<serde_json::Value, VitralError> {
+        let (session, rms, count, limit) = self.push_voice(VoiceTarget::default(), pcm)?;
+        Ok(serde_json::json!({"session_id":session,"sample_count":count,"rms_level":rms,"limit_reached":limit}))
+    }
+
+    pub fn voice_push_pcm_with_rms(&self, pcm: &[i16]) -> Result<f32, VitralError> {
+        self.push_voice(VoiceTarget::default(), pcm).map(|(_,rms,_,_)| rms)
+    }
+
+    fn push_voice(&self, target: VoiceTarget<'_>, pcm: &[i16]) -> Result<(u64,f32,usize,bool), VitralError> {
         let mut st = self.input.lock();
-        st.voice.push_pcm(pcm)
+        let voice = target.get(&mut st)?;
+        let before = voice.samples.len();
+        voice.push_pcm(pcm)?;
+        Ok((voice.session_id,voice.rms_level,voice.samples.len()-before,voice.samples.len() == VoiceSession::MAX_SAMPLES))
+    }
+
+    fn speech_context(st: &InputState) -> (ai::SpeechContext, Vec<(String, String)>) {
+        if !st.personal_memory_allowed() {
+            return Default::default();
+        }
+        let before = if st.context_before.is_empty() {
+            st.engine.speech_context_before()
+        } else {
+            st.context_before.clone()
+        };
+        let mut context = ai::speech_context(&st.retention, st.engine.active_app_id.as_deref(), before);
+        let (mut terms, aliases) =
+            st.memory
+                .export_asr_hotwords_and_aliases(st.app(), None, RetentionEngine::now_epoch_ms(), 64);
+        terms.append(&mut context.hotwords);
+        context.hotwords = terms;
+        (context, aliases)
     }
 
     pub fn voice_preview(&self) -> Result<VoiceResult, VitralError> {
+        self.preview_voice(VoiceTarget::default())
+    }
+
+    fn preview_voice(&self, target: VoiceTarget<'_>) -> Result<VoiceResult, VitralError> {
         const MIN_PREVIEW_SAMPLES: usize = 4_800;
-        let (samples, mut paths) = {
-            let st = self.input.lock();
-            let samples = st.voice.preview_slice();
+        let (samples, paths, context, session, offset) = {
+            let mut st = self.input.lock();
+            let context = if target.recorder() { Default::default() } else { Self::speech_context(&st).0 };
+            let paths = st.engine.model_paths.clone();
+            let voice = target.get(&mut st)?;
+            let samples = voice.preview_slice();
             if samples.len() < MIN_PREVIEW_SAMPLES {
                 return Ok(VoiceResult::empty(samples.len()));
             }
-            (samples.to_vec(), st.engine.model_paths.clone())
+            (
+                samples.to_vec(),
+                paths, context, voice.session_id,
+                (voice.samples.len() - samples.len()) as u64 / 16,
+            )
         };
-        // Keep the high-accuracy Qwen route for the final transcript.
-        if paths.voice.is_some() {
-            paths.voice_qwen3_asr = None;
+        let mut result = ai::recognize_pcm_for_role(&samples, &paths, &context, models::VoiceRole::Preview)?;
+        let mut st = self.input.lock();
+        let voice = target.get(&mut st)?;
+        if !voice.active || session != voice.session_id {
+            return Err(VitralError::NotInitialized);
         }
-        ai::recognize_pcm(&samples, &paths, &ai::SpeechContext::default())
+        for span in &mut result.spans {
+            span.start_ms += offset;
+            span.end_ms += offset;
+            span.id += offset;
+            voice.upsert_span(session, span.clone());
+        }
+        Ok(result)
     }
 
     pub fn voice_stop(&self) -> Result<VoiceResult, VitralError> {
-        let (samples, paths, ctx, mode, app_id, private) = {
+        self.stop_voice(VoiceTarget::default())
+    }
+
+    fn stop_voice(&self, target: VoiceTarget<'_>) -> Result<VoiceResult, VitralError> {
+        let (samples, paths, ctx, mode, session, private, aliases, protected, locks) = {
             let mut st = self.input.lock();
-            let ctx = ai::speech_context(
-                &st.retention,
-                st.engine.active_app_id.as_deref(),
-                st.engine.speech_context_before(),
-            );
+            let private = target.recorder() || !st.personal_memory_allowed();
+            let (ctx, aliases) = if private { Default::default() } else { Self::speech_context(&st) };
+            let protected = if private {
+                vec![]
+            } else {
+                st.memory
+                    .export_protected_entities(st.app(), None, RetentionEngine::now_epoch_ms())
+            };
+            let locks: Vec<_> = st
+                .living
+                .active
+                .iter()
+                .flat_map(|c| &c.spans)
+                .filter(|s| !private && s.lock != SpanLock::Unlocked)
+                .map(|s| s.surface.clone())
+                .collect();
+            let voice = target.get(&mut st)?;
+            let session = voice.session_id;
             (
-                st.voice.finish()?,
+                voice.finish()?,
                 st.engine.model_paths.clone(),
                 ctx,
                 st.engine.config.voice_cleanup_mode.clone(),
-                st.engine.active_app_id.clone(),
-                st.engine.is_active_privacy_app(),
+                session,
+                private,
+                aliases,
+                protected,
+                locks,
             )
         };
-        self.privacy_audit
-            .record("voice_asr", "local", self.is_pure_offline());
+        self.privacy_audit.record("voice_asr", "local", self.is_pure_offline());
         let mut result = ai::recognize_pcm(&samples, &paths, &ctx)?;
         let gram = paths
             .grammar
             .as_ref()
             .and_then(|p| crate::eng::gram::RimeGramDb::open_cached(p).ok());
         let correct = |text: &str| {
-            ai::phonetic_correct_transcript(text, &self.input.lock().retention, gram.as_deref())
+            let mut st = self.input.lock();
+            if private || !target.get(&mut st).is_ok_and(|voice| voice.session_id == session) {
+                return text.to_owned();
+            }
+            ai::phonetic_correct_transcript(text, &st.retention, gram.as_deref())
         };
-        result.clean(&mode, correct, |text| {
+        let polish = |text: &str| {
             let model = paths.local_llm.as_ref()?;
             if self.is_power_save() || !ai::local_llm::LocalLlmEngine::available(Some(model)) {
                 return None;
@@ -3702,9 +5128,7 @@ impl VitralCore {
                     system: AiMode::Polish.instructions("", None),
                     prompt: ai::user_text_prompt(text),
                     max_new_tokens: 512,
-                    deadline: Some(
-                        std::time::Instant::now() + std::time::Duration::from_millis(2500),
-                    ),
+                    deadline: Some(std::time::Instant::now() + std::time::Duration::from_millis(2500)),
                     ..Default::default()
                 },
             );
@@ -3715,20 +5139,36 @@ impl VitralCore {
                     None
                 }
             }
-        });
+        };
+        if aliases.is_empty() && protected.is_empty() && locks.is_empty() {
+            result.clean(&mode, correct, polish);
+        } else {
+            result.clean_with_options(
+                &mode,
+                &ai::VoiceCleanupOptions {
+                    aliases: &aliases,
+                    protected_entities: &protected,
+                    locked_spans: &locks,
+                    correct_terms: false,
+                },
+                correct,
+                polish,
+            );
+        }
         let mut st = self.input.lock();
-        if !private && st.engine.active_app_id == app_id {
-            self.record_profile_commit(&mut st, &result.transcript);
+        let voice = target.get(&mut st)?;
+        if voice.session_id != session { return Err(VitralError::NotInitialized); }
+        voice.spans.clone_from(&result.spans);
+        result.session_id = session;
+        if !private && !result.transcript.is_empty() && !st.living.has_unfilled_holes() {
+            let stamp = st.stage_commit(&result.transcript, false, Some(session), None, vec![]);
+            result.commit_id = Some(stamp.commit_id);
+            result.composition_revision = stamp.composition_revision;
         }
         Ok(result)
     }
 
-    pub fn ai_inline(
-        &self,
-        mode: AiMode,
-        text: &str,
-        target_lang: &str,
-    ) -> Result<AiInlineResult, VitralError> {
+    pub fn ai_inline(&self, mode: AiMode, text: &str, target_lang: &str) -> Result<AiInlineResult, VitralError> {
         self.ai_inline_in_app(mode, text, target_lang, None)
     }
 
@@ -3739,33 +5179,70 @@ impl VitralCore {
         target_lang: &str,
         app_id: Option<&str>,
     ) -> Result<AiInlineResult, VitralError> {
-        let (client, model, tone) = self.ai_inline_context(app_id);
+        self.inline_edit(
+            mode,
+            text,
+            target_lang,
+            InlineOptions {
+                app: app_id,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn inline_edit(
+        &self,
+        mode: AiMode,
+        text: &str,
+        target_lang: &str,
+        options: InlineOptions<'_>,
+    ) -> Result<AiInlineResult, VitralError> {
+        let InlineContext {
+            client,
+            model,
+            tone,
+            protected,
+        } = self.ai_inline_context(&self.input.lock(), &options)?;
         let mut chat = AiChat {
             guard: &self.offline_guard,
             local_model: model.as_ref(),
             activity: None,
         };
         let pure_offline = self.is_pure_offline();
-        let activity =
-            self.privacy_audit
-                .record("ai_inline", chat.audit_route(pure_offline), pure_offline);
+        let activity = self
+            .privacy_audit
+            .record("ai_inline", chat.audit_route(pure_offline), pure_offline);
         chat.activity = Some(&activity);
-        client.run_inline(
+        client.run_inline_edit(
             chat,
             InlineRequest {
                 mode,
                 text,
                 target_lang,
                 app_tone: tone.as_deref(),
-            },
+            }
+            .with_options(options.instruction, &protected),
         )
     }
 
-    fn ai_inline_context(
-        &self,
-        app_id: Option<&str>,
-    ) -> (Arc<AiClient>, Option<models::LocalLlmModel>, Option<String>) {
-        let st = self.input.lock();
+    fn ai_inline_context(&self, st: &InputState, options: &InlineOptions<'_>) -> Result<InlineContext, VitralError> {
+        let standalone = st.inline_owner(options.owner, options.editor_id.is_some() || options.editor_epoch.is_some())
+            .starts_with("standalone:");
+        let app = options.app.filter(|v| !v.is_empty())
+            .unwrap_or_else(|| if standalone { "unknown" } else { st.app() });
+        if !standalone && (options.editor_id.is_some_and(|id| id != st.editor_id)
+            || options.editor_epoch.is_some_and(|epoch| epoch != st.editor_epoch)) {
+            return Err(VitralError::InvalidArgument("编辑器已变化".into()));
+        }
+        let mut policy = if standalone {
+            memory::PrivacyPolicy { allow_remote_ai: true, pure_offline: self.is_pure_offline(), ..Default::default() }
+        } else { st.privacy(self.is_pure_offline()) };
+        policy.is_password |= options.password;
+        policy.is_private_app |= eng::is_privacy_app(app, &st.engine.config.privacy_apps);
+        policy.allow_remote_ai &= !options.disable_remote;
+        if !policy.can_read_selection() {
+            return Err(VitralError::InvalidArgument("当前输入框禁止选区 AI".into()));
+        }
         let client = Arc::clone(&self.ai.read());
         let model = st
             .engine
@@ -3774,16 +5251,47 @@ impl VitralCore {
             .as_ref()
             .filter(|model| client.uses_local(&self.offline_guard, Some(model)))
             .cloned();
-        let tone = app_id
-            .or(st.engine.active_app_id.as_deref())
-            .filter(|app| !st.engine.is_active_privacy_app() && !eng::is_privacy_app(app, &st.engine.config.privacy_apps))
-            .and_then(|app| st.profile.profile.app_styles.get(app.trim()))
-            .map(|style| style.tone.clone());
-        (client, model, tone)
+        if model.is_none() && !policy.allow_remote_ai && client.has_remote_endpoint() {
+            return Err(VitralError::InvalidArgument("当前输入框禁止远端 AI".into()));
+        }
+        if standalone || st.restricted {
+            return Ok(InlineContext { client, model, tone: None, protected: vec![] });
+        }
+        let tone = st
+            .memory
+            .app_styles()
+            .get(app)
+            .map(|style| style.derived_tone().to_owned())
+            .or_else(|| {
+                st.profile
+                    .profile
+                    .app_styles
+                    .get(app.trim())
+                    .map(|style| style.tone.clone())
+            });
+        let mut protected = st
+            .memory
+            .export_protected_entities(app, None, RetentionEngine::now_epoch_ms());
+        protected.extend(
+            st.living
+                .active
+                .iter()
+                .flat_map(|c| &c.spans)
+                .filter(|s| s.lock != SpanLock::Unlocked)
+                .map(|s| s.surface.clone()),
+        );
+        Ok(InlineContext {
+            client,
+            model,
+            tone,
+            protected,
+        })
     }
 
     pub fn ai_inline_route(&self) -> &'static str {
-        let (client, model, _) = self.ai_inline_context(None);
+        let Ok(InlineContext { client, model, .. }) = self.ai_inline_context(&self.input.lock(), &InlineOptions::default()) else {
+            return "none";
+        };
         if model.is_some() {
             "local"
         } else if !self.is_pure_offline() && client.has_remote_endpoint() {
@@ -3800,27 +5308,68 @@ impl VitralCore {
         target_lang: &str,
         app_id: Option<&str>,
     ) -> Result<ai::InlineStart, VitralError> {
-        let (client, model, tone) = self.ai_inline_context(app_id);
-        self.ai_inline_tasks.start(
-            client,
-            self.offline_guard.clone(),
-            model,
-            &self.privacy_audit,
-            InlineRequest {
-                mode,
-                text,
-                target_lang,
-                app_tone: tone.as_deref(),
+        self.start_inline_edit(
+            mode,
+            text,
+            target_lang,
+            InlineOptions {
+                app: app_id,
+                ..Default::default()
             },
         )
     }
 
+    fn start_inline_edit(
+        &self,
+        mode: AiMode,
+        text: &str,
+        target_lang: &str,
+        options: InlineOptions<'_>,
+    ) -> Result<ai::InlineStart, VitralError> {
+        let st = self.input.lock();
+        let owner = st.inline_owner(options.owner, options.editor_id.is_some() || options.editor_epoch.is_some());
+        let InlineContext {
+            client,
+            model,
+            tone,
+            protected,
+        } = self.ai_inline_context(&st, &options)?;
+        let request = InlineRequest {
+            mode,
+            text,
+            target_lang,
+            app_tone: tone.as_deref(),
+        };
+        if owner == "default" && options.instruction.is_none() && protected.is_empty() {
+            return self.ai_inline_tasks.start(
+                client,
+                self.offline_guard.clone(),
+                model,
+                &self.privacy_audit,
+                request,
+            );
+        }
+        self.ai_inline_tasks.start_for_owner(
+            &owner,
+            client,
+            self.offline_guard.clone(),
+            model,
+            &self.privacy_audit,
+            request.with_options(options.instruction, &protected),
+        )
+    }
+
     pub fn ai_inline_poll(&self, id: u64) -> Result<ai::InlineUpdate, VitralError> {
-        self.ai_inline_tasks.poll(id)
+        let st = self.input.lock();
+        st.require_context()?;
+        let owner = st.inline_owner(None, false);
+        if owner == "default" { self.ai_inline_tasks.poll(id) }
+        else { self.ai_inline_tasks.poll_for_owner(&owner, id) }
     }
 
     pub fn ai_inline_cancel(&self, id: Option<u64>) -> bool {
-        self.ai_inline_tasks.cancel(id)
+        let st = self.input.lock();
+        self.ai_inline_tasks.cancel_for_owner(&st.inline_owner(None, false), id)
     }
 
     pub fn privacy_audit(&self) -> serde_json::Value {
@@ -4017,6 +5566,12 @@ mod tests {
         assert_eq!(result.sample_count, (wav.len() - 44) / 2);
         assert_eq!(result.language, "zh");
         assert!(result.transcript.contains("天气") || result.transcript.contains("你好"));
+        assert!(core.input.lock().profile.latest("unknown").is_none());
+        assert!(core.input.lock().memory.app_styles().is_empty());
+        let session = core.input.lock().voice.session_id;
+        commands::execute(&core, "commit-receipt", &serde_json::json!({"source":"voice","session_id":session,
+            "committed":true,"status":"Applied","text":result.transcript})).unwrap();
+        assert_eq!(core.input.lock().memory.app_styles()["unknown"].sample_count, 1);
         assert!(matches!(core.voice_stop(), Err(VitralError::NotInitialized)));
     }
 
@@ -4304,7 +5859,7 @@ mod tests {
             }
             let typed = core.candidate_state().unwrap();
             let index = typed.candidates.iter().position(|item| item.text == "你好").unwrap();
-            assert_eq!(core.select_candidate(index).unwrap().commit_text.as_deref(), Some("你好"));
+            assert_eq!(core.acknowledge(core.select_candidate(index).unwrap()).commit_text.as_deref(), Some("你好"));
             let action = core.process_key(8, 0, SwipeDir::None).unwrap();
             assert_eq!(action.undo_commit_chars, 0);
             assert!(action.undo_commit_text.is_none());
@@ -4321,7 +5876,7 @@ mod tests {
             }
             let typed = core.candidate_state().unwrap();
             let index = typed.candidates.iter().position(|item| item.text == "你好").unwrap();
-            assert_eq!(core.select_candidate(index).unwrap().commit_text.as_deref(), Some("你好"));
+            assert_eq!(core.acknowledge(core.select_candidate(index).unwrap()).commit_text.as_deref(), Some("你好"));
             if reset {
                 for _ in 0..2 {
                     assert_eq!(commands::execute(&core, "reset-commit-context", &serde_json::json!({})).unwrap(),
@@ -4350,7 +5905,7 @@ mod tests {
             }
             let typed = core.candidate_state().unwrap();
             let index = typed.candidates.iter().position(|item| item.text == "你好").unwrap();
-            assert_eq!(core.select_candidate(index).unwrap().commit_text.as_deref(), Some("你好"));
+            assert_eq!(core.acknowledge(core.select_candidate(index).unwrap()).commit_text.as_deref(), Some("你好"));
 
             core.on_ime_close();
             core.on_ime_open();
@@ -4378,7 +5933,7 @@ mod tests {
         }
         let typed = core.candidate_state().unwrap();
         let index = typed.candidates.iter().position(|item| item.text == "你好").unwrap();
-        assert_eq!(core.select_candidate(index).unwrap().commit_text.as_deref(), Some("你好"));
+        assert_eq!(core.acknowledge(core.select_candidate(index).unwrap()).commit_text.as_deref(), Some("你好"));
 
         core.on_ime_close();
         core.on_ime_open();
@@ -4400,7 +5955,7 @@ mod tests {
         core.clipboard_pin(&state.ring[0].id, Some("ksb")).unwrap();
 
         for (key, suffix) in [(None, ""), (Some(' '), ""), (Some('1'), ""), (Some(','), "，"), (Some('('), "()")] {
-            let typed = core.process_key('7' as u32, 0, SwipeDir::None).unwrap();
+            let typed = core.acknowledge(core.process_key('7' as u32, 0, SwipeDir::None).unwrap());
             assert_eq!(typed.commit_text.as_deref(), Some("7"));
             let typed_json = serde_json::to_value(typed).unwrap();
             assert!(typed_json.get("clipboard_commit").is_none());
@@ -8285,7 +9840,7 @@ mod m1c_tests {
             mock.write_file(&format!("clipboard/blobs/{sha}.enc"), b"old", old);
         }
         let history = encrypt_envelope(
-            &sync::encode_clipboard_ring_jsonl(&[ring_entry.clone()]).unwrap(),
+            &sync::encode_clipboard_ring_jsonl(std::slice::from_ref(&ring_entry)).unwrap(),
             cfg.sync_key.as_deref(),
         )
         .unwrap();
@@ -8414,7 +9969,7 @@ mod m1c_tests {
         mock.write_file(
             "clipboard/history_ring.jsonl.enc",
             &encrypt_envelope(
-                &sync::encode_clipboard_ring_jsonl(&[image.clone()]).unwrap(),
+                &sync::encode_clipboard_ring_jsonl(std::slice::from_ref(&image)).unwrap(),
                 Some("metadata-key"),
             )
             .unwrap(),
@@ -9834,7 +11389,7 @@ mod m1c_tests {
                 let idx = cur.candidates.iter().position(|c| c.text == rival).unwrap_or_else(|| {
                     panic!("rival {rival:?} missing from {:?}", cur.candidates);
                 });
-                core.select_candidate(idx).unwrap();
+                core.acknowledge(core.select_candidate(idx).unwrap());
             }
             let before_hw = type_ascii(&core, "shouxiezhongwen");
             assert_eq!(before_hw.candidates[0].text, rival);
@@ -9880,7 +11435,7 @@ mod m1c_tests {
         for _ in 0..3 {
             let cur = type_ascii(&core, "shuru");
             let idx = cur.candidates.iter().position(|c| c.text == stale_word).unwrap();
-            core.select_candidate(idx).unwrap();
+            core.acknowledge(core.select_candidate(idx).unwrap());
         }
         assert_eq!(type_ascii(&core, "shuru").candidates[0].text, stale_word);
         let _ = core.process_key(0x1B, 0, SwipeDir::None).unwrap();
@@ -9892,7 +11447,7 @@ mod m1c_tests {
             .iter()
             .position(|c| c.text == fresh_word)
             .unwrap();
-        core.select_candidate(fresh_idx).unwrap();
+        core.acknowledge(core.select_candidate(fresh_idx).unwrap());
         assert_eq!(type_ascii(&core, "shuru").candidates[0].text, fresh_word);
     }
 
@@ -10134,6 +11689,99 @@ mod m1c_tests {
         let dir = std::env::temp_dir().join(format!("vitral-package-a-{name}-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         TestStateDir(dir)
+    }
+
+    #[test]
+    fn legacy_staging_collision_is_repaired_and_ambiguous_discard_is_rejected() {
+        let dir = state_dir_for_test("legacy-id");
+        let root = dir.0.join("relay-staged");
+        let stage = |data| sync::StagedRelayFile::stage(&root,"ls-sess-1-f1","note.txt",data,"phone","lan").unwrap();
+        let mut files = vec![stage(b"first"),stage(b"second")];
+        assert_ne!(files[0].transfer_id,files[1].transfer_id);
+        assert_eq!(files[0].protocol_id,files[1].protocol_id);
+        for file in &mut files {
+            file.transfer_id = std::mem::take(&mut file.protocol_id);
+        }
+        local::save(&dir.0,"relay-staged.json",&files).unwrap();
+        let cfg = serde_json::json!({"data_dir":dir.0,"assets_dir":"/missing"}).to_string();
+        let core = VitralCore::init(&cfg).unwrap();
+        let repaired = core.relay_list_staged();
+        assert_eq!(repaired.len(),2);
+        assert_ne!(repaired[0].transfer_id,repaired[1].transfer_id);
+        assert!(repaired.iter().all(|f| f.protocol_id == "ls-sess-1-f1"));
+        core.sync.lock().staged_relay_files = files.clone();
+        assert!(core.relay_discard_staged("ls-sess-1-f1").is_err());
+        assert_eq!(std::fs::read(&files[0].local_path).unwrap(),b"first");
+        assert_eq!(std::fs::read(&files[1].local_path).unwrap(),b"second");
+        core.sync.lock().staged_relay_files = repaired.clone();
+        assert!(core.relay_discard_staged(&repaired[0].transfer_id).unwrap());
+        assert!(Path::new(&repaired[1].local_path).exists());
+    }
+
+    #[test]
+    fn integration_tests_staged_relay_and_private_state_restart() {
+        use serde_json::json;
+        let dir = state_dir_for_test("staged-receipts");
+        let mock = InProcessWebDavMock::start();
+        let endpoint = mock.koofr_endpoint();
+        let cfg = json!({"device_id":"target","koofr_endpoint":endpoint,"data_dir":dir.0,
+            "assets_dir":"/missing-assets","sync_key":"vitral-m1c-sync-key-32bytes!"})
+        .to_string();
+        let sender = VitralCore::init(
+            &json!({"device_id":"source","koofr_endpoint":endpoint,
+            "assets_dir":"/missing-assets","sync_key":"vitral-m1c-sync-key-32bytes!"})
+            .to_string(),
+        )
+        .unwrap();
+        let core = VitralCore::init(&cfg).unwrap();
+        let challenge = commands::execute(&core, "continuum-pair-challenge", &json!({})).unwrap();
+        commands::execute(
+            &core,
+            "continuum-pair-accept",
+            &json!({"challenge":challenge["challenge"],"device_id":"phone","capabilities":["voice_mic"]}),
+        )
+        .unwrap();
+        commands::execute(&core, "editor-context", &json!({"editor_id":"doc"})).unwrap();
+        let open = json!({"device_id":"phone","capability":"voice_mic"});
+        let session = commands::execute(&core, "continuum-open", &open).unwrap();
+        commands::execute(
+            &core,
+            "template-upsert",
+            &json!({"id":"t","trigger":"hw","name":"hello","body":"Hello $|$!"}),
+        )
+        .unwrap();
+        commands::execute(
+            &core,
+            "memory-record-correction",
+            &json!({"wrong":"林言","correct":"林妍","reading":"lin yan"}),
+        )
+        .unwrap();
+        sender.relay_send("target", "test payload", false).unwrap();
+        let legacy = VitralCore::init(&json!({"device_id":"target","koofr_endpoint":endpoint,
+            "sync_key":"vitral-m1c-sync-key-32bytes!"}).to_string()).unwrap();
+        assert!(commands::execute(&legacy,"relay-poll-inbox",&json!({})).is_err());
+        assert_eq!(mock.list_files("relay/").len(),2);
+        let result = commands::execute(&core, "relay-poll-staged", &json!({})).unwrap();
+        let item = &result["files"][0];
+        assert_eq!(item["size_bytes"], 12);
+        assert_eq!(item["sha256"], sha256_hex(b"test payload"));
+        assert!(item.get("raw_bytes").is_none());
+        assert!(mock.list_files("relay/").is_empty());
+        let path = Path::new(item["local_path"].as_str().unwrap());
+        assert_eq!(std::fs::read(path).unwrap(), b"test payload");
+        drop(core);
+        let core = VitralCore::init(&cfg).unwrap();
+        assert_eq!(core.relay_list_staged().len(), 1);
+        assert!(core
+            .relay_discard_staged(item["transfer_id"].as_str().unwrap())
+            .unwrap());
+        assert!(!path.exists());
+        assert_eq!(core.input.lock().templates.len(), 1);
+        assert_eq!(core.input.lock().memory.terms().len(), 1);
+        commands::execute(&core, "editor-context", &json!({"editor_id":"doc"})).unwrap();
+        let state = commands::execute(&core, "continuum-state", &session).unwrap();
+        assert!(state["session"].is_null());
+        commands::execute(&core, "continuum-open", &open).unwrap();
     }
 
     #[test]
@@ -10394,9 +12042,10 @@ mod m1c_tests {
         );
 
         // Tier 3 relay send + poll + immediate DELETE
+        let receipt_dir = state_dir_for_test("receipt-wan");
         let dev_b = VitralCore::init(
             &serde_json::json!({
-                "koofr_endpoint": mock.koofr_endpoint(),
+                "data_dir":receipt_dir.0, "koofr_endpoint": mock.koofr_endpoint(),
                 "sync_key": "vitral-m1c-sync-key-32bytes!",
                 "device_id": "dev-b"
             })
@@ -10724,9 +12373,10 @@ mod m1c_tests {
             .to_string(),
         )
         .unwrap();
+        let receipt_dir = state_dir_for_test("receipt-bin");
         let dev_b = VitralCore::init(
             &serde_json::json!({
-                "koofr_endpoint": mock.koofr_endpoint(),
+                "data_dir":receipt_dir.0, "koofr_endpoint": mock.koofr_endpoint(),
                 "sync_key": "iter2-sync-key",
                 "device_id": "wan-b"
             })
@@ -11197,19 +12847,21 @@ mod m1c_tests {
         )
         .unwrap();
 
+        let receipt_dir = state_dir_for_test("receipt-race");
         let dev_b = VitralCore::init(
             &serde_json::json!({
-                "koofr_endpoint": mock.koofr_endpoint(),
+                "data_dir":receipt_dir.0, "koofr_endpoint": mock.koofr_endpoint(),
                 "sync_key": sync_key,
                 "device_id": "dev-b"
             })
             .to_string(),
         )
         .unwrap();
+        let receipt_dir_c = state_dir_for_test("receipt-race-c");
         let dev_c = std::sync::Arc::new(
             VitralCore::init(
                 &serde_json::json!({
-                    "koofr_endpoint": mock.koofr_endpoint(),
+                    "data_dir":receipt_dir_c.0, "koofr_endpoint": mock.koofr_endpoint(),
                     "sync_key": sync_key,
                     "device_id": "dev-c"
                 })
@@ -11418,6 +13070,7 @@ mod personalization_tests {
                 core.select_candidate(0).unwrap()
             };
             assert!(action.commit_text.is_some());
+            core.acknowledge(action);
             assert_eq!(persisted_seq(), last_seq);
             assert!(core.sync.lock().backup_pending);
             if index == 2 {
@@ -11448,7 +13101,7 @@ mod personalization_tests {
             action
         };
         type_code("xiangmu");
-        core.select_candidate(0).unwrap();
+        core.acknowledge(core.select_candidate(0).unwrap());
         let candidates = type_code("shuru");
         let target = candidates.candidates[1].text.clone();
         let expected = {
@@ -11458,7 +13111,7 @@ mod personalization_tests {
             assert!(model.update_pairwise(&chosen, &skipped.unwrap(), RetentionEngine::now_epoch_ms()));
             model.weights
         };
-        assert_eq!(core.select_candidate(1).unwrap().commit_text.as_deref(), Some(target.as_str()));
+        assert_eq!(core.acknowledge(core.select_candidate(1).unwrap()).commit_text.as_deref(), Some(target.as_str()));
         {
             let st = core.input.lock();
             assert_eq!(st.retention.reranker.weights, expected);
@@ -11470,7 +13123,7 @@ mod personalization_tests {
         assert_eq!(cleared.reranker_updates, 0);
         assert_eq!(cleared.semantic_memory_count, 0);
         type_code("shuru");
-        core.select_candidate(0).unwrap();
+        core.acknowledge(core.select_candidate(0).unwrap());
         assert_eq!(core.personalization_stats().semantic_memory_count, 0);
     }
 
@@ -11754,7 +13407,7 @@ mod device_regression_tests {
                 }
             };
             let action = if route == "select" {
-                core.select_candidate(index).unwrap()
+                core.acknowledge(core.select_candidate(index).unwrap())
             } else {
                 let mut st = core.input.lock();
                 if route == "space" {
@@ -12032,7 +13685,7 @@ mod device_regression_tests {
                     .unwrap();
                 let index = action.candidates.iter().find(|c| c.text == word).unwrap().index;
                 assert_eq!(
-                    core.select_candidate(index).unwrap().commit_text.as_deref(),
+                    core.acknowledge(core.select_candidate(index).unwrap()).commit_text.as_deref(),
                     Some(word)
                 );
             }
@@ -12108,7 +13761,7 @@ mod device_regression_tests {
                         action = core.process_key(0xff56, 0, SwipeDir::None).unwrap();
                     };
                     assert_eq!(
-                        core.select_candidate(index).unwrap().commit_text.as_deref(),
+                        core.acknowledge(core.select_candidate(index).unwrap()).commit_text.as_deref(),
                         Some(selected)
                     );
                 }
@@ -12322,7 +13975,7 @@ mod input_feature_tests {
             code.chars().map(|c| self.key(c as u32)).last().unwrap()
         }
         fn key(&self, code: u32) -> InputAction {
-            self.core.process_key(code, 0, SwipeDir::None).unwrap()
+            self.core.acknowledge(self.core.process_key(code, 0, SwipeDir::None).unwrap())
         }
         fn choose(&self, text: &str) -> InputAction {
             let index = self
@@ -12334,7 +13987,7 @@ mod input_feature_tests {
                 .iter()
                 .position(|c| c.text == text)
                 .unwrap_or_else(|| panic!("missing {text}"));
-            self.core.select_candidate(index).unwrap()
+            self.core.acknowledge(self.core.select_candidate(index).unwrap())
         }
         fn add_words(&self, words: &[(&str, &str)]) {
             let entries: Vec<_> = words
@@ -12881,7 +14534,7 @@ mod p1_privacy_tests {
         assert_eq!(core.predict_request(request()).text, "世界");
         assert_eq!(core.context_next_hints("你好", None)[0].ch, "世");
         type_code("nihao");
-        let committed = core.select_candidate(0).unwrap().commit_text.unwrap();
+        let committed = core.acknowledge(core.select_candidate(0).unwrap()).commit_text.unwrap();
         assert_eq!(
             core.input.lock().profile.latest("editor"),
             Some(committed.as_str())

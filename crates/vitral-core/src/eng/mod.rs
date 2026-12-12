@@ -1,3 +1,4 @@
+pub mod clues;
 pub(crate) mod english;
 pub mod gram;
 #[cfg(any(feature = "native-onnx", test))]
@@ -6,6 +7,7 @@ mod neural_rerank;
 pub mod opencc_ffi;
 pub mod pure_rust;
 pub mod quanpin;
+pub mod segmenter;
 pub mod spatial;
 pub use spatial::{SpatialAlt, TouchKeyHint};
 #[cfg(all(target_os = "linux", feature = "native-rime"))]
@@ -19,6 +21,9 @@ use crate::hw::ids_exta::IdsIndex;
 use crate::imp::polyphone::default_assets_dir_candidates;
 use crate::imp::xiaohe;
 use crate::imp::ImportedLexiconIndex;
+use crate::living::{CompositionSpan, SpanOrigin};
+use crate::palette::CandidateEffect;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use crate::ret::{expand_time_macro, match_paired_punctuation, RetentionEngine};
 use crate::sync::RelayDevice;
 use pinyin::{ToPinyin, ToPinyinMulti};
@@ -535,8 +540,10 @@ pub struct PreeditState {
     pub retroactive_slots: Vec<usize>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CandidateItem {
+    #[serde(skip)]
+    pub(crate) scoped_sources: Vec<crate::memory::TermSourceRef>,
     pub index: usize,
     pub text: String,
     pub comment: String,
@@ -546,8 +553,30 @@ pub struct CandidateItem {
     pub quick_paste_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function_action: Option<crate::shortcuts::ShortcutAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<CandidateEffect>,
+    #[serde(default)]
+    pub candidate_id: u64,
+    #[serde(default)]
+    pub snapshot_revision: u64,
     pub shortcut_code: Option<String>,
     pub frecency_score: f64,
+}
+
+impl CandidateItem {
+    fn stamp(&mut self, revision: u64, schema: SchemaKind, code: &str, consumed: usize, canonical: &str) {
+        self.snapshot_revision = revision;
+        let mut hash = DefaultHasher::new();
+        (schema.as_str(), code, consumed, canonical, &self.text, &self.effect,
+            &self.function_action, &self.quick_paste_id, &self.shortcut_code).hash(&mut hash);
+        // JSON clients use IEEE-754 numbers for ids.
+        self.candidate_id = (hash.finish() & ((1 << 53) - 1)).max(1);
+    }
+
+    pub fn is_committable_text(&self) -> bool {
+        self.function_action.is_none()
+            && self.effect.as_ref().is_none_or(CandidateEffect::is_committable_text)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -565,6 +594,12 @@ fn is_false(value: &bool) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InputAction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_id: Option<u64>,
+    #[serde(default)]
+    pub composition_revision: u64,
+    #[serde(default)]
+    pub is_partial: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function_action: Option<crate::shortcuts::ShortcutAction>,
     pub lang_mode: LangMode,
     pub schema: String,
@@ -576,6 +611,12 @@ pub struct InputAction {
     pub undo_commit_chars: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo_commit_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clue_chips: Vec<clues::ClueChip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_clue: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub living_spans: Vec<CompositionSpan>,
     pub candidates: Vec<CandidateItem>,
     pub page: PageInfo,
     pub paired_punctuation: Option<String>,
@@ -621,6 +662,7 @@ enum CandidateOrigin {
         rime_page_idx: usize,
     },
     PureRust {
+        segments: Vec<String>,
         consumed_len: usize,
         lm_score: f64,
         #[cfg(any(feature = "native-onnx", test))]
@@ -674,6 +716,7 @@ impl CandidateOrigin {
 impl DecodedCandidate {
     fn into_portable_pair(self) -> (CandidateItem, CandidateOrigin) {
         let origin = CandidateOrigin::PureRust {
+            segments: self.segments,
             consumed_len: self.consumed_len,
             lm_score: self.lm_score,
             #[cfg(any(feature = "native-onnx", test))]
@@ -685,6 +728,20 @@ impl DecodedCandidate {
         };
         (self.item, origin)
     }
+}
+
+fn decoded_spans(
+    raw: &str, text: &str, syllables: Vec<String>, segments: Vec<String>,
+) -> Vec<CompositionSpan> {
+    let decoded = quanpin::QuanpinCandidate {
+        text: text.into(), consumed_len: raw.len(), syllables, segments,
+        ..Default::default()
+    };
+    let mut session = crate::living::LivingSession::new();
+    if session.set_spans_from_decode(raw, &decoded).is_err() {
+        return Vec::new();
+    }
+    session.active.unwrap().spans
 }
 
 struct UndoCommit {
@@ -701,7 +758,23 @@ struct PendingUndoRegret {
     context: Option<String>,
 }
 
+#[derive(Default)]
+pub(crate) struct CommitLearning {
+    candidate: Option<CandidateLearning>,
+    phrase: Option<(String, String)>,
+    casing: Option<String>,
+    undo: Option<UndoCommit>,
+    pub sources: Vec<crate::memory::TermSourceRef>,
+}
+
+struct CandidateLearning {
+    canonical: String,
+    code: String,
+    feedback: Option<([f64; 9], Option<[f64; 9]>)>,
+}
+
 pub struct EngineState {
+    pub(crate) deferred: Option<CommitLearning>,
     pub config: EngineConfig,
     pub resolved_assets_dir: Option<PathBuf>,
     pub model_paths: crate::models::ModelPaths,
@@ -725,6 +798,7 @@ pub struct EngineState {
     #[cfg(feature = "native-onnx")]
     semantic_requested: u64,
     cached_context_vec: Option<[i8; 32]>,
+    cached_encoder_id: &'static str,
     cached_mlm_priors: HashMap<char, f32>,
     #[cfg(feature = "native-onnx")]
     neural_rerank_cache: neural_rerank::Cache,
@@ -742,6 +816,11 @@ pub struct EngineState {
     pending_phrase_selections: usize,
     pub cursor_utf8: usize,
     pub current_candidates: Vec<CandidateItem>,
+    snapshot_revision: u64,
+    clue_chips: Vec<clues::ClueChip>,
+    clue_source: Vec<(CandidateItem, CandidateOrigin)>,
+    living_spans: Vec<CompositionSpan>,
+    upgrade_suggestion: Option<CandidateItem>,
     pub current_page: PageInfo,
     pub pure_rust: PureRustEngine,
     pub(crate) lookup_hints: Vec<crate::hw::Mode1Candidate>,
@@ -811,6 +890,7 @@ impl EngineState {
         pure_rust.typo_correction_level = config.validated_typo_correction_level().unwrap_or_default();
         pure_rust.syllable_split = config.syllable_split;
         let mut engine = Self {
+            deferred: None,
             schema: config.schema,
             opencc_mode: config.opencc_mode,
             model_paths: crate::models::ModelPaths::bundled(resolved_assets_dir.as_deref()),
@@ -834,6 +914,7 @@ impl EngineState {
             #[cfg(feature = "native-onnx")]
             semantic_requested: 0,
             cached_context_vec: None,
+            cached_encoder_id: crate::ret::CHAR_BIGRAM_ENCODER,
             cached_mlm_priors: HashMap::new(),
             #[cfg(feature = "native-onnx")]
             neural_rerank_cache: neural_rerank::Cache::default(),
@@ -851,6 +932,11 @@ impl EngineState {
             pending_phrase_selections: 0,
             cursor_utf8: 0,
             current_candidates: Vec::new(),
+            snapshot_revision: 0,
+            clue_chips: Vec::new(),
+            clue_source: Vec::new(),
+            living_spans: Vec::new(),
+            upgrade_suggestion: None,
             current_page: PageInfo {
                 page_index: 0,
                 page_size: 0,
@@ -888,12 +974,14 @@ impl EngineState {
         retention: &mut RetentionEngine,
     ) -> Result<InputAction, VitralError> {
         if self.raw_input.is_empty() && self.composing.is_empty() {
+            self.clue_chips.clear();
+            self.clue_source.clear();
             let (pairs, _) = self.build_overlay_candidates(clipboard, imported, retention, false);
             self.set_current_candidates(pairs.into_iter().filter(|(c, _)| c.quick_paste_id.is_some()).collect());
             return Ok(self.empty_action(None));
         }
         if self.is_passthrough_active() {
-            return Ok(self.build_passthrough_action());
+            return Ok(self.build_passthrough_action(imported, retention));
         }
         #[cfg(all(target_os = "linux", feature = "native-rime"))]
         if let (Some(sid), Some(assets), Some(_)) = (
@@ -905,10 +993,33 @@ impl EngineState {
         self.process_key_pure_rust(0, clipboard, imported, retention)
     }
 
+    pub fn set_editor_surrounding_context(&mut self, before: &str, after: &str) {
+        self.invalidate_neural_rerank();
+        let private = self.is_active_privacy_app();
+        let (before, after) = if private { ("", "") } else { (before, after) };
+        let start = before.char_indices().rev().nth(15).map_or(0, |(i, _)| i);
+        self.pure_rust.editor_before = before[start..].to_owned();
+        self.pure_rust.editor_after = after.chars().take(4).collect();
+    }
+
+    pub(crate) fn set_scoped_memory_boosts(&mut self, mut boosts: Vec<(String, String, f64, crate::memory::TermSourceRef)>) {
+        self.invalidate_neural_rerank();
+        if self.is_active_privacy_app() {
+            boosts.clear();
+        }
+        boosts.retain_mut(|(text, reading, boost, _)| {
+            *reading = reading.split([' ', '\'']).map(xiaohe::normalize_syllable).collect();
+            !text.is_empty() && !reading.is_empty() && boost.is_finite() && *boost > 0.0
+        });
+        self.pure_rust.scoped_memory = boosts;
+    }
+
     pub(crate) fn speech_context_before(&self) -> String { self.context_window.iter().collect() }
 
     pub(crate) fn reset_commit_context(&mut self) {
         self.context_window.clear();
+        self.pure_rust.editor_before.clear();
+        self.pure_rust.editor_after.clear();
         self.refresh_semantic_context();
         self.last_commit_features = None;
         self.undo_commit = None;
@@ -921,6 +1032,13 @@ impl EngineState {
 
     /// Host deletion feedback counts Unicode characters, including whole-word deletion.
     pub fn notify_deleted_chars(&mut self, count: usize) {
+        if count > 0 && self.raw_input.is_empty() {
+            self.context_window.truncate(self.context_window.len().saturating_sub(count));
+            let before = &mut self.pure_rust.editor_before;
+            let keep = before.char_indices().rev().nth(count - 1).map_or(0, |(i, _)| i);
+            before.truncate(keep);
+            self.refresh_semantic_context();
+        }
         if count > 0 {
             self.undo_commit = None;
             self.last_committed_char = None;
@@ -934,9 +1052,15 @@ impl EngineState {
     }
 
     fn previous_context(&self, now_ms: u64) -> Option<&str> {
-        (now_ms.saturating_sub(self.last_committed_ms) <= 6000)
-            .then_some(self.last_committed_word.as_deref())
-            .flatten()
+        let word = self.last_committed_word.as_deref()?;
+        if now_ms.saturating_sub(self.last_committed_ms) > 6000 {
+            return None;
+        }
+        if self.regret_backspaces == 0 {
+            return Some(word);
+        }
+        let (end, _) = word.char_indices().rev().nth(self.regret_backspaces - 1)?;
+        (end > 0).then_some(&word[..end])
     }
 
     fn prefix_prediction_context(&self, now_ms: u64) -> Option<String> {
@@ -967,6 +1091,27 @@ impl EngineState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_learning(&mut self, learning: CommitLearning,
+        imported: &ImportedLexiconIndex, retention: &mut RetentionEngine) {
+        let now = RetentionEngine::now_epoch_ms();
+        if let Some(c) = learning.candidate {
+            self.record_candidate_commit(&c.canonical, &c.code, c.feedback, imported, retention, now);
+            self.undo_commit = learning.undo;
+        }
+        if let Some((word, code)) = learning.phrase {
+            self.register_composition(word, &code, imported, retention);
+        }
+        if let Some(raw) = learning.casing { retention.record_english_casing(&raw); }
+    }
+
+    pub(crate) fn learn_casing(&mut self, retention: &mut RetentionEngine) {
+        if let Some(pending) = &mut self.deferred {
+            pending.casing = Some(self.raw_input.clone());
+        } else {
+            retention.record_english_casing(&self.raw_input);
+        }
+    }
+
     pub(crate) fn record_candidate_commit(
         &mut self,
         canonical: &str,
@@ -976,6 +1121,12 @@ impl EngineState {
         retention: &mut RetentionEngine,
         now_ms: u64,
     ) {
+        if let Some(learning) = &mut self.deferred {
+            learning.candidate = Some(CandidateLearning {
+                canonical: canonical.into(), code: code.into(), feedback,
+            });
+            return;
+        }
         self.undo_commit = None;
         self.settle_undo_regret(Some(canonical), retention);
         if self.is_active_privacy_app() {
@@ -1006,7 +1157,7 @@ impl EngineState {
         let before_window = self.context_window.clone();
         let feedback = if fully_deleted { None } else { feedback };
         let chosen = feedback.map(|f| f.0).unwrap_or_else(|| {
-            retention.extract_candidate_features(
+            retention.extract_candidate_features_with_encoder(
                 canonical,
                 code,
                 prev.as_deref(),
@@ -1014,6 +1165,7 @@ impl EngineState {
                 now_ms,
                 self.config.adaptive_learning,
                 self.cached_context_vec.as_ref(),
+                self.cached_encoder_id,
                 Some(&self.cached_mlm_priors),
                 None,
             )
@@ -1029,8 +1181,8 @@ impl EngineState {
             }
             if !canonical.is_empty() && canonical.chars().all(crate::ret::is_cjk) {
                 if let Some(vector) = self.cached_context_vec {
-                    retention.record_semantic_memory(
-                        vector,
+                    retention.record_semantic_memory_with_encoder(
+                        self.cached_encoder_id, vector,
                         canonical,
                         self.active_app_id.as_deref(),
                         now_ms,
@@ -1120,6 +1272,9 @@ impl EngineState {
         imported: &ImportedLexiconIndex,
         retention: &mut RetentionEngine,
     ) {
+        if let Some(learning) = &mut self.deferred {
+            learning.sources.clone_from(&self.current_candidates[selected_index].scoped_sources);
+        }
         let code = self.candidate_code_at(selected_index).to_string();
         self.record_candidate_commit(
             canonical,
@@ -1147,6 +1302,7 @@ impl EngineState {
             self.semantic_epoch = self.semantic_epoch.wrapping_add(1);
         }
         self.cached_context_vec = None;
+        self.cached_encoder_id = crate::ret::CHAR_BIGRAM_ENCODER;
         self.cached_mlm_priors.clear();
         if !self.config.adaptive_learning || self.context_window.is_empty() {
             return;
@@ -1186,7 +1342,12 @@ impl EngineState {
         self.semantic_requested = self.semantic_epoch;
     }
 
+    pub fn take_upgrade_suggestion(&mut self) -> Option<CandidateItem> {
+        self.upgrade_suggestion.take()
+    }
+
     fn invalidate_neural_rerank(&mut self) {
+        self.upgrade_suggestion = None;
         #[cfg(feature = "native-onnx")]
         {
             self.pending_neural_rerank = None;
@@ -1214,8 +1375,11 @@ impl EngineState {
         {
             return;
         }
-        // Only populate the cache; never mutate already-displayed candidates behind the host UI.
         self.neural_rerank_cache.store(&task.pool, task.missing, scores);
+        if task.snapshot_revision == self.snapshot_revision {
+            self.upgrade_suggestion = task.pool.upgrade_index(&self.neural_rerank_cache)
+                .and_then(|index| self.current_candidates.get(index)).cloned();
+        }
     }
 
     #[cfg(feature = "native-onnx")]
@@ -1227,6 +1391,7 @@ impl EngineState {
     ) {
         if self.semantic_epoch == epoch {
             self.cached_context_vec = Some(vector);
+            self.cached_encoder_id = crate::ret::RBT3_MLM_ENCODER;
             self.cached_mlm_priors = priors;
         }
     }
@@ -1238,7 +1403,7 @@ impl EngineState {
         now_ms: u64,
         rank: Option<usize>,
     ) -> [f64; 9] {
-        retention.extract_candidate_features(
+        retention.extract_candidate_features_with_encoder(
             word,
             self.base_code(),
             self.previous_context(now_ms),
@@ -1246,6 +1411,7 @@ impl EngineState {
             now_ms,
             self.config.adaptive_learning,
             self.cached_context_vec.as_ref(),
+            self.cached_encoder_id,
             Some(&self.cached_mlm_priors),
             rank,
         )
@@ -1311,7 +1477,7 @@ impl EngineState {
                 item.pinned
                     || item.is_clipboard_shortcut
                     || item.quick_paste_id.is_some()
-                    || item.function_action.is_some()
+                    || !item.is_committable_text()
                     || matches!(
                         origin,
                         CandidateOrigin::Overlay {
@@ -1353,7 +1519,7 @@ impl EngineState {
         self.candidate_origins.get(index).map(CandidateOrigin::canonical)
     }
 
-    fn clear_pending_phrase(&mut self) {
+    pub(crate) fn clear_pending_phrase(&mut self) {
         self.pending_phrase_text.clear();
         self.pending_phrase_code.clear();
         self.pending_phrase_selections = 0;
@@ -1387,7 +1553,17 @@ impl EngineState {
             && (2..=8).contains(&self.pending_phrase_text.chars().count())
         {
             let word = self.pending_phrase_text.clone();
-            let code = &self.pending_phrase_code;
+            let code = self.pending_phrase_code.clone();
+            if let Some(learning) = &mut self.deferred {
+                learning.phrase = Some((word,code));
+            } else {
+                self.register_composition(word,&code,imported,retention);
+            }
+        }
+    }
+
+    fn register_composition(&self, word: String, code: &str, imported: &ImportedLexiconIndex,
+                            retention: &mut RetentionEngine) {
             let compact = code.replace(['\'', ' '], "");
             let now = RetentionEngine::now_epoch_ms();
             let ann = crate::imp::polyphone::PolyphoneAnnotator::new(std::sync::Arc::clone(
@@ -1428,7 +1604,6 @@ impl EngineState {
                 (ann.untoned, compact)
             };
             retention.register_typed_phrase(&word, &quanpin, &xiaohe, now);
-        }
     }
 
     pub(crate) fn clear_composition_state(&mut self) {
@@ -1444,6 +1619,9 @@ impl EngineState {
         self.raw_touch_hints.clear();
         self.raw_cursor = 0;
         self.cursor_utf8 = 0;
+        self.clue_chips.clear();
+        self.clue_source.clear();
+        self.living_spans.clear();
         self.current_candidates.clear();
         self.candidate_origins.clear();
         self.candidate_features.clear();
@@ -1497,6 +1675,10 @@ impl EngineState {
         let private = self.is_active_privacy_app();
         let privacy_changed = was_private != private || (private && app_changed);
         if app_changed || privacy_changed {
+            if !self.pure_rust.scoped_memory.is_empty() {
+                self.clear_composition_state();
+            }
+            self.pure_rust.scoped_memory.clear();
             self.reset_commit_context();
             self.last_committed_char = None;
             self.pending_undo_regret = None;
@@ -1679,6 +1861,35 @@ impl EngineState {
         Ok(sid)
     }
 
+    /// Text from an editor or IME has Unicode scalar values, never X11 keysyms.
+    pub fn process_text_char(
+        &mut self, ch: char, modifiers: u32, swipe_dir: SwipeDir,
+        clipboard: &ClipboardManager, imported: &ImportedLexiconIndex, retention: &mut RetentionEngine,
+    ) -> Result<InputAction, VitralError> {
+        if ch.is_ascii() && !(ch.is_ascii_digit() && self.lang_mode == LangMode::Zh
+            && !self.raw_input.is_empty() && !self.raw_input.contains([';', FILTER_MARKER]))
+        {
+            return self.process_key(ch as u32, modifiers, swipe_dir, clipboard, imported, retention);
+        }
+        self.invalidate_neural_rerank();
+        if self.lang_mode == LangMode::En {
+            return Ok(self.empty_action(Some(ch.to_string())));
+        }
+        if !self.is_passthrough_active() && self.raw_input.ends_with(';')
+            && clues::ClueQuery::parse(&ch.to_string()).is_some()
+        {
+            self.insert_raw_char(ch, TouchKeyHint::default());
+            return self.process_key_pure_rust(0, clipboard, imported, retention);
+        }
+        if self.is_passthrough_active() || ch.is_ascii_digit() {
+            return Ok(self.insert_token_char(ch, imported, retention));
+        }
+        if let Some(pair) = match_paired_punctuation(ch) {
+            return self.commit_punctuation(pair, true, clipboard, imported, retention);
+        }
+        self.commit_punctuation(&ch.to_string(), false, clipboard, imported, retention)
+    }
+
     pub fn process_key(
         &mut self,
         keycode: u32,
@@ -1718,6 +1929,23 @@ impl EngineState {
             let can_filter = || !self.raw_input.is_empty()
                 && !self.is_passthrough_active() && self.component_code().is_none();
             match keycode {
+                0x3b if can_filter() && self.candidate_filter().is_none()
+                    && !self.raw_input.contains(';') && self.raw_cursor == self.raw_input.len()
+                    && self.current_candidates.iter().any(|item| item.is_committable_text()
+                        && item.text.chars().all(crate::ret::is_cjk)) =>
+                {
+                    #[cfg(all(target_os = "linux", feature = "native-rime"))]
+                    self.clear_native_composition();
+                    self.insert_raw_char(';', TouchKeyHint::default());
+                    self.pure_rust.page_index = 0;
+                    return self.process_key_pure_rust(0, clipboard, imported, retention);
+                }
+                _ if can_filter() && self.raw_input.ends_with(';') && char::from_u32(keycode)
+                    .is_some_and(|ch| crate::ret::is_cjk(ch) || matches!(ch, '1'..='5')) =>
+                {
+                    self.insert_raw_char(char::from_u32(keycode).unwrap(), TouchKeyHint::default());
+                    return self.process_key_pure_rust(0, clipboard, imported, retention);
+                }
                 0x5b | 0x5d if can_filter() => {
                     if let Some(action) = self.commit_word_edge(keycode == 0x5d, imported, retention) {
                         return Ok(action);
@@ -1755,7 +1983,7 @@ impl EngineState {
         }
         if keycode == 0x0d {
             if self.config.adaptive_learning && !self.is_active_privacy_app() {
-                retention.record_english_casing(&self.raw_input);
+                self.learn_casing(retention);
             }
             self.reset_commit_context();
         }
@@ -1829,8 +2057,28 @@ impl EngineState {
             return Ok(self.empty_action(char::from_u32(keycode).map(|c| c.to_string())));
         }
 
-        if let Some(act) = self.handle_passthrough_or_paired_punct(keycode, retention)? {
+        if let Some(act) = self.handle_passthrough_or_paired_punct(keycode, clipboard, imported, retention)? {
             return Ok(act);
+        }
+
+        if let Some(ch) = char::from_u32(keycode) {
+            if let Some(mark) = map_zh_punctuation(ch) {
+                return self.commit_punctuation(mark, false, clipboard, imported, retention);
+            }
+            if matches!(ch, '-' | '=') {
+                let paging = !self.raw_input.is_empty() && !self.current_candidates.is_empty()
+                    && if ch == '-' { self.current_page.has_prev } else { self.current_page.has_next };
+                if !paging {
+                    return self.commit_punctuation(&ch.to_string(), false, clipboard, imported, retention);
+                }
+                #[cfg(all(target_os = "linux", feature = "native-rime"))]
+                if self.rime_input_start.is_some() {
+                    if let Some(assets) = self.resolved_assets_dir.clone() {
+                        return self.process_key_native_rime(&assets, if ch == '-' { 0xff55 } else { 0xff56 },
+                            modifiers, clipboard, imported, retention);
+                    }
+                }
+            }
         }
 
         // Xiaohe requires an apostrophe because uu is the code for shu.
@@ -1851,7 +2099,9 @@ impl EngineState {
         }
 
         #[cfg(all(target_os = "linux", feature = "native-rime"))]
-        if !self.is_active_privacy_app() {
+        if !self.is_active_privacy_app() && self.pure_rust.scoped_memory.is_empty()
+            && self.pure_rust.editor_before.is_empty() && self.pure_rust.editor_after.is_empty()
+        {
             if let Some(assets_dir) = self.resolved_assets_dir.clone() {
                 if !hint.is_empty() && self.rime_input_start.is_some() {
                     self.clear_native_composition();
@@ -1884,9 +2134,12 @@ impl EngineState {
         retention: &mut RetentionEngine,
     ) -> Option<InputAction> {
         let (index, item) = self.current_candidates.iter().enumerate().find(|(index, item)| {
-            item.function_action.is_none() && item.quick_paste_id.is_none()
+            item.is_committable_text() && item.quick_paste_id.is_none()
                 && !item.is_clipboard_shortcut && !self.is_clipboard_candidate(*index)
         })?;
+        if let Some(learning) = &mut self.deferred {
+            learning.sources.clone_from(&item.scoped_sources);
+        }
         let word = self.candidate_origins.get(index)?.canonical();
         let edge = |text: &str| {
             let mut chars = text.chars();
@@ -2070,6 +2323,50 @@ impl EngineState {
         self.raw_input[..self.raw_cursor].char_indices().next_back().map_or(0, |(index, _)| index)
     }
 
+    pub fn current_living_spans(&self) -> Vec<CompositionSpan> {
+        if self.raw_input.is_empty() {
+            return Vec::new();
+        }
+        let mut spans = if self.is_passthrough_active() {
+            self.living_spans.clone()
+        } else {
+            let Some((index, item)) = self.current_candidates.iter().enumerate().find(|(_, item)| {
+                item.is_committable_text() && !item.is_clipboard_shortcut && item.quick_paste_id.is_none()
+            }) else { return Vec::new() };
+            let code = self.candidate_code_at(index);
+            let segments = match self.candidate_origins.get(index) {
+                Some(CandidateOrigin::PureRust { segments, .. }) => segments.clone(),
+                _ => Vec::new(),
+            };
+            let syllables = item.comment.split_whitespace()
+                .filter(|s| xiaohe::canonical_syllable_set().contains(s))
+                .map(str::to_owned).collect();
+            let mut spans = if item.text.chars().all(crate::ret::is_cjk) {
+                decoded_spans(code, &item.text, syllables, segments)
+            } else {
+                vec![CompositionSpan { raw_code: code.into(),
+                    ..CompositionSpan::new(&item.text, SpanOrigin::Literal) }]
+            };
+            if let [span] = spans.as_mut_slice() {
+                span.alternatives = self.current_candidates.iter().enumerate()
+                    .filter(|(i, other)| *i != index && other.is_committable_text()
+                        && !other.is_clipboard_shortcut && self.candidate_code_at(*i) == code
+                        && other.text.chars().all(crate::ret::is_cjk))
+                    .map(|(_, other)| other.text.clone()).collect();
+            }
+            if let Some(tail) = self.base_code().strip_prefix(code).filter(|s| !s.is_empty()) {
+                spans.push(CompositionSpan {
+                    surface: tail.into(), raw_code: tail.into(), ..Default::default()
+                });
+            }
+            spans
+        };
+        for (i, span) in spans.iter_mut().enumerate() {
+            span.id = i as u64 + 1;
+        }
+        spans
+    }
+
     pub fn raw_input(&self) -> &str {
         &self.raw_input
     }
@@ -2103,7 +2400,7 @@ impl EngineState {
     }
 
     fn base_code(&self) -> &str {
-        self.raw_input.split_once(FILTER_MARKER).map_or(&self.raw_input, |(code, _)| code)
+        self.raw_input.split_once([FILTER_MARKER, ';']).map_or(&self.raw_input, |(code, _)| code)
     }
 
     fn candidate_filter(&self) -> Option<&str> {
@@ -2111,7 +2408,7 @@ impl EngineState {
     }
 
     pub(crate) fn is_filter_tone_key(&self, keycode: u32) -> bool {
-        (0x31..=0x35).contains(&keycode) && self.raw_input.ends_with(FILTER_MARKER)
+        (0x31..=0x35).contains(&keycode) && self.raw_input.ends_with([FILTER_MARKER, ';'])
             && self.raw_input.len() > 1 && !self.is_passthrough_active()
     }
 
@@ -2143,23 +2440,41 @@ impl EngineState {
     }
 
     pub(crate) fn is_passthrough_active(&self) -> bool {
-        self.raw_input.chars().any(|c| {
-            c.is_ascii_uppercase() || matches!(c, ':' | '/' | '@' | '_' | '?' | '.')
-        }) || self
-            .current_candidates
-            .first()
-            .is_some_and(|c| c.comment == "En/Token")
+        !self.raw_input.contains(FILTER_MARKER)
+            && !self.raw_input.split_once(';').is_some_and(|(code, _)|
+                code.bytes().all(|b| b.is_ascii_lowercase() || b == b'\''))
+            && segmenter::should_use_segmented_decode(&self.raw_input)
     }
 
     fn should_enter_passthrough(&self, ch: char) -> bool {
         if self.is_passthrough_active() {
             return true;
         }
-        if ch.is_ascii_uppercase() {
+        if self.raw_input.contains([';', FILTER_MARKER]) {
+            return false;
+        }
+        if ch.is_ascii_uppercase() || matches!(ch, '/' | '~') {
             return true;
         }
         if !self.raw_input.is_empty() {
-            if matches!(ch, ':' | '/' | '@' | '_') {
+            if ch.is_ascii_digit() {
+                // Numeric selection remains available for complete spellings like nv and lv.
+                let version = self.raw_input.strip_suffix('v').is_some_and(|prefix| {
+                    prefix.is_empty() || ((2..=48).contains(&prefix.len())
+                        && prefix.is_ascii() && quanpin::legal_quanpin(prefix)
+                        && !self.current_candidates.iter().any(|item| {
+                            let reading: Vec<_> = item.comment.split_whitespace().map(str::to_owned).collect();
+                            quanpin::matches_exact_reading(&reading, &self.raw_input,
+                                self.schema == SchemaKind::DoublePinyinFlypy)
+                        }))
+                });
+                if version || self.current_candidates.first().is_some_and(|c| matches!(c.text.as_str(),
+                    "下午" | "上午" | "早上" | "中午" | "晚上" | "凌晨"))
+                {
+                    return true;
+                }
+            }
+            if matches!(ch, ':' | '@' | '_') {
                 return true;
             }
             if ch == '.'
@@ -2175,42 +2490,91 @@ impl EngineState {
         false
     }
 
-    fn build_passthrough_action(&mut self) -> InputAction {
-        let page_size = self.candidate_page_size();
-        self.composing = self.raw_input.clone();
-        self.cursor_utf8 = self.raw_cursor;
-        let token = self.raw_input.clone();
-        let item = CandidateItem {
-            index: 0,
-            text: token.clone(),
-            comment: "En/Token".to_string(),
-            pinned: false,
-            is_clipboard_shortcut: false,
-            quick_paste_id: None,
-            function_action: None,
-            shortcut_code: None,
-            frecency_score: 0.0,
+    fn insert_token_char(
+        &mut self, ch: char, imported: &ImportedLexiconIndex, retention: &RetentionEngine,
+    ) -> InputAction {
+        #[cfg(all(target_os = "linux", feature = "native-rime"))]
+        if self.rime_input_start.is_some() {
+            self.clear_native_composition();
+        }
+        self.insert_raw_char(ch, TouchKeyHint::default());
+        self.build_passthrough_action(imported, retention)
+    }
+
+    fn build_passthrough_action(
+        &mut self, imported: &ImportedLexiconIndex, retention: &RetentionEngine,
+    ) -> InputAction {
+        self.clue_source.clear();
+        self.clue_chips.clear();
+        self.pure_rust.page_index = 0;
+        let (items, spans) = self.pure_rust.segmented_candidates(
+            &self.raw_input, self.opencc_mode, Some(imported), Some(retention),
+        );
+        let pairs = items.into_iter().map(|candidate| {
+            let text = candidate.item.text.clone();
+            (candidate.item, CandidateOrigin::Overlay {
+                features: [0.0; 9], canonical: text.clone(), commit_text: text,
+                is_clipboard: true, imported: false,
+            })
+        }).collect();
+        self.living_spans = spans;
+        self.show_portable_page(pairs)
+    }
+
+    fn commit_punctuation(
+        &mut self, mark: &str, pair: bool, clipboard: &ClipboardManager,
+        imported: &ImportedLexiconIndex, retention: &mut RetentionEngine,
+    ) -> Result<InputAction, VitralError> {
+        let selected = (!self.raw_input.is_empty()).then(|| self.current_candidates.iter()
+            .position(CandidateItem::is_committable_text)).flatten();
+        let clipboard_commit = selected.is_some_and(|i| self.is_clipboard_shortcut_candidate(i));
+        let mut text = if let Some(index) = selected {
+            let selected = self.select_candidate_on_backend(index, clipboard, imported, retention)?;
+            // Rime holds confirmed text inside preedit until the remaining syllables
+            // are selected. Detach just that prefix before inserting punctuation.
+            #[cfg(all(target_os = "linux", feature = "native-rime"))]
+            let selected = if selected.is_none() && self.rime_input_start.is_some() {
+                let prefix = self.confirmed_non_ascii_prefix();
+                self.clear_native_composition();
+                self.composing.clear();
+                self.pure_rust.confirmed_prefix.clear();
+                self.process_key_pure_rust(0, clipboard, imported, retention)?;
+                Some(prefix)
+            } else {
+                selected
+            };
+            self.clear_pending_phrase();
+            self.pure_rust.confirmed_prefix.clear();
+            selected.unwrap_or_default()
+        } else {
+            let raw = if self.current_candidates.is_empty() { self.raw_commit_text() } else { String::new() };
+            self.settle_undo_regret(None, retention);
+            self.clear_composition_state();
+            raw
         };
-        let origin = CandidateOrigin::Overlay {
-            features: [0.0; 9],
-            canonical: token.clone(),
-            commit_text: token,
-            is_clipboard: true,
-            imported: false,
-        };
-        self.set_current_candidates(vec![(item, origin)]);
-        self.current_page = PageInfo {
-            page_index: 0,
-            page_size,
-            has_prev: false,
-            has_next: false,
-        };
-        self.empty_action(None)
+        let disable_pair = pair && self.active_app_id.as_deref().is_some_and(|app| {
+            app_matches(app, &[], &self.config.disable_paired_punct_apps)
+                || (self.config.disable_paired_punct_in_ide && is_dev_app(app))
+        });
+        if disable_pair {
+            text.extend(mark.chars().take(1));
+        } else {
+            text.push_str(mark);
+        }
+        let mut action = self.commit_action(Some(text), !clipboard_commit);
+        action.clipboard_commit = clipboard_commit;
+        if pair && !disable_pair {
+            action.paired_punctuation = Some(mark.into());
+            action.cursor_delta = -1;
+        }
+        Ok(action)
     }
 
     fn handle_passthrough_or_paired_punct(
         &mut self,
         keycode: u32,
+        clipboard: &ClipboardManager,
+        imported: &ImportedLexiconIndex,
         retention: &mut RetentionEngine,
     ) -> Result<Option<InputAction>, VitralError> {
         let is_backspace = keycode == 0x08 || keycode == 0xFF08;
@@ -2234,47 +2598,47 @@ impl EngineState {
                     self.clear_composition_state();
                     return Ok(Some(self.empty_action(None)));
                 }
-                return Ok(Some(self.build_passthrough_action()));
+                if !self.is_passthrough_active() {
+                    self.living_spans.clear();
+                    return self.process_key_pure_rust(0, clipboard, imported, retention).map(Some);
+                }
+                return Ok(Some(self.build_passthrough_action(imported, retention)));
             }
             if is_space || is_return {
-                let committed = self.raw_input.clone();
+                let committed = if is_space {
+                    self.current_candidates.iter().find(|item| item.is_committable_text())
+                        .map_or_else(|| self.raw_input.clone(), |item| item.text.clone())
+                } else {
+                    self.raw_input.clone()
+                };
                 self.settle_undo_regret(None, retention);
                 self.clear_composition_state();
                 return Ok(Some(self.commit_action(Some(committed), false)));
             }
             if let Some(ch) = char::from_u32(keycode) {
                 if !ch.is_control() {
-                    self.insert_raw_char(ch, TouchKeyHint::default());
-                    return Ok(Some(self.build_passthrough_action()));
+                    if self.current_candidates.len() > 1 && ch.is_ascii_punctuation()
+                        && !segmenter::segment_mixed_input(&self.raw_input).last().is_some_and(|s|
+                            matches!(s.kind, segmenter::SegmentKind::Url | segmenter::SegmentKind::FilePath))
+                    {
+                        if let Some(mark) = map_zh_punctuation(ch).filter(|_| !matches!(ch, '.' | ':')) {
+                            return self.commit_punctuation(mark, false, clipboard, imported, retention).map(Some);
+                        }
+                        if let Some(pair) = match_paired_punctuation(ch) {
+                            return self.commit_punctuation(pair, true, clipboard, imported, retention).map(Some);
+                        }
+                    }
+                    return Ok(Some(self.insert_token_char(ch, imported, retention)));
                 }
             }
-            return Ok(Some(self.build_passthrough_action()));
+            return Ok(Some(self.build_passthrough_action(imported, retention)));
         }
 
         if let Some(ch) = char::from_u32(keycode)
             .filter(|_| !matches!(keycode, KEY_LEFT | KEY_RIGHT | KEY_HOME | KEY_END | KEY_DELETE))
         {
             if !ch.is_control() && self.should_enter_passthrough(ch) {
-                self.insert_raw_char(ch, TouchKeyHint::default());
-                #[cfg(all(target_os = "linux", feature = "native-rime"))]
-                if let (Some(sid), Some(ref assets_dir)) =
-                    (self.rime_session_id, &self.resolved_assets_dir)
-                {
-                    let _ = rime_ffi::with_runtime(
-                        assets_dir,
-                        &self.config.cache_dir,
-                        &self.config.data_dir,
-                        |rt| {
-                            rt.clear_composition(sid);
-                            Ok(())
-                        },
-                    );
-                }
-                #[cfg(all(target_os = "linux", feature = "native-rime"))]
-                {
-                    self.rime_input_start = None;
-                }
-                return Ok(Some(self.build_passthrough_action()));
+                return Ok(Some(self.insert_token_char(ch, imported, retention)));
             }
 
             let single_quote = matches!(ch, '\'' | '‘' | '『');
@@ -2287,35 +2651,7 @@ impl EngineState {
                     _ => match_paired_punctuation(ch),
                 };
                 if let Some(pair) = pair {
-                    let disable_pair = self.active_app_id.as_deref().is_some_and(|app| {
-                        app_matches(app, &[], &self.config.disable_paired_punct_apps)
-                            || (self.config.disable_paired_punct_in_ide && is_dev_app(app))
-                    });
-                    let prefix = if !self.raw_input.is_empty() {
-                        self.current_candidates.first().map(|c| c.text.clone())
-                    } else {
-                        None
-                    };
-                    let clipboard_commit = prefix.is_some() && self.is_clipboard_shortcut_candidate(0);
-                    if clipboard_commit {
-                        self.pending_undo_regret = None;
-                    } else {
-                        self.settle_undo_regret(None, retention);
-                    }
-                    self.clear_composition_state();
-                    let mut committed = prefix.unwrap_or_default();
-                    if disable_pair {
-                        committed.extend(pair.chars().take(1));
-                        let mut act = self.commit_action(Some(committed), !clipboard_commit);
-                        act.clipboard_commit = clipboard_commit;
-                        return Ok(Some(act));
-                    }
-                    committed.push_str(pair);
-                    let mut act = self.commit_action(Some(committed), !clipboard_commit);
-                    act.clipboard_commit = clipboard_commit;
-                    act.paired_punctuation = Some(pair.to_string());
-                    act.cursor_delta = -1;
-                    return Ok(Some(act));
+                    return self.commit_punctuation(pair, true, clipboard, imported, retention).map(Some);
                 }
             }
         }
@@ -2449,6 +2785,34 @@ impl EngineState {
         }
 
         self.sync_rime_preedit(&snap);
+        self.clue_source.clear();
+        self.clue_chips.clear();
+        if snap.page_index == 0 {
+            let code = self.base_code();
+            let single = match self.schema {
+                SchemaKind::RimeIce => xiaohe::canonical_syllable_set().contains(code),
+                SchemaKind::DoublePinyinFlypy => code.len() == 2 && xiaohe::xiaohe_reverse_map().contains_key(code),
+            };
+            if single {
+                let readings = if self.schema == SchemaKind::RimeIce {
+                    std::slice::from_ref(&code)
+                } else {
+                    xiaohe::xiaohe_reverse_map()[code].as_slice()
+                };
+                let mut pairs = Vec::new();
+                for &reading in readings {
+                    for (word, _) in self.pure_rust.get_corpus().spaced_pinyin_words(reading) {
+                        if imported.matches_reading(word, code, self.schema == SchemaKind::DoublePinyinFlypy) {
+                            if let Some(c) = DecodedCandidate::language(word, self.convert_opencc(word),
+                                reading, code.len(), Some(retention)) {
+                                pairs.push(c.into_portable_pair());
+                            }
+                        }
+                    }
+                }
+                self.prepare_clues(&mut pairs, retention);
+            }
+        }
 
         let page_size = TOKENS.ergonomics.desktop_candidate_page_size as usize;
         let now_ms = RetentionEngine::now_epoch_ms();
@@ -2471,6 +2835,7 @@ impl EngineState {
                     function_action: None,
                     shortcut_code: None,
                     frecency_score: frec,
+                    ..CandidateItem::default()
                 };
                 let origin = CandidateOrigin::Rime {
                     features: [0.0; 9],
@@ -2585,8 +2950,10 @@ impl EngineState {
                         function_action: None,
                         shortcut_code: None,
                         frecency_score: frec,
+                        ..CandidateItem::default()
                     };
                     let origin = CandidateOrigin::PureRust {
+                        segments: Vec::new(),
                         consumed_len: *consumed_len,
                         lm_score: *lm_score,
                         #[cfg(any(feature = "native-onnx", test))]
@@ -2647,8 +3014,10 @@ impl EngineState {
                                 function_action: None,
                                 shortcut_code: None,
                                 frecency_score: self.contextual_score(retention, &word, now_ms),
+                                ..CandidateItem::default()
                             },
                             CandidateOrigin::PureRust {
+                                segments: Vec::new(),
                                 consumed_len: self.raw_input.len(),
                                 lm_score: score,
                                 #[cfg(any(feature = "native-onnx", test))]
@@ -2807,6 +3176,7 @@ impl EngineState {
                         continue;
                     }
                     let origin = CandidateOrigin::PureRust {
+                        segments: candidate.segments.clone(),
                         consumed_len: candidate.consumed_len,
                         lm_score: candidate.lm_score,
                         #[cfg(any(feature = "native-onnx", test))]
@@ -2864,6 +3234,7 @@ impl EngineState {
                     if let Some(candidate) = decoded.first() {
                         let mut item = candidate.item.clone();
                         let mut origin = CandidateOrigin::PureRust {
+                            segments: candidate.segments.clone(),
                             consumed_len: candidate.consumed_len,
                             lm_score: candidate.lm_score,
                             #[cfg(any(feature = "native-onnx", test))]
@@ -2954,8 +3325,14 @@ impl EngineState {
         self.current_candidates.clear();
         self.candidate_origins.clear();
         self.candidate_features.clear();
+        self.snapshot_revision = self.snapshot_revision.wrapping_add(1).max(1);
         for (i, (mut item, orig)) in pairs.into_iter().enumerate() {
             item.index = i;
+            let consumed = match &orig {
+                CandidateOrigin::PureRust { consumed_len, .. } => *consumed_len,
+                _ => self.base_code().len(),
+            };
+            item.stamp(self.snapshot_revision, self.schema, self.base_code(), consumed, orig.canonical());
             self.candidate_features.push(*orig.features());
             self.current_candidates.push(item);
             self.candidate_origins.push(orig);
@@ -3085,7 +3462,7 @@ impl EngineState {
         if matches!(keycode, 0x08 | 0xff08 | KEY_DELETE) {
             let backward = keycode != KEY_DELETE;
             let removed_at = if backward { self.previous_raw_boundary() } else { self.raw_cursor };
-            let removing_marker = self.raw_input[removed_at..].starts_with(FILTER_MARKER);
+            let removing_marker = self.raw_input[removed_at..].starts_with([FILTER_MARKER, ';']);
             if !self.delete_raw_char(backward) {
                 return Ok(self.empty_action(None));
             }
@@ -3117,11 +3494,13 @@ impl EngineState {
             };
             self.clear_composition_state();
             return Ok(self.empty_action(committed));
-        } else if keycode == 0xFF55 || keycode == ('-' as u32) {
+        } else if keycode == 0xFF55 || (keycode == '-' as u32 && !self.raw_input.is_empty()
+            && !self.current_candidates.is_empty() && self.current_page.has_prev) {
             if !self.raw_input.is_empty() && self.pure_rust.page_index > 0 {
                 self.pure_rust.page_index -= 1;
             }
-        } else if keycode == 0xFF56 || keycode == ('=' as u32) {
+        } else if keycode == 0xFF56 || (keycode == '=' as u32 && !self.raw_input.is_empty()
+            && !self.current_candidates.is_empty() && self.current_page.has_next) {
             if !self.raw_input.is_empty() && self.current_page.has_next {
                 self.pure_rust.page_index += 1;
             }
@@ -3148,21 +3527,9 @@ impl EngineState {
                     );
                 }
             } else if let Some(punctuation) = map_zh_punctuation(ch) {
-                let clipboard_commit = !self.raw_input.is_empty() && self.is_clipboard_shortcut_candidate(0);
-                let mut text = if self.raw_input.is_empty() {
-                    String::new()
-                } else if !self.candidate_origins.is_empty() {
-                    self.select_candidate_on_backend(0, clipboard, imported, retention)?
-                        .unwrap_or_default()
-                } else {
-                    self.settle_undo_regret(None, retention);
-                    self.raw_input.clone()
-                };
-                self.clear_composition_state();
-                text.push_str(punctuation);
-                let mut act = self.commit_action(Some(text), !clipboard_commit);
-                act.clipboard_commit = clipboard_commit;
-                return Ok(act);
+                return self.commit_punctuation(punctuation, false, clipboard, imported, retention);
+            } else if matches!(ch, '-' | '=') {
+                return self.commit_punctuation(&ch.to_string(), false, clipboard, imported, retention);
             } else if !ch.is_control() && self.raw_input.is_empty() {
                 let text = ch.to_string();
                 return Ok(self.empty_action(Some(text)));
@@ -3199,6 +3566,7 @@ impl EngineState {
                     function_action: None,
                     shortcut_code: None,
                     frecency_score: 0.0,
+                    ..CandidateItem::default()
                 };
                 Some((item, CandidateOrigin::Components {
                     canonical, commit_text: text, features: [0.0; 9],
@@ -3234,13 +3602,13 @@ impl EngineState {
                 }
                 pairs.extend(language);
             }
+            self.clue_source.clear();
+            self.clue_chips.clear();
             return Ok(self.show_portable_page(pairs));
         }
 
-        let (code, filter) = self.raw_input.split_once(FILTER_MARKER).map_or(
-            (self.raw_input.as_str(), None),
-            |(code, filter)| (code, Some(filter)),
-        );
+        let code = self.raw_input.split([FILTER_MARKER, ';']).next().unwrap_or_default();
+        let filter = self.raw_input.split_once(FILTER_MARKER).map(|(_, suffix)| suffix);
         let now_ms = RetentionEngine::now_epoch_ms();
         let prefix_context = self.prefix_prediction_context(now_ms);
         let touch_hints = (self.raw_touch_hints.iter().any(|hint| !hint.is_empty())
@@ -3530,7 +3898,8 @@ impl EngineState {
                 .neural_rerank_cache
                 .bind(self.model_paths.reranker.as_deref());
             if self.model_paths.reranker.is_some()
-                && filter.is_none()
+                && self.pure_rust.page_index == 0
+                && filter.is_none() && !self.raw_input.contains(';')
                 && !self.is_passthrough_active()
             {
                 self.neural_rerank_pool(&merged, code, retention, now_ms)
@@ -3544,10 +3913,12 @@ impl EngineState {
                 None
             }
         };
+        self.prepare_clues(&mut merged, retention);
         let action = self.show_portable_page(merged);
         #[cfg(feature = "native-onnx")]
         if let Some((cache_generation, pool, missing)) = pending {
             self.pending_neural_rerank = Some(neural_rerank::Pending {
+                snapshot_revision: self.snapshot_revision,
                 model_paths: self.model_paths.clone(),
                 cache_generation,
                 pool,
@@ -3565,7 +3936,10 @@ impl EngineState {
         retention: &RetentionEngine,
         now_ms: u64,
     ) -> Option<neural_rerank::Pool> {
-        let left_context = if self.previous_context(now_ms).is_some() {
+        let editor: Vec<_> = self.pure_rust.editor_before.chars().collect();
+        let left_context = if !editor.is_empty() {
+            editor.as_slice()
+        } else if self.previous_context(now_ms).is_some() {
             self.context_window.as_slice()
         } else {
             &[]
@@ -3585,7 +3959,8 @@ impl EngineState {
                 || *spatial_guarded
                 || item.pinned
                 || item.is_clipboard_shortcut
-                || item.function_action.is_some()
+                || !item.is_committable_text()
+                || self.pure_rust.scoped_memory.iter().any(|(term, _, _, _)| canonical.contains(term))
                 || item.quick_paste_id.is_some()
                 || item.shortcut_code.is_some()
                 || matches!(item.comment.as_str(), "英文" | "中英" | "纠错" | "续写" | "简拼")
@@ -3602,6 +3977,97 @@ impl EngineState {
             )
         });
         neural_rerank::Pool::new(candidates, left_context)
+    }
+
+    fn prepare_clues(
+        &mut self, merged: &mut Vec<(CandidateItem, CandidateOrigin)>, retention: &RetentionEngine,
+    ) {
+        self.clue_chips.clear();
+        self.clue_source.clear();
+        let code = self.base_code();
+        if code.is_empty() || self.candidate_filter().is_some() {
+            return;
+        }
+        let inline = self.raw_input.split_once(';').map(|(_, s)| s);
+        let flypy = self.schema == SchemaKind::DoublePinyinFlypy;
+        let exact = |(item, origin): &&(CandidateItem, CandidateOrigin)| {
+            if !item.is_committable_text() || item.is_clipboard_shortcut || item.quick_paste_id.is_some()
+                || matches!(origin, CandidateOrigin::Overlay { is_clipboard: true, .. })
+                || !item.text.chars().all(crate::ret::is_cjk)
+                || matches!(origin, CandidateOrigin::PureRust { consumed_len, .. } if *consumed_len != code.len())
+            {
+                return false;
+            }
+            if flypy {
+                quanpin::matches_xiaohe_reading(&item.comment, code)
+            } else {
+                item.comment.bytes().filter(u8::is_ascii_alphabetic)
+                    .eq(code.bytes().filter(u8::is_ascii_alphabetic))
+            }
+        };
+        let mut exact_pairs = merged.iter().filter(exact).peekable();
+        let Some((first, _)) = exact_pairs.peek().copied() else {
+            if inline.is_some_and(|clue| !clue.is_empty()) {
+                merged.clear();
+            }
+            return;
+        };
+        let reading = first.comment.as_str();
+        let mut source: Vec<_> = exact_pairs.filter(|(item, _)| item.comment == reading)
+            .cloned().collect();
+        // A rare name can be absent from the sentence beam. Reopen its last
+        // syllable against the full homophone list when an inline clue is typed.
+        if let Some((_, last)) = reading.rsplit_once(' ').filter(|_| inline.is_some()) {
+            let mut prefix = first.text.clone();
+            prefix.pop();
+            for (word, _) in self.pure_rust.get_corpus().spaced_pinyin_words(last).take(120) {
+                let text = format!("{prefix}{}", self.convert_opencc(word));
+                if retention.erased_words.contains(word) || source.iter().any(|(c, _)| c.text == text) {
+                    continue;
+                }
+                if let Some(c) = DecodedCandidate::language(&text, text.clone(), reading, code.len(), Some(retention)) {
+                    source.push(c.into_portable_pair());
+                }
+            }
+        }
+        if source.len() < 3 && inline.is_none() {
+            return;
+        }
+        let words: Vec<_> = source.iter().map(|(item, _)| item.text.clone()).collect();
+        let ids = self.resolved_assets_dir.as_deref().map(|path| IdsIndex::load_cached(Some(path)));
+        if inline.is_some_and(|s| !s.is_empty()) {
+            let filtered = clues::parse_inline_clue(&self.raw_input)
+                .map(|(_, query)| clues::filter_candidates_by_clue(&words, &query, ids.as_deref()))
+                .unwrap_or_default();
+            *merged = source.iter().filter(|(item, _)| filtered.contains(&item.text)).cloned().collect();
+        } else {
+            self.clue_chips = clues::suggest_best_clues(&words, ids.as_deref(), 5);
+        }
+        self.clue_source = source;
+    }
+
+    pub fn apply_clue_chip(&mut self, clue: &str) -> InputAction {
+        let clue = clue.trim();
+        if self.clue_source.is_empty() || self.raw_input.is_empty() {
+            return self.empty_action(None);
+        }
+        let clue = self.clue_chips.iter().find(|chip| chip.label == clue
+            && matches!(chip.kind, clues::ClueKind::Tone(_)))
+            .map_or(clue, |chip| chip.hint.as_str());
+        let Some(query) = clues::ClueQuery::parse(clue) else { return self.empty_action(None) };
+        let ids = self.resolved_assets_dir.as_deref().map(|path| IdsIndex::load_cached(Some(path)));
+        let words: Vec<_> = self.clue_source.iter().map(|(item, _)| item.text.clone()).collect();
+        let filtered = clues::filter_candidates_by_clue(&words, &query, ids.as_deref());
+        let pairs = self.clue_source.iter().filter(|(item, _)| filtered.contains(&item.text))
+            .cloned().collect();
+        let raw = format!("{};{clue}", self.base_code());
+        #[cfg(all(target_os = "linux", feature = "native-rime"))]
+        self.clear_native_composition();
+        self.set_raw_input(raw);
+        self.raw_cursor = self.raw_input.len();
+        self.clue_chips.clear();
+        self.pure_rust.page_index = 0;
+        self.show_portable_page(pairs)
     }
 
     fn filter_candidate_pairs(
@@ -3777,6 +4243,7 @@ impl EngineState {
             Some((
                 item,
                 CandidateOrigin::PureRust {
+                    segments: Vec::new(),
                     consumed_len: input.len(),
                     lm_score: score,
                     #[cfg(any(feature = "native-onnx", test))]
@@ -3875,6 +4342,7 @@ impl EngineState {
                     function_action: None,
                     shortcut_code: None,
                     frecency_score: 0.0,
+                    ..CandidateItem::default()
                 },
                 CandidateOrigin::Overlay {
                     features: [0.0; 9],
@@ -3900,13 +4368,15 @@ impl EngineState {
                         is_clipboard_shortcut: false,
                         quick_paste_id: None,
                         function_action: Some(binding.action),
+                        effect: Some(CandidateEffect::RunShortcut { action: binding.action }),
                         shortcut_code: None,
                         frecency_score: 0.0,
+                        ..CandidateItem::default()
                     },
                     CandidateOrigin::Overlay {
                         features: [0.0; 9],
-                        canonical: label.clone(),
-                        commit_text: label,
+                        canonical: label,
+                        commit_text: String::new(),
                         is_clipboard: true,
                         imported: false,
                     },
@@ -3926,6 +4396,7 @@ impl EngineState {
                     function_action: None,
                     shortcut_code: clip.shortcut_code.clone(),
                     frecency_score: 1000.0,
+                    ..CandidateItem::default()
                 };
                 let origin = CandidateOrigin::Overlay {
                     features: [0.0; 9],
@@ -3951,6 +4422,7 @@ impl EngineState {
                         function_action: None,
                         shortcut_code: None,
                         frecency_score: 500.0 - (idx as f64),
+                        ..CandidateItem::default()
                     };
                     let origin = CandidateOrigin::Overlay {
                         features: [0.0; 9],
@@ -4053,6 +4525,7 @@ impl EngineState {
                             shortcut_code: None,
                             quick_paste_id: None,
                             function_action: None,
+                            ..CandidateItem::default()
                         },
                         CandidateOrigin::Overlay {
                             features: [0.0; 9],
@@ -4083,8 +4556,10 @@ impl EngineState {
                             shortcut_code: None,
                             quick_paste_id: None,
                             function_action: None,
+                            ..CandidateItem::default()
                         },
                         CandidateOrigin::PureRust {
+                            segments: Vec::new(),
                             consumed_len: code.len(),
                             lm_score: score,
                             #[cfg(any(feature = "native-onnx", test))]
@@ -4121,6 +4596,7 @@ impl EngineState {
                             shortcut_code: None,
                             quick_paste_id: None,
                             function_action: None,
+                            ..CandidateItem::default()
                         },
                         CandidateOrigin::Overlay {
                             features: [0.0; 9],
@@ -4165,6 +4641,7 @@ impl EngineState {
                         shortcut_code: None,
                         frecency_score: import_score
                             + self.contextual_score(retention, &imp.text, now_ms),
+                        ..CandidateItem::default()
                     };
                     let origin = CandidateOrigin::Overlay {
                         features: [0.0; 9],
@@ -4235,6 +4712,7 @@ impl EngineState {
                             shortcut_code: None,
                             frecency_score: self.contextual_score(retention, &canonical, now_ms)
                                 + 2.0,
+                            ..CandidateItem::default()
                         };
                         let origin = CandidateOrigin::Overlay {
                             features: [0.0; 9],
@@ -4297,6 +4775,20 @@ impl EngineState {
         None
     }
 
+    /// Validate the displayed choice before dispatching its effect or selecting on the backend.
+    pub fn select_candidate_checked(
+        &mut self, idx: usize, expected_revision: Option<u64>, expected_id: Option<u64>,
+    ) -> Result<CandidateItem, VitralError> {
+        let item = self.current_candidates.get(idx)
+            .ok_or_else(|| VitralError::NotFound(format!("candidate index {idx} out of range")))?;
+        if expected_revision.is_some_and(|r| r != item.snapshot_revision)
+            || expected_id.is_some_and(|id| id != item.candidate_id)
+        {
+            return Err(VitralError::InvalidArgument("候选已更新".into()));
+        }
+        Ok(item.clone())
+    }
+
     pub(crate) fn select_candidate_action(
         &mut self,
         index: usize,
@@ -4304,13 +4796,22 @@ impl EngineState {
         imported: &ImportedLexiconIndex,
         retention: &mut RetentionEngine,
     ) -> Result<InputAction, VitralError> {
+        let item = self.select_candidate_checked(index, None, None)?;
+        if !item.is_committable_text() {
+            let mut action = self.empty_action(None);
+            action.function_action = item.function_action.or(match item.effect {
+                Some(CandidateEffect::RunShortcut { action }) => Some(action),
+                _ => None,
+            });
+            return Ok(action);
+        }
         let clipboard_commit = self.is_clipboard_shortcut_candidate(index);
         let allow_micro_space = !self.is_passthrough_active() && !clipboard_commit;
         let eligible = allow_micro_space && self.component_code().is_none() && !self.raw_input.is_empty()
             && self.raw_input.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'\'')
             && self.current_candidates.get(index).is_some_and(|item| {
                 !item.text.is_empty() && item.text.chars().all(crate::ret::is_cjk)
-                    && item.function_action.is_none() && item.quick_paste_id.is_none()
+                    && item.is_committable_text() && item.quick_paste_id.is_none()
             });
         let previous_char = self.last_committed_char;
         let touch_hints = if eligible && self.raw_touch_hints.iter().any(|hint| !hint.is_empty()) {
@@ -4323,14 +4824,17 @@ impl EngineState {
         let committed = self.select_candidate_on_backend(index, clipboard, imported, retention)?;
         let mut action = self.commit_action(committed, allow_micro_space);
         action.clipboard_commit = clipboard_commit;
-        if eligible && self.last_committed_code.as_ref().is_some_and(|code| !code.is_empty()) {
-            self.undo_commit = action.commit_text.clone().map(|text| UndoCommit {
+        if eligible && (self.deferred.as_ref().is_some_and(|d| d.candidate.is_some())
+            || self.last_committed_code.as_ref().is_some_and(|code| !code.is_empty())) {
+            let undo = action.commit_text.clone().map(|text| UndoCommit {
                 text,
                 previous_char,
                 touch_hints,
                 #[cfg(all(target_os = "linux", feature = "native-rime"))]
                 native,
             });
+            if let Some(learning) = &mut self.deferred { learning.undo = undo; }
+            else { self.undo_commit = undo; }
         }
         Ok(action)
     }
@@ -4342,6 +4846,9 @@ impl EngineState {
         imported: &ImportedLexiconIndex,
         retention: &mut RetentionEngine,
     ) -> Result<Option<String>, VitralError> {
+        if self.current_candidates.get(index).is_some_and(|item| !item.is_committable_text()) {
+            return Ok(None);
+        }
         let origin = self.candidate_origins.get(index).cloned().ok_or_else(|| {
             VitralError::NotFound(format!("candidate index {index} out of range"))
         })?;
@@ -4500,8 +5007,10 @@ impl EngineState {
             let features = self.candidate_features.remove(index);
             self.candidate_features.insert(first_word, features);
         }
+        self.snapshot_revision = self.snapshot_revision.wrapping_add(1).max(1);
         for (i, c) in self.current_candidates.iter_mut().enumerate() {
             c.index = i;
+            c.snapshot_revision = self.snapshot_revision;
         }
         Ok(())
     }
@@ -4523,6 +5032,8 @@ impl EngineState {
             .map(str::to_string)
             .unwrap_or_else(|| self.current_candidates[index].text.clone());
         self.invalidate_neural_rerank();
+        self.clue_source.retain(|(_, origin)| origin.canonical() != canonical);
+        self.clue_chips.clear();
         retention.erase_word(&canonical);
         #[cfg(all(target_os = "linux", feature = "native-rime"))]
         if !self.rime_first_page.is_empty()
@@ -4538,8 +5049,10 @@ impl EngineState {
             self.candidate_origins.remove(index);
             self.candidate_features.remove(index);
         }
+        self.snapshot_revision = self.snapshot_revision.wrapping_add(1).max(1);
         for (i, c) in self.current_candidates.iter_mut().enumerate() {
             c.index = i;
+            c.snapshot_revision = self.snapshot_revision;
         }
         Ok(())
     }
@@ -4581,6 +5094,7 @@ impl EngineState {
             None
         };
         InputAction {
+            commit_id: None, composition_revision: 0, is_partial: false,
             function_action: None,
             lang_mode: self.lang_mode,
             schema: self.schema.as_str().to_string(),
@@ -4593,6 +5107,11 @@ impl EngineState {
             clipboard_commit: false,
             undo_commit_chars: 0,
             undo_commit_text: None,
+            clue_chips: self.clue_chips.clone(),
+            active_clue: self.raw_input.split_once(';')
+                .filter(|(_, clue)| !clue.is_empty() && !self.is_passthrough_active())
+                .map(|(_, clue)| clue.to_owned()),
+            living_spans: self.current_living_spans(),
             candidates: page_items,
             page: self.current_page.clone(),
             paired_punctuation: None,
@@ -4638,6 +5157,175 @@ mod personalization_tests {
                 .process_key(ch as u32, 0, SwipeDir::None, clip, imported, r)
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn living_function_effect_and_snapshot_guard_punctuation() {
+        for (key, mark) in [(',', "，"), ('(', "()")] {
+            let (mut e, clip, imp, mut r) = fixture();
+            type_code(&mut e, "setting", &clip, &imp, &mut r);
+            let item = e.current_candidates[0].clone();
+            assert!(matches!(item.effect, Some(CandidateEffect::RunShortcut { .. })));
+            assert_ne!(item.candidate_id, 0);
+            assert!(e.select_candidate_checked(0, Some(item.snapshot_revision), Some(item.candidate_id)).is_ok());
+            assert!(e.select_candidate_checked(0, None, Some(item.candidate_id + 1)).is_err());
+            assert!(e.select_candidate_on_backend(0, &clip, &imp, &mut r).unwrap().is_none());
+            e.refresh_candidates(&clip, &imp, &mut r).unwrap();
+            assert!(e.select_candidate_checked(0, Some(item.snapshot_revision), None).is_err());
+            assert_eq!(e.current_candidates[0].candidate_id, item.candidate_id);
+            if key == ',' {
+                e.current_candidates[0].function_action = None;
+            } else {
+                e.current_candidates[0].effect = None;
+            }
+            let action = e.process_key(key as u32, 0, SwipeDir::None, &clip, &imp, &mut r).unwrap();
+            let text = action.commit_text.unwrap();
+            assert!(text.ends_with(mark) && !text.contains("打开设置"), "{text}");
+            assert!(!r.frecency.contains_key("打开设置"));
+        }
+    }
+
+    #[test]
+    fn living_text_keysyms_and_android_signs() {
+        let (mut e, clip, imp, mut r) = fixture();
+        e.config.platform = "android".into();
+        let text: String = "-12=".chars().filter_map(|ch| {
+            e.process_key(ch as u32, 0, SwipeDir::None, &clip, &imp, &mut r).unwrap().commit_text
+        }).collect();
+        assert_eq!(text, "-12=");
+        for (ch, mark) in [('（', "（）"), ('；', "；"), ('－', "－")] {
+            type_code(&mut e, "nihao", &clip, &imp, &mut r);
+            let result = e.process_text_char(ch, 0, SwipeDir::None, &clip, &imp, &mut r).unwrap();
+            assert_eq!(result.commit_text, Some(format!("你好{mark}")));
+        }
+        type_code(&mut e, "ni", &clip, &imp, &mut r);
+        e.process_key(0xff08, 0, SwipeDir::None, &clip, &imp, &mut r).unwrap();
+        assert_eq!(e.raw_input(), "n");
+        e.process_key(0xff1b, 0, SwipeDir::None, &clip, &imp, &mut r).unwrap();
+        assert!(e.raw_input().is_empty());
+    }
+
+    #[test]
+    fn living_pair_preserves_partial_and_resumes_decode() {
+        let (mut e, clip, imp, mut r) = fixture();
+        offer(&mut e, "我", "woyao");
+        if let CandidateOrigin::PureRust { consumed_len, .. } = &mut e.candidate_origins[0] {
+            *consumed_len = 2;
+        }
+        let result = e.process_key('(' as u32, 0, SwipeDir::None, &clip, &imp, &mut r).unwrap();
+        assert_eq!(result.commit_text.as_deref(), Some("我()"));
+        assert_eq!(result.cursor_delta, -1);
+        assert_eq!(result.preedit.text, "yao");
+        assert_eq!(e.raw_input(), "yao");
+        assert!(!result.candidates.is_empty());
+    }
+
+    #[test]
+    fn living_mixed_segments_and_passthrough_recovery() {
+        let (mut e, clip, imp, mut r) = fixture();
+        for (raw, expected) in [
+            ("yongRustchongxie", "用 Rust 重写"), ("zhegeAPIyoubug", "这个 API 有 bug"),
+            ("banbenv1.2.3", "版本 v1.2.3"), ("xiawu3:30kaihui", "下午 3:30 开会"),
+            ("Rust", "Rust"), ("https://example.org/a?b=1", "https://example.org/a?b=1"),
+            ("yonghttps://example.org/a?b=1", "用 https://example.org/a?b=1"),
+            ("/usr/local/bin", "/usr/local/bin"), ("~/src/main.rs", "~/src/main.rs"),
+        ] {
+            type_code(&mut e, raw, &clip, &imp, &mut r);
+            assert_eq!(e.raw_input(), raw);
+            assert_eq!(e.current_candidates[0].text, expected, "{raw}");
+            assert_eq!(e.current_candidates.last().unwrap().text, raw);
+            let spans = e.current_living_spans();
+            assert_eq!(spans.iter().map(|s| s.surface.as_str()).collect::<String>(), expected);
+            assert_eq!(spans.iter().map(|s| s.raw_code.as_str()).collect::<String>(), raw);
+            assert!(spans.iter().any(|s| s.lock == crate::living::SpanLock::Verbatim));
+            let committed = e.process_key(32, 0, SwipeDir::None, &clip, &imp, &mut r).unwrap();
+            assert_eq!(committed.commit_text.as_deref(), Some(expected));
+        }
+        type_code(&mut e, "nihaoX", &clip, &imp, &mut r);
+        let back = e.process_key(8, 0, SwipeDir::None, &clip, &imp, &mut r).unwrap();
+        assert_eq!(back.candidates[0].text, "你好");
+        assert_eq!(back.living_spans[0].syllables, ["ni", "hao"]);
+        assert!(!e.is_passthrough_active());
+    }
+
+    #[test]
+    fn living_inline_clue_filters_before_paging() {
+        let (mut e, clip, imp, mut r) = fixture();
+        for raw in ["yan;nv", "yan;女", "yan;2", "linyan;nv", "yj;nv"] {
+            e.clear_composition_state();
+            e.schema = if raw.starts_with("yj") { SchemaKind::DoublePinyinFlypy } else { SchemaKind::RimeIce };
+            type_code(&mut e, raw, &clip, &imp, &mut r);
+            let action = e.empty_action(None);
+            assert_eq!(action.active_clue.as_deref(), raw.split_once(';').map(|(_, clue)| clue));
+            assert!(!action.candidates.is_empty(), "{raw}");
+            if !raw.ends_with('2') {
+                assert!(action.candidates.iter().all(|c| c.text.ends_with(['嫣', '妍', '嬿'])),
+                    "{raw}: {:?}", action.candidates);
+            } else {
+                assert!(action.candidates.iter().all(|item| item.text.chars().any(|ch|
+                    ch.to_pinyin_multi().unwrap().into_iter().any(|p| p.with_tone_num_end().ends_with('2')))));
+            }
+        }
+        e.clear_composition_state();
+        e.schema = SchemaKind::RimeIce;
+        type_code(&mut e, "yan", &clip, &imp, &mut r);
+        let action = e.empty_action(None);
+        assert!((3..=5).contains(&action.clue_chips.len()));
+        assert!(action.clue_chips.iter().any(|c| c.label == "女"), "{:?}", action.clue_chips);
+        let narrowed = e.apply_clue_chip("女");
+        assert_eq!(narrowed.candidates.len(), 3);
+        assert_eq!(narrowed.active_clue.as_deref(), Some("女"));
+        assert_eq!(narrowed.living_spans[0].raw_code, "yan");
+        for code in ["nv", "lv", "yan;nv"] {
+            e.clear_composition_state();
+            type_code(&mut e, code, &clip, &imp, &mut r);
+            let first = e.current_candidates[0].text.clone();
+            let chosen = e.process_key('1' as u32, 0, SwipeDir::None, &clip, &imp, &mut r).unwrap();
+            assert_eq!(chosen.commit_text, Some(first), "{code}");
+        }
+    }
+
+    #[test]
+    fn living_scoped_terms_enter_word_graph_and_clear_on_focus() {
+        let (mut e, clip, imp, mut r) = fixture();
+        e.set_editor_surrounding_context("正在联系", "老师");
+        e.set_scoped_memory_boosts(vec![("林妍".into(), "lin yan".into(), 40.0, crate::memory::TermSourceRef::from(&crate::memory::ScopedTerm::default()))]);
+        let decoded = e.pure_rust.decode_candidates("linyan", e.schema, Some(&imp), Some(&r), None);
+        assert_eq!(decoded[0].text, "林妍");
+        assert_eq!(decoded[0].segments, ["林妍"]);
+        type_code(&mut e, "linyan", &clip, &imp, &mut r);
+        assert_eq!(e.current_candidates[0].text, "林妍");
+        assert!(r.context_bigrams.is_empty());
+        e.on_app_focus("keepass").unwrap();
+        assert!(e.pure_rust.scoped_memory.is_empty() && e.pure_rust.editor_before.is_empty());
+        e.set_editor_surrounding_context("机密", "机密");
+        assert!(e.pure_rust.editor_before.is_empty() && e.pure_rust.editor_after.is_empty());
+    }
+
+    #[test]
+    fn living_editor_context_affects_first_pass_scores() {
+        let (mut e, _, _, _) = fixture();
+        let score = |engine: &EngineState, code, text: &str| {
+            engine.pure_rust.decode_candidates(code, SchemaKind::RimeIce, None, None, None)
+                .into_iter().find(|candidate| candidate.text == text).unwrap().score
+        };
+        let left = score(&e, "guo", "国");
+        let right = score(&e, "zhong", "中");
+        e.set_editor_surrounding_context("中", "");
+        assert_ne!(score(&e, "guo", "国"), left);
+        e.set_editor_surrounding_context("", "国");
+        assert!(score(&e, "zhong", "中") > right);
+    }
+
+    #[test]
+    fn living_partial_delete_truncates_context_before_redecode() {
+        let (mut e, _, imp, mut r) = fixture();
+        e.record_candidate_commit("项目管理", "xiangmuguanli", None, &imp, &mut r, RetentionEngine::now_epoch_ms());
+        let old = e.cached_context_vec;
+        e.notify_deleted_chars(2);
+        assert_eq!(e.speech_context_before(), "项目");
+        assert_eq!(e.previous_context(RetentionEngine::now_epoch_ms()), Some("项目"));
+        assert_ne!(e.cached_context_vec, old);
     }
 
     fn touch_hint(primary: u8, alternative: u8) -> TouchKeyHint {
@@ -5174,8 +5862,10 @@ mod personalization_tests {
                 function_action: None,
                 shortcut_code: None,
                 frecency_score: 0.0,
+                ..CandidateItem::default()
             },
             CandidateOrigin::PureRust {
+                segments: Vec::new(),
                 consumed_len: code.len(),
                 lm_score: 0.0,
                 #[cfg(any(feature = "native-onnx", test))]
@@ -5986,7 +6676,7 @@ mod personalization_tests {
             });
             assert_eq!(e.current_page.page_size, expected_size);
             e.set_raw_input("github".into());
-            assert_eq!(e.build_passthrough_action().page.page_size, expected_size);
+            assert_eq!(e.build_passthrough_action(&ImportedLexiconIndex::new(None), &RetentionEngine::default()).page.page_size, expected_size);
         }
         let (mut e, clip, imp, mut r) = fixture();
         e.config.platform = "android".into();
@@ -6084,7 +6774,7 @@ mod personalization_tests {
             offer(&mut st.engine, "你好", "nihao");
         }
         assert_eq!(
-            core.select_candidate(0).unwrap().commit_text.as_deref(),
+            core.acknowledge(core.select_candidate(0).unwrap()).commit_text.as_deref(),
             Some("你好")
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -7042,7 +7732,7 @@ mod personalization_tests {
             Some("我，"),
         );
         assert!(
-            e.raw_input.is_empty() && e.composing.is_empty() && e.current_candidates.is_empty()
+            e.raw_input == "yao" && e.composing == "yao" && !e.current_candidates.is_empty()
         );
     }
 

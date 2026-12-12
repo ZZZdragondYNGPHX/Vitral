@@ -10,6 +10,8 @@ const ACTION_DESCRIPTIONS = {
   clipboard: "原地展开剪贴板悬浮历史与置顶收藏",
   lookup: "打开单字手写查音板，显示带声调全拼与小鹤码",
   handwriting: "打开连续手写板，支持原位叠写与上下文纠偏",
+  retroactive_fix: "句尾免挪光标原位纠错，补一点线索就地替换错字",
+  continuum_assist: "唤起已授权手机的无线麦、手写板、OCR 或草稿接力",
 };
 
 const read = input =>
@@ -22,7 +24,23 @@ const read = input =>
       : input.value;
 
 let saved = {};
-let busy = false;
+const pendingScopes = new Map();
+function isScopePending(scope) {
+  return (pendingScopes.get(scope) || 0) > 0;
+}
+function hasAnyPending() {
+  return pendingScopes.size > 0;
+}
+function beginScope(scope) {
+  pendingScopes.set(scope, (pendingScopes.get(scope) || 0) + 1);
+  if (typeof syncScopeControls === "function") syncScopeControls(scope);
+}
+function endScope(scope) {
+  const next = (pendingScopes.get(scope) || 1) - 1;
+  if (next <= 0) pendingScopes.delete(scope);
+  else pendingScopes.set(scope, next);
+  if (typeof syncScopeControls === "function") syncScopeControls(scope);
+}
 let saving = false;
 let savePending = false;
 let saveSuccessSeq = 0;
@@ -47,18 +65,36 @@ let clipGroupFilter = "";
 const clipImageCache = new Map();
 const clipImageInFlight = new Map();
 let lightboxItem = null;
+let lightboxTriggerEl = null;
 let selectedClipIds = [];
 let lanFriends = [];
 let confirmClearTimer = null;
 let confirmHabitsTimer = null;
 let recorderActive = false;
 let recordTimer = null;
+let recordRmsTimer = null;
+let recordSmoothedRms = 0;
 let recordStartedAt = 0;
 let modelsState = null;
 let modelsLoaded = false;
 let modelsPollTimer = null;
 let activeDownloads = new Set();
+const modelCheckingIds = new Set();
 let confirmDeleteModel = { id: null, timer: null };
+let memoryState = null;
+let memoryScopeFilter = "all";
+let templatesList = [];
+let editingTemplateId = "";
+let continuumState = null;
+let continuumChallengeTimer = null;
+let continuumTicketTimer = null;
+let continuumActiveTicket = null;
+let continuumDraftEvents = [];
+let lastSyncSecurityLevel = null;
+let sandboxTimer = null;
+let sandboxSeq = 0;
+let sandboxActiveClue = "";
+let sandboxRetroMode = false;
 
 function setNotice(text, tone = "idle") {
   $("#notice").textContent = text;
@@ -195,9 +231,10 @@ function markDirty(...fields) {
   editSeq += 1;
   if (dirty) {
     setNotice("有未保存的更改", "dirty");
-  } else if (!saving && !busy) {
+  } else if (!saving && !hasAnyPending()) {
     setNotice("", "idle");
   }
+  if (typeof syncAppearanceApplyStatus === "function") syncAppearanceApplyStatus();
 }
 
 function formatBytes(bytes) {
@@ -258,7 +295,115 @@ function effectiveEngineOffline() {
 function isOnlineBlocked() {
   const offline = Boolean($("[name=pure_offline]")?.checked);
   const savedOffline = Boolean(saved.pure_offline);
-  return busy || offline || effectiveEngineOffline() || (savedOffline && !engineConnected);
+  return offline || effectiveEngineOffline() || (savedOffline && !engineConnected);
+}
+
+function syncScopeControls(scope) {
+  if (scope === "ai" || scope === "all") {
+    const aiRunning = isScopePending("ai");
+    all("[data-ai]").forEach(btn => {
+      btn.disabled = aiRunning;
+    });
+    const customInput = $("#ai-custom-instruction");
+    if (customInput) customInput.disabled = aiRunning;
+  }
+  if (scope === "sync" || scope === "all") {
+    const syncRunning = isScopePending("sync");
+    const onlineBlocked = isOnlineBlocked();
+    for (const cmd of CLOUD_ACTIONS) {
+      const btn = $(`[data-action="${cmd}"]`);
+      if (btn) {
+        btn.disabled = syncRunning || (btn.classList.contains("online") && onlineBlocked);
+      }
+    }
+  }
+  if (scope === "relay" || scope === "all") {
+    const relayRunning = isScopePending("relay");
+    const onlineBlocked = isOnlineBlocked();
+    for (const cmd of ["relay-discover", "relay-poll-staged"]) {
+      const btn = $(`[data-action="${cmd}"]`);
+      if (btn) btn.disabled = relayRunning || onlineBlocked;
+    }
+    const refreshStaged = $("#btn-relay-refresh-staged");
+    if (refreshStaged) refreshStaged.disabled = relayRunning;
+  }
+  if (scope === "continuum" || scope === "all") {
+    const contRunning = isScopePending("continuum");
+    const onlineBlocked = isOnlineBlocked();
+    const chBtn = $("#btn-continuum-challenge");
+    if (chBtn) chBtn.disabled = contRunning || onlineBlocked;
+    const accBtn = $("#btn-continuum-accept");
+    if (accBtn) accBtn.disabled = contRunning || onlineBlocked;
+    const openBtn = $("#btn-continuum-open");
+    if (openBtn) {
+      const hasDevice = Boolean($("#cont-open-device")?.value);
+      openBtn.disabled = contRunning || onlineBlocked || !hasDevice;
+    }
+    const pollBtn = $("#btn-continuum-poll");
+    if (pollBtn) pollBtn.disabled = contRunning || onlineBlocked;
+    const refBtn = $("#btn-continuum-refresh");
+    if (refBtn) refBtn.disabled = contRunning;
+    // Interrupt session buttons stay reachable!
+  }
+  if (scope === "memory" || scope === "all") {
+    const memRunning = isScopePending("memory");
+    for (const id of [
+      "#btn-memory-refresh",
+      "#btn-memory-set-project",
+      "#btn-memory-clear-project",
+      "#btn-memory-bind-app",
+      "#btn-mem-term-save",
+      "#btn-mem-fact-save",
+      "#btn-mem-tone-save",
+    ]) {
+      const btn = $(id);
+      if (btn) btn.disabled = memRunning;
+    }
+  }
+  if (scope === "templates" || scope === "all") {
+    const tplRunning = isScopePending("templates");
+    for (const id of ["#btn-tpl-refresh", "#btn-tpl-save", "#btn-tpl-render"]) {
+      const btn = $(id);
+      if (btn) btn.disabled = tplRunning;
+    }
+  }
+  if (scope === "models" && modelsLoaded) {
+    renderModels();
+  }
+}
+
+function syncAppearanceApplyStatus() {
+  const savedEl = $("#status-saved-state");
+  const coreEl = $("#status-core-state");
+  const hostEl = $("#status-host-state");
+  if (!savedEl || !coreEl || !hostEl) return;
+
+  if (saving) {
+    savedEl.textContent = "正在原子写入配置…";
+  } else if (dirty) {
+    savedEl.textContent = "有未保存更改（尚未落盘）";
+  } else {
+    savedEl.textContent = "配置已保存至本机 settings.json";
+  }
+
+  if (!invoke) {
+    coreEl.textContent = "界面预览模式（未连接核心）";
+  } else if (engineConnected) {
+    coreEl.textContent = effectiveEngineOffline()
+      ? "核心已热加载 · 纯离线模式"
+      : "核心已连接并热加载最新配置";
+  } else {
+    coreEl.textContent = "核心尚未连接（下次启动时加载）";
+  }
+
+  const platform = String(saved.platform || "").toLowerCase();
+  if (platform === "windows") {
+    hostEl.textContent = "Windows TSF：候选字号与深浅磨砂主题由原生面板即时重绘生效";
+  } else if (platform === "linux") {
+    hostEl.textContent = "Linux Fcitx5：解码/行为即时生效；面板外观随 Fcitx5 主题及客户端渲染联动";
+  } else {
+    hostEl.textContent = "按平台输入法宿主渲染机制生效（字号与核心行为已同步）";
+  }
 }
 
 function syncOfflineUi() {
@@ -285,7 +430,15 @@ function syncOfflineUi() {
   }
   const blocked = isOnlineBlocked();
   all(".online").forEach(el => {
-    el.disabled = blocked;
+    const scope =
+      CLOUD_ACTIONS.has(el.dataset.action)
+        ? "sync"
+        : el.dataset.action === "relay-discover" || el.dataset.action === "relay-poll-staged"
+          ? "relay"
+          : el.id?.startsWith("btn-continuum-")
+            ? "continuum"
+            : null;
+    el.disabled = blocked || (scope ? isScopePending(scope) : false);
   });
 }
 
@@ -311,14 +464,8 @@ function preview() {
   syncSegmented("schema", schema);
   syncSegmented("theme", mode);
 
-  const preedit = $("#preview-preedit");
-  if (preedit) {
-    preedit.innerHTML =
-      (schema === "double_pinyin_flypy" ? "jr" : "jin'ri") +
-      '<span class="caret"></span>';
-  }
-
   syncOfflineUi();
+  syncAppearanceApplyStatus();
   if (modelsLoaded) renderModels();
 }
 
@@ -341,6 +488,7 @@ function updateEngineStatus(connected) {
     text.textContent = "尚未检测到活动输入服务";
   }
   syncOfflineUi();
+  syncAppearanceApplyStatus();
 }
 
 function applyFields(settings, skipFields = null) {
@@ -470,24 +618,41 @@ async function api(command, payload = {}) {
   }
 }
 
-async function run(fn, { silent = false } = {}) {
-  if (busy) return;
+async function run(
+  fn,
+  {
+    scope = "general",
+    silent = false,
+    controls = [],
+    allowConcurrent = false,
+    busyText = "处理中…",
+  } = {}
+) {
+  if (!allowConcurrent && isScopePending(scope)) return;
   if (!invoke) {
     setNotice("请在 Vitral 桌面应用中执行此操作", "error");
     return;
   }
-  busy = true;
-  const buttons = all("main button").filter(b => b.id !== "save");
-  buttons.forEach(b => (b.disabled = true));
-  if (!silent) setNotice("处理中…", "busy");
+  const lockedControls = [];
+  for (const ctrl of controls) {
+    if (ctrl && !ctrl.disabled) {
+      ctrl.disabled = true;
+      lockedControls.push(ctrl);
+    }
+  }
+  beginScope(scope);
+  if (!silent) setNotice(busyText, "busy");
   try {
     await fn();
   } catch (e) {
     setNotice(String(e), "error");
   } finally {
-    busy = false;
-    buttons.forEach(b => (b.disabled = false));
-    preview();
+    for (const ctrl of lockedControls) {
+      ctrl.disabled = false;
+    }
+    endScope(scope);
+    syncOfflineUi();
+    syncAppearanceApplyStatus();
   }
 }
 
@@ -502,12 +667,18 @@ function switchTab(tabId) {
     }
   });
   all("main section").forEach(s => (s.hidden = s.id !== tabId));
-  if (!dirty) setNotice("");
-  if (tabId === "library" && invoke && !clipboardLoaded) {
-    loadClipboard(true);
+  if (!dirty && !hasAnyPending()) setNotice("");
+  if (tabId === "library" && invoke) {
+    if (!clipboardLoaded) loadClipboard(true);
+    loadTemplates(true);
+  }
+  if (tabId === "memory" && invoke) {
+    loadMemoryState(true);
   }
   if (tabId === "cloud" && invoke) {
     api("sync-status").then(renderSyncHealth).catch(() => {});
+    loadStagedRelayFiles(true);
+    loadContinuumState(true);
   }
   if (tabId === "models") {
     loadModels(true);
@@ -519,11 +690,277 @@ function switchTab(tabId) {
 
 all("nav button").forEach(b => (b.onclick = () => switchTab(b.dataset.tab)));
 
-// Interactive preview candidates
-all("#preview-capsule .cand").forEach(btn => {
-  btn.onclick = () => {
-    all("#preview-capsule .cand").forEach(c => c.classList.toggle("is-active", c === btn));
+// ================= LIVING SANDBOX =================
+const SEGMENT_KIND_LABELS = {
+  pinyin: "拼音",
+  english: "英文",
+  identifier: "标识符",
+  number: "数字",
+  version: "版本号",
+  url: "链接",
+  file_path: "路径",
+  math_expr: "算式",
+  command: "命令",
+  literal: "字面",
+};
+
+function renderSandboxOutput(input, data, { isRetro = false } = {}) {
+  const preedit = $("#preview-preedit");
+  const capsule = $("#preview-capsule");
+  const segBox = $("#sandbox-segments");
+  const clueBox = $("#sandbox-clues");
+  const noteBox = $("#sandbox-result-note");
+  if (!preedit || !capsule) return;
+
+  const displayPreedit = data?.preedit?.text || input || "jr";
+  preedit.replaceChildren(document.createTextNode(displayPreedit));
+  const caret = document.createElement("span");
+  caret.className = "caret";
+  preedit.append(caret);
+
+  if (segBox) {
+    segBox.replaceChildren();
+    const segs = Array.isArray(data?.segments) ? data.segments : [];
+    segBox.hidden = segs.length === 0;
+    for (const seg of segs) {
+      const chip = document.createElement("span");
+      chip.className = `sandbox-seg-chip${seg.lock_verbatim ? " is-locked" : ""}`;
+      const k = document.createElement("small");
+      k.textContent = SEGMENT_KIND_LABELS[seg.kind] || seg.kind;
+      const raw = document.createElement("span");
+      raw.textContent = seg.raw;
+      chip.append(k, raw);
+      if (seg.lock_verbatim) {
+        const lock = document.createElement("small");
+        lock.textContent = "锁定";
+        chip.append(lock);
+      }
+      segBox.append(chip);
+    }
+  }
+
+  if (clueBox) {
+    clueBox.replaceChildren();
+    const clues = Array.isArray(data?.clue_chips) ? data.clue_chips : [];
+    clueBox.hidden = clues.length === 0;
+    for (const chip of clues) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const active = sandboxActiveClue === chip.label;
+      btn.className = `sandbox-clue-chip${active ? " is-active" : ""}`;
+      btn.textContent = `${chip.label} (${chip.match_count})`;
+      btn.title = chip.hint || `按偏旁「${chip.label}」收束候选`;
+      btn.onclick = () => {
+        sandboxActiveClue = active ? "" : chip.label;
+        evaluateSandbox({ input: $("#sandbox-input")?.value || "", clue: sandboxActiveClue });
+      };
+      clueBox.append(btn);
+    }
+  }
+
+  capsule.replaceChildren();
+  const cands = Array.isArray(data?.candidates) ? data.candidates.slice(0, 6) : [];
+  if (isRetro && data?.applied?.text) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "cand is-active";
+    const num = document.createElement("small");
+    num.textContent = "✓";
+    btn.append(num, document.createTextNode(data.applied.text));
+    capsule.append(btn);
+  } else if (cands.length > 0) {
+    cands.forEach((cand, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `cand${idx === 0 ? " is-active" : ""}`;
+      btn.dataset.idx = String(idx);
+      const num = document.createElement("small");
+      num.textContent = String(idx + 1);
+      const text = cand.text || cand.label || cand.effect?.text || "";
+      btn.append(num, document.createTextNode(text));
+      const detail = cand.comment || cand.detail || cand.badge || "";
+      if (detail) {
+        const det = document.createElement("span");
+        det.className = "cand-detail";
+        det.textContent = detail;
+        btn.append(det);
+      }
+      btn.onclick = () => {
+        capsule.querySelectorAll(".cand").forEach(c => c.classList.toggle("is-active", c === btn));
+      };
+      capsule.append(btn);
+    });
+  } else {
+    const fallback = document.createElement("button");
+    fallback.type = "button";
+    fallback.className = "cand is-active";
+    fallback.textContent = input ? `原样直通：${input}` : "输入字符实时演练活句解码";
+    capsule.append(fallback);
+  }
+  const nav = document.createElement("span");
+  nav.className = "capsule-nav";
+  nav.setAttribute("aria-hidden", "true");
+  nav.innerHTML = "<span>‹</span><span>›</span>";
+  capsule.append(nav);
+
+  if (noteBox) {
+    if (isRetro && data?.applied?.text) {
+      noteBox.hidden = false;
+      noteBox.textContent = `原位句尾回改成功：「${input}」→「${data.applied.text}」（仅替换目标字「言」→「妍」，其余字纹丝不动）`;
+    } else if (sandboxActiveClue) {
+      noteBox.hidden = false;
+      noteBox.textContent = `已按偏旁线索「${sandboxActiveClue}」收束候选 · 再次点击芯片可取消收束`;
+    } else if (data?._offlineDemoNote) {
+      noteBox.hidden = false;
+      noteBox.textContent = data._offlineDemoNote;
+    } else {
+      noteBox.hidden = true;
+      noteBox.textContent = "";
+    }
+  }
+}
+
+function sandboxStaticFallback(input) {
+  if (input === "yongRustchongxie") {
+    return {
+      preedit: { text: "yong Rust chongxie" },
+      segments: [
+        { kind: "pinyin", raw: "yong", lock_verbatim: false },
+        { kind: "identifier", raw: "Rust", lock_verbatim: true },
+        { kind: "pinyin", raw: "chongxie", lock_verbatim: false },
+      ],
+      candidates: [{ text: "用 Rust 重写" }, { text: "永 Rust 重写" }],
+      _offlineDemoNote: "当前未连接输入核心，展示静态演练示意；连接核心后直连真实 sandbox-eval",
+    };
+  }
+  if (input === "yan;nv") {
+    return {
+      preedit: { text: "yan;nv" },
+      segments: [{ kind: "pinyin", raw: "yan;nv", lock_verbatim: false }],
+      clue_chips: [{ label: "女", match_count: 14, hint: "女字旁" }],
+      candidates: [{ text: "妍" }, { text: "嫣" }, { text: "嬿" }, { text: "姸" }],
+      _offlineDemoNote: "当前未连接输入核心，展示偏旁收束示意；连接核心后直连真实 sandbox-eval",
+    };
+  }
+  if (input.startsWith("=")) {
+    return {
+      preedit: { text: input },
+      segments: [{ kind: "math_expr", raw: input, lock_verbatim: false }],
+      candidates: [
+        { label: "1394", detail: "计算结果" },
+        { label: "1,394.00", detail: "千分位金额" },
+        { label: "壹仟叁佰玖拾肆元整", detail: "财务大写" },
+      ],
+      _offlineDemoNote: "当前未连接输入核心，展示算力示意；连接核心后直连真实 sandbox-eval",
+    };
+  }
+  if (input.startsWith("/camel")) {
+    return {
+      preedit: { text: input },
+      segments: [{ kind: "command", raw: input, lock_verbatim: false }],
+      candidates: [{ label: "helloWorld", detail: "camelCase 转换" }],
+      _offlineDemoNote: "当前未连接输入核心，展示光标命令示意；连接核心后直连真实 sandbox-eval",
+    };
+  }
+  return {
+    preedit: { text: input || "jr" },
+    segments: [],
+    candidates: [{ text: "今日" }, { text: "近日" }, { text: "尽日" }],
+    _offlineDemoNote: "连接输入服务后可对任意输入运行隔离 sandbox-eval",
   };
+}
+
+async function evaluateSandbox({
+  input = $("#sandbox-input")?.value || "",
+  schema = null,
+  clue = "",
+  query = null,
+  replacement = null,
+} = {}) {
+  const trimmed = String(input || "").trim();
+  const seq = ++sandboxSeq;
+  if (!invoke || !engineConnected) {
+    if (query && replacement) {
+      renderSandboxOutput(
+        trimmed,
+        {
+          applied: { text: trimmed.replace("言", replacement) },
+          _offlineDemoNote: "连接输入核心后将实时执行隔离句尾回改",
+        },
+        { isRetro: true }
+      );
+      return;
+    }
+    renderSandboxOutput(trimmed, sandboxStaticFallback(trimmed));
+    return;
+  }
+  const activeSchema = schema || ($("[name=schema]")?.value === "double_pinyin_flypy" && trimmed === "jr" ? "double_pinyin_flypy" : "rime_ice");
+  const payload = { input: trimmed, schema: activeSchema };
+  if (clue) payload.clue = clue;
+  if (query) payload.query = query;
+  if (replacement) payload.replacement = replacement;
+  if (trimmed.startsWith("/camel ")) {
+    payload.input = "/camel";
+    payload.selection = trimmed.slice("/camel ".length).trim();
+  }
+  try {
+    const res = await api("sandbox-eval", payload);
+    if (seq !== sandboxSeq) return;
+    renderSandboxOutput(trimmed, res, { isRetro: Boolean(query && replacement) });
+  } catch (err) {
+    if (seq !== sandboxSeq) return;
+    renderSandboxOutput(trimmed, {
+      ...sandboxStaticFallback(trimmed),
+      _offlineDemoNote: `沙盒调用失败：${err}`,
+    });
+  }
+}
+
+all("[data-sandbox-preset]").forEach(btn => {
+  btn.onclick = () => {
+    sandboxRetroMode = false;
+    sandboxActiveClue = "";
+    all("[data-sandbox-preset], [data-sandbox-retro]").forEach(b =>
+      b.classList.toggle("is-active", b === btn)
+    );
+    const val = btn.dataset.sandboxPreset || "";
+    const inputEl = $("#sandbox-input");
+    if (inputEl) inputEl.value = val;
+    evaluateSandbox({ input: val, schema: btn.dataset.sandboxSchema || "rime_ice" });
+  };
+});
+
+all("[data-sandbox-retro]").forEach(btn => {
+  btn.onclick = () => {
+    sandboxRetroMode = true;
+    sandboxActiveClue = "";
+    all("[data-sandbox-preset], [data-sandbox-retro]").forEach(b =>
+      b.classList.toggle("is-active", b === btn)
+    );
+    const inputEl = $("#sandbox-input");
+    if (inputEl) inputEl.value = "交给林言确认";
+    evaluateSandbox({
+      input: "交给林言确认",
+      schema: "rime_ice",
+      query: "yan",
+      clue: "女",
+      replacement: "妍",
+    });
+  };
+});
+
+$("#sandbox-input")?.addEventListener("input", () => {
+  sandboxRetroMode = false;
+  sandboxActiveClue = "";
+  all("[data-sandbox-preset], [data-sandbox-retro]").forEach(b => b.classList.remove("is-active"));
+  clearTimeout(sandboxTimer);
+  sandboxTimer = setTimeout(() => {
+    evaluateSandbox({ input: $("#sandbox-input")?.value || "" });
+  }, 140);
+});
+
+$("#btn-sandbox-run")?.addEventListener("click", () => {
+  evaluateSandbox({ input: $("#sandbox-input")?.value || "", clue: sandboxActiveClue });
 });
 
 // Segmented controls mirror hidden selects
@@ -595,10 +1032,11 @@ async function saveAll(onlyFields = null) {
   }
   pruneRevertedDirtyFields(saved);
   if (![...dirtyFields].some(field => !onlyFields || onlyFields.has(field))) {
-    if (!busy) setNotice("当前没有未保存的更改", "idle");
+    if (!hasAnyPending()) setNotice("当前没有未保存的更改", "idle");
     return;
   }
   saving = true;
+  beginScope("settings");
   mutationEpoch += 1;
   const saveBtn = $("#save");
   const saveLabel = saveBtn ? saveBtn.textContent : "";
@@ -612,7 +1050,7 @@ async function saveAll(onlyFields = null) {
         pruneRevertedDirtyFields(saved);
         const fieldsToSave = new Set([...dirtyFields].filter(field => !onlyFields || onlyFields.has(field)));
         if (fieldsToSave.size === 0) {
-          if (!busy) setNotice("设置已保存", "ok");
+          if (!hasAnyPending()) setNotice("设置已保存", "ok");
           break;
         }
         const seqSnapshot = new Map();
@@ -680,6 +1118,7 @@ async function saveAll(onlyFields = null) {
       } while (savePending);
     } finally {
       saving = false;
+      endScope("settings");
       saveInFlight = null;
       pruneRevertedDirtyFields(saved);
       if (saveBtn) saveBtn.textContent = saveLabel || "保存设置";
@@ -710,12 +1149,33 @@ async function prepareCloudAction() {
   if (!health.cloud_configured) throw new Error("云端同步尚未配置，请填写 WebDAV 地址");
 }
 
-// Ctrl+S / Cmd+S shortcut & Esc closes lightbox
+// Ctrl+S / Cmd+S shortcut, Esc closes lightbox & Tab focus trap inside aria-modal lightbox
 window.addEventListener("keydown", e => {
-  if (e.key === "Escape" && lightboxItem && !recordingShortcut) {
-    e.preventDefault();
-    closeImageLightbox();
-    return;
+  if (lightboxItem && !recordingShortcut) {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeImageLightbox();
+      return;
+    }
+    if (e.key === "Tab") {
+      const modal = $("#clip-lightbox");
+      const focusables = getLightboxFocusables(modal);
+      if (focusables.length > 0) {
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (e.shiftKey) {
+          if (active === first || !modal.contains(active)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !modal.contains(active)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+      return;
+    }
   }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && !recordingShortcut) {
     e.preventDefault();
@@ -888,21 +1348,24 @@ async function loadClipboard(silent = false) {
         setNotice(clipboardEntries.length ? "已刷新剪贴板历史" : "剪贴板为空", "ok");
       }
     },
-    { silent }
+    { scope: "clipboard", silent }
   );
 }
 
 $("#btn-clip-pause")?.addEventListener("click", () =>
-  run(async () => {
-    const nextPaused = !clipboardPaused;
-    const data = await api("clipboard-set-paused", { paused: nextPaused });
-    clipboardPaused = nextPaused;
-    if (clipboardMediaStats) clipboardMediaStats.paused = nextPaused;
-    if (data?.ring) clipboardEntries = data.ring;
-    syncClipPauseUi();
-    renderClipboard();
-    setNotice(nextPaused ? "已暂停剪贴板采集与同步" : "已恢复剪贴板同步", "ok");
-  })
+  run(
+    async () => {
+      const nextPaused = !clipboardPaused;
+      const data = await api("clipboard-set-paused", { paused: nextPaused });
+      clipboardPaused = nextPaused;
+      if (clipboardMediaStats) clipboardMediaStats.paused = nextPaused;
+      if (data?.ring) clipboardEntries = data.ring;
+      syncClipPauseUi();
+      renderClipboard();
+      setNotice(nextPaused ? "已暂停剪贴板采集与同步" : "已恢复剪贴板同步", "ok");
+    },
+    { scope: "clipboard" }
+  )
 );
 
 const CLIP_THUMB_CACHE_MAX_ITEMS = 120;
@@ -946,11 +1409,76 @@ function syncClipMergeBar() {
   if (bar) bar.hidden = count < 2;
 }
 
+function getLightboxFocusables(modal) {
+  if (!modal || typeof modal.querySelectorAll !== "function") return [];
+  return [...modal.querySelectorAll("button, [href], input, select, textarea, [tabindex]:not([tabindex='-1'])")]
+    .filter(el => !el.hidden && !el.disabled && el.offsetParent !== null);
+}
+
+const ENTITY_KIND_LABELS = {
+  otp_code: "验证码",
+  phone: "手机号",
+  email: "邮箱",
+  url: "链接",
+  money: "金额",
+  date: "日期",
+  time: "时间",
+  tracking_no: "快递单号",
+  address: "地址",
+  person_name: "姓名",
+  postal_code: "邮编",
+  ip_addr: "IP",
+  uuid: "UUID",
+  identifier: "标识符",
+};
+
+function renderEntityChips(container, entities) {
+  if (!container) return;
+  container.replaceChildren();
+  const list = Array.isArray(entities) ? entities : [];
+  if (!list.length) {
+    const empty = document.createElement("span");
+    empty.className = "help";
+    empty.textContent = "未识别到验证码、手机号、邮箱、链接、金额或快递单号等结构化实体";
+    container.append(empty);
+    container.hidden = false;
+    return;
+  }
+  for (const ent of list) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = `entity-chip${ent.sensitivity === "secret" ? " is-secret" : ""}`;
+    const valueToCopy = String(ent.normalized || ent.original || "");
+    const kindLabel = ent.label || ENTITY_KIND_LABELS[ent.kind] || ent.kind || "实体";
+    const kindEl = document.createElement("span");
+    kindEl.className = "entity-chip-kind";
+    kindEl.textContent = kindLabel;
+    const valEl = document.createElement("span");
+    valEl.className = "entity-chip-val";
+    valEl.textContent = valueToCopy;
+    chip.title = `点击复制${kindLabel}：${valueToCopy}`;
+    chip.append(kindEl, valEl);
+    chip.onclick = async () => {
+      const ok = await copyClipboardPlainText(valueToCopy, `已复制${kindLabel}：${valueToCopy}`);
+      if (ok) {
+        const old = kindEl.textContent;
+        kindEl.textContent = "已复制";
+        setTimeout(() => {
+          kindEl.textContent = old;
+        }, 1000);
+      }
+    };
+    container.append(chip);
+  }
+  container.hidden = false;
+}
+
 function syncLightboxOcr(item) {
   const ocrBtn = $("#lightbox-ocr");
   const ocrBox = $("#lightbox-ocr-box");
   const ocrTextEl = $("#lightbox-ocr-text");
   const ocrCopyBtn = $("#lightbox-ocr-copy");
+  const ocrEntitiesEl = $("#lightbox-ocr-entities");
   const media = item?.media || {};
   const hasLocalBlob = Boolean(media.blob_path);
   const ocrText = typeof media.ocr_text === "string" ? media.ocr_text : "";
@@ -970,6 +1498,20 @@ function syncLightboxOcr(item) {
   }
   if (ocrCopyBtn) {
     ocrCopyBtn.hidden = !hasOcrText;
+  }
+  if (ocrEntitiesEl) {
+    ocrEntitiesEl.hidden = true;
+    ocrEntitiesEl.replaceChildren();
+    if (hasOcrText && item?.id && invoke) {
+      const activeId = item.id;
+      Promise.resolve(api("clipboard-entities", { id: activeId, text: ocrText }))
+        .then(res => {
+          if (lightboxItem?.id !== activeId) return;
+          const ents = Array.isArray(res?.entities) ? res.entities : [];
+          if (ents.length > 0) renderEntityChips(ocrEntitiesEl, ents);
+        })
+        .catch(() => {});
+    }
   }
 }
 
@@ -1001,6 +1543,7 @@ async function runClipboardOcr(item, triggerBtn = null) {
     return;
   }
   clipOcrInFlight.add(targetId);
+  if (typeof beginScope === "function") beginScope("ocr");
   syncOcrButtonsForId(targetId, triggerBtn);
   setNotice("正在识别图片文字…", "busy");
   try {
@@ -1026,6 +1569,8 @@ async function runClipboardOcr(item, triggerBtn = null) {
       renderClipboard();
     }
     setNotice(err?.message || String(err), "error");
+  } finally {
+    if (typeof endScope === "function") endScope("ocr");
   }
 }
 
@@ -1090,11 +1635,24 @@ function closeImageLightbox() {
     placeholderEl.textContent = "";
   }
   syncLightboxOcr(null);
+  const restoreTarget = typeof lightboxTriggerEl !== "undefined" ? lightboxTriggerEl : null;
+  if (typeof lightboxTriggerEl !== "undefined") lightboxTriggerEl = null;
+  if (
+    restoreTarget &&
+    restoreTarget.isConnected !== false &&
+    typeof restoreTarget.focus === "function"
+  ) {
+    restoreTarget.focus();
+  }
 }
 
 function openImageLightbox(item) {
   const modal = $("#clip-lightbox");
   if (!modal || !item || item.kind !== "image") return;
+  const wasClosed = modal.hidden !== false;
+  if (wasClosed && typeof lightboxTriggerEl !== "undefined" && typeof document !== "undefined") {
+    lightboxTriggerEl = document.activeElement || null;
+  }
   lightboxItem = item;
   const media = item.media || {};
   const titleEl = $("#lightbox-title");
@@ -1134,6 +1692,10 @@ function openImageLightbox(item) {
       : "仅同步了云端图片元数据，点击下方「下载原图」后即可预览高清大图";
   }
   modal.hidden = false;
+  const closeBtn = $("#lightbox-close");
+  if (closeBtn && typeof closeBtn.focus === "function") {
+    closeBtn.focus();
+  }
 
   if (targetPath) {
     const activeId = item.id;
@@ -1168,40 +1730,49 @@ $("#lightbox-ocr-copy")?.addEventListener("click", () => {
 $("#lightbox-copy")?.addEventListener("click", () => {
   if (!lightboxItem) return;
   const target = lightboxItem;
-  run(async () => {
-    await api("clipboard-promote", { id: target.id });
-    setNotice("已复制图片到系统剪贴板", "ok");
-  });
+  run(
+    async () => {
+      await api("clipboard-promote", { id: target.id });
+      setNotice("已复制图片到系统剪贴板", "ok");
+    },
+    { scope: "clipboard", controls: [$("#lightbox-copy")] }
+  );
 });
 
 $("#lightbox-save")?.addEventListener("click", () => {
   if (!lightboxItem?.media?.sha256) return;
   const media = lightboxItem.media;
-  run(async () => {
-    const res = await invoke("save_clipboard_image_as", {
-      sha256: media.sha256,
-      defaultName: media.source_name || null,
-    });
-    if (res?.saved) setNotice(`已保存图片至 ${res.path}`, "ok");
-    else setNotice("");
-  });
+  run(
+    async () => {
+      const res = await invoke("save_clipboard_image_as", {
+        sha256: media.sha256,
+        defaultName: media.source_name || null,
+      });
+      if (res?.saved) setNotice(`已保存图片至 ${res.path}`, "ok");
+      else setNotice("");
+    },
+    { scope: "clipboard", controls: [$("#lightbox-save")] }
+  );
 });
 
 $("#lightbox-fetch")?.addEventListener("click", () => {
   if (!lightboxItem?.media?.sha256) return;
   const target = lightboxItem;
-  run(async () => {
-    const r = await api("clipboard-fetch-blob", { sha256: target.media.sha256 });
-    target.media = {
-      ...target.media,
-      blob_path: r?.blob_path || target.media.blob_path,
-      thumb_path: r?.thumb_path || target.media.thumb_path,
-    };
-    await loadClipboardMediaStats();
-    renderClipboard();
-    if (lightboxItem?.id === target.id) openImageLightbox(target);
-    setNotice("已下载原图到本地", "ok");
-  });
+  run(
+    async () => {
+      const r = await api("clipboard-fetch-blob", { sha256: target.media.sha256 });
+      target.media = {
+        ...target.media,
+        blob_path: r?.blob_path || target.media.blob_path,
+        thumb_path: r?.thumb_path || target.media.thumb_path,
+      };
+      await loadClipboardMediaStats();
+      renderClipboard();
+      if (lightboxItem?.id === target.id) openImageLightbox(target);
+      setNotice("已下载原图到本地", "ok");
+    },
+    { scope: "clipboard", controls: [$("#lightbox-fetch")] }
+  );
 });
 
 function matchesClipFilters(item, query, filter, groupFilter) {
@@ -1224,29 +1795,6 @@ function matchesClipFilters(item, query, filter, groupFilter) {
     String(item.media?.source_url || "").toLowerCase().includes(q) ||
     String(item.media?.ocr_text || "").toLowerCase().includes(q)
   );
-}
-
-function tokenizeClipboardText(text) {
-  const bounded = String(text || "").slice(0, 1500);
-  const re = /https?:\/\/[^\s]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|[A-Za-z0-9_./:-]+|[\u4E00-\u9FFF]+|[^\s\u4E00-\u9FFFA-Za-z0-9]+/g;
-  const out = [];
-  for (const m of bounded.matchAll(re)) {
-    if (out.length >= 48) break;
-    const tok = m[0].trim();
-    if (!tok) continue;
-    if (/^[\u4E00-\u9FFF]+$/.test(tok) && tok.length > 4) {
-      let i = 0;
-      while (i < tok.length && out.length < 48) {
-        const rem = tok.length - i;
-        const step = rem <= 4 ? rem : rem === 5 ? 2 : 3;
-        out.push(tok.slice(i, i + step));
-        i += step;
-      }
-    } else {
-      out.push(tok);
-    }
-  }
-  return out;
 }
 
 function createClipRow(item) {
@@ -1547,7 +2095,36 @@ function createClipRow(item) {
       copyOcrBtn.className = "btn-mini";
       copyOcrBtn.textContent = "复制识字";
       copyOcrBtn.onclick = () => copyClipboardPlainText(ocrText, "已复制识字文本");
-      actions.append(copyOcrBtn);
+
+      let ocrEntityDrawer = null;
+      const ocrEntityBtn = document.createElement("button");
+      ocrEntityBtn.type = "button";
+      ocrEntityBtn.className = "btn-mini";
+      ocrEntityBtn.textContent = "提取实体";
+      ocrEntityBtn.onclick = async () => {
+        if (ocrEntityDrawer) {
+          if (typeof ocrEntityDrawer.remove === "function") ocrEntityDrawer.remove();
+          ocrEntityDrawer = null;
+          ocrEntityBtn.textContent = "提取实体";
+          return;
+        }
+        ocrEntityBtn.disabled = true;
+        ocrEntityBtn.textContent = "提取中…";
+        try {
+          const res = await api("clipboard-entities", { id: item.id, text: ocrText });
+          ocrEntityDrawer = document.createElement("div");
+          ocrEntityDrawer.className = "entity-chip-list";
+          renderEntityChips(ocrEntityDrawer, res?.entities || []);
+          body.append(ocrEntityDrawer);
+          ocrEntityBtn.textContent = "收起实体";
+        } catch (err) {
+          setNotice(err?.message || String(err), "error");
+          ocrEntityBtn.textContent = "提取实体";
+        } finally {
+          ocrEntityBtn.disabled = false;
+        }
+      };
+      actions.append(copyOcrBtn, ocrEntityBtn);
     }
     actions.append(groupBtn, code, pinBtn);
   } else {
@@ -1639,61 +2216,33 @@ function createClipRow(item) {
       };
     }
 
-    const splitBtn = document.createElement("button");
-    splitBtn.type = "button";
-    splitBtn.className = "btn-mini";
-    splitBtn.textContent = "分词";
-    let tokenDrawer = null;
-    splitBtn.onclick = () => {
-      if (tokenDrawer) {
-        tokenDrawer.remove();
-        tokenDrawer = null;
-        splitBtn.textContent = "分词";
+    const entityBtn = document.createElement("button");
+    entityBtn.type = "button";
+    entityBtn.className = "btn-mini";
+    entityBtn.textContent = "提取实体";
+    let entityDrawer = null;
+    entityBtn.onclick = async () => {
+      if (entityDrawer) {
+        if (typeof entityDrawer.remove === "function") entityDrawer.remove();
+        entityDrawer = null;
+        entityBtn.textContent = "提取实体";
         return;
       }
-      const tokens = tokenizeClipboardText(item.content);
-      if (!tokens.length) return;
-      tokenDrawer = document.createElement("div");
-      tokenDrawer.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;align-items:center;";
-      const picked = new Set();
-      const copyPickedBtn = document.createElement("button");
-      copyPickedBtn.type = "button";
-      copyPickedBtn.className = "btn-mini";
-      copyPickedBtn.textContent = "复制选中 (0)";
-      copyPickedBtn.disabled = true;
-      copyPickedBtn.onclick = async () => {
-        const joined = tokens.filter((_, i) => picked.has(i)).join("");
-        if (!joined) return;
-        try {
-          await navigator.clipboard.writeText(joined);
-          setNotice(`已复制 ${joined.length} 字符片段`, "ok");
-        } catch {
-          setNotice("无法写入系统剪贴板", "error");
-        }
-      };
-      tokens.forEach((tok, idx) => {
-        const chip = document.createElement("button");
-        chip.type = "button";
-        chip.className = "btn-mini";
-        chip.textContent = tok;
-        chip.onclick = () => {
-          if (picked.has(idx)) {
-            picked.delete(idx);
-            chip.style.fontWeight = "";
-            chip.style.outline = "";
-          } else {
-            picked.add(idx);
-            chip.style.fontWeight = "600";
-            chip.style.outline = "1.5px solid var(--accent, #0ea5e9)";
-          }
-          copyPickedBtn.textContent = `复制选中 (${picked.size})`;
-          copyPickedBtn.disabled = picked.size === 0;
-        };
-        tokenDrawer.append(chip);
-      });
-      tokenDrawer.append(copyPickedBtn);
-      body.append(tokenDrawer);
-      splitBtn.textContent = "收起";
+      entityBtn.disabled = true;
+      entityBtn.textContent = "提取中…";
+      try {
+        const res = await api("clipboard-entities", { id: item.id, text: item.content || "" });
+        entityDrawer = document.createElement("div");
+        entityDrawer.className = "entity-chip-list";
+        renderEntityChips(entityDrawer, res?.entities || []);
+        body.append(entityDrawer);
+        entityBtn.textContent = "收起实体";
+      } catch (err) {
+        setNotice(err?.message || String(err), "error");
+        entityBtn.textContent = "提取实体";
+      } finally {
+        entityBtn.disabled = false;
+      }
     };
 
     let editBox = null;
@@ -1770,9 +2319,9 @@ function createClipRow(item) {
     }
 
     if (copyPlainBtn) {
-      actions.append(copyBtn, copyPlainBtn, splitBtn, editBtn, groupBtn, code, pinBtn);
+      actions.append(copyBtn, copyPlainBtn, entityBtn, editBtn, groupBtn, code, pinBtn);
     } else {
-      actions.append(copyBtn, splitBtn, editBtn, groupBtn, code, pinBtn);
+      actions.append(copyBtn, entityBtn, editBtn, groupBtn, code, pinBtn);
     }
   }
 
@@ -2054,15 +2603,18 @@ function renderDevices(list) {
     sendBtn.className = "online btn-accent-soft";
     sendBtn.textContent = "发送文件";
     sendBtn.onclick = () =>
-      run(async () => {
-        const path = await invoke("choose_file", { lexicon: false });
-        if (!path) {
-          setNotice("");
-          return;
-        }
-        const r = await api("relay-send", { device_id: d.device_id, path_or_text: path });
-        setNotice(`已通过 ${r.transport} 发送至 ${name.textContent}`, "ok");
-      });
+      run(
+        async () => {
+          const path = await invoke("choose_file", { lexicon: false });
+          if (!path) {
+            setNotice("");
+            return;
+          }
+          const r = await api("relay-send", { device_id: d.device_id, path_or_text: path });
+          setNotice(`已通过 ${r.transport} 发送至 ${name.textContent}`, "ok");
+        },
+        { scope: "relay", controls: [sendBtn] }
+      );
 
     li.append(top, sub, sendBtn);
     container.append(li);
@@ -2124,148 +2676,141 @@ all("[data-action]").forEach(b => {
       return;
     }
 
-    run(async () => {
-      if (CLOUD_ACTIONS.has(cmd)) await prepareCloudAction();
-      const cloudProgress = {
-        "sync-now": "正在同步云端数据…",
-        "sync-status": "正在检查云端连接…",
-        storage: "正在统计云端文件用量…",
-        "restore-from-koofr": "正在从云端恢复数据…",
-      };
-      if (cloudProgress[cmd]) setNotice(cloudProgress[cmd], "busy");
-      const seqBeforeRestore = editSeq;
-      const wasDirtyBeforeRestore = dirty;
-      const tokenBeforeRestore =
-        cmd === "restore-from-koofr"
-          ? (await invoke("get_settings"))._settings_token
-          : undefined;
-      const data = await api(cmd, cmd === "restore-from-koofr" ? { config: {} } : {});
-      let keptUnsavedChanges = false;
-      let skippedPreferences = false;
-      if (cmd === "restore-from-koofr" && data.preferences) {
-        if (saveInFlight) await saveInFlight;
-        mutationEpoch += 1;
-        const reply = await invoke("save_settings", {
-          patch: data.preferences,
-          expectedToken: tokenBeforeRestore,
-        });
-        mutationEpoch += 1;
-        saved = reply.settings;
-        livePureOffline = reply.active ? Boolean(reply.settings.pure_offline) : null;
-        updateEngineStatus(Boolean(reply.active));
-        if (reply.stale) {
-          skippedPreferences = true;
-          applyCleanFields(reply.settings);
+    run(
+      async () => {
+        if (CLOUD_ACTIONS.has(cmd)) await prepareCloudAction();
+        const cloudProgress = {
+          "sync-now": "正在同步云端数据…",
+          "sync-status": "正在检查云端连接…",
+          storage: "正在统计云端文件用量…",
+          "restore-from-koofr": "正在从云端恢复数据…",
+        };
+        if (cloudProgress[cmd]) setNotice(cloudProgress[cmd], "busy");
+        const seqBeforeRestore = editSeq;
+        const wasDirtyBeforeRestore = dirty;
+        const tokenBeforeRestore =
+          cmd === "restore-from-koofr"
+            ? (await invoke("get_settings"))._settings_token
+            : undefined;
+        const data = await api(cmd, cmd === "restore-from-koofr" ? { config: {} } : {});
+        let keptUnsavedChanges = false;
+        let skippedPreferences = false;
+        if (cmd === "restore-from-koofr" && data.preferences) {
+          if (saveInFlight) await saveInFlight;
+          mutationEpoch += 1;
+          const reply = await invoke("save_settings", {
+            patch: data.preferences,
+            expectedToken: tokenBeforeRestore,
+          });
+          mutationEpoch += 1;
+          saved = reply.settings;
+          livePureOffline = reply.active ? Boolean(reply.settings.pure_offline) : null;
           updateEngineStatus(Boolean(reply.active));
-          keptUnsavedChanges = dirty;
-        } else if (dirty || editSeq !== seqBeforeRestore || wasDirtyBeforeRestore) {
-          applyCleanFields(reply.settings);
-          updateEngineStatus(Boolean(reply.active));
-          dirty = dirtyFields.size > 0;
-          keptUnsavedChanges = dirty;
-        } else {
-          apply(reply.settings);
-          updateEngineStatus(Boolean(reply.active));
-        }
-      }
-      if (data.ring) {
-        clipboardLoaded = true;
-        clipboardEntries = data.ring;
-        renderClipboard();
-      }
-      if (cmd === "storage") renderUsage(data);
-      if (cmd === "sync-status") {
-        // Status reports cached state; a read-only WebDAV request verifies the connection.
-        await api("cloud-check");
-        renderSyncHealth(data);
-        setNotice("云端连接正常，已刷新同步状态", "ok");
-        return;
-      }
-      if (cmd === "relay-discover") renderDevices(data || []);
-      if (cmd === "relay-poll-inbox") {
-        const inbox = $("#inbox");
-        const items = data.received_items || [];
-        if (items.length) $("#inbox-wrap").hidden = false;
-        for (const item of items) {
-          const row = document.createElement("li");
-          if (item.is_file) {
-            const link = document.createElement("a");
-            const blob = new Blob([Uint8Array.from(item.raw_bytes)]);
-            link.href = URL.createObjectURL(blob);
-            link.download = item.file_name || "Vitral";
-            link.textContent = `下载 ${link.download}`;
-            const sizeSpan = document.createElement("span");
-            sizeSpan.className = "device-sub";
-            sizeSpan.textContent = formatBytes(item.raw_bytes.length);
-            row.append(link, sizeSpan);
-            link.onclick = () =>
-              setTimeout(() => {
-                URL.revokeObjectURL(link.href);
-                row.remove();
-              }, 1000);
+          if (reply.stale) {
+            skippedPreferences = true;
+            applyCleanFields(reply.settings);
+            updateEngineStatus(Boolean(reply.active));
+            keptUnsavedChanges = dirty;
+          } else if (dirty || editSeq !== seqBeforeRestore || wasDirtyBeforeRestore) {
+            applyCleanFields(reply.settings);
+            updateEngineStatus(Boolean(reply.active));
+            dirty = dirtyFields.size > 0;
+            keptUnsavedChanges = dirty;
           } else {
-            const txt = new TextDecoder().decode(Uint8Array.from(item.raw_bytes));
-            const span = document.createElement("span");
-            span.textContent = txt;
-            const copy = document.createElement("button");
-            copy.type = "button";
-            copy.className = "btn-mini";
-            copy.textContent = "复制";
-            copy.onclick = () => navigator.clipboard.writeText(txt);
-            row.append(span, copy);
+            apply(reply.settings);
+            updateEngineStatus(Boolean(reply.active));
           }
-          inbox.append(row);
         }
-        setNotice(items.length ? `收到 ${items.length} 项新传输内容` : "收件箱暂无新内容", "ok");
-        return;
-      }
+        if (data.ring) {
+          clipboardLoaded = true;
+          clipboardEntries = data.ring;
+          renderClipboard();
+        }
+        if (cmd === "storage") renderUsage(data);
+        if (cmd === "sync-status") {
+          // Status reports cached state; a read-only WebDAV request verifies the connection.
+          await api("cloud-check");
+          renderSyncHealth(data);
+          setNotice("云端连接正常，已刷新同步状态", "ok");
+          return;
+        }
+        if (cmd === "relay-discover") renderDevices(data || []);
+        if (cmd === "relay-poll-staged") {
+          const newFiles = Array.isArray(data?.files) ? data.files : [];
+          const listed = await api("relay-list-staged");
+          const allFiles = Array.isArray(listed?.files) ? listed.files : newFiles;
+          if (typeof renderStagedRelayFiles === "function") renderStagedRelayFiles(allFiles);
+          setNotice(
+            newFiles.length
+              ? `新收到并校验 ${newFiles.length} 个安全暂存文件（当前共 ${allFiles.length} 个）`
+              : allFiles.length
+                ? `暂无新文件，本地暂存区有 ${allFiles.length} 个待另存文件`
+                : "收件箱暂无新内容",
+            "ok"
+          );
+          return;
+        }
 
-      if (cmd === "personalization-clear") {
-        renderHabitStats(data);
-        setNotice("已清空个人习惯记忆（置顶词已保留）", "ok");
-      } else if (cmd === "sync-now") {
-        const health = data;
-        renderSyncHealth(health);
-        if (health.pure_offline || !health.cloud_configured || !health.last_cloud_sync_ms) {
-          throw new Error("云端同步未完成，请检查同步设置后重试");
-        }
-        if (health.last_cloud_error) throw new Error(`云端同步失败：${health.last_cloud_error}`);
-        setNotice("已完成云端同步", "ok");
-      } else if (cmd === "restore-from-koofr") {
-        if (skippedPreferences && keptUnsavedChanges) {
-          setNotice(
-            `已恢复 ${data.snapshots_applied} 项数据；因恢复期间保存过新设置，云端偏好设置已跳过，且表单仍有未保存更改`,
-            "dirty"
-          );
-        } else if (skippedPreferences) {
-          setNotice(
-            `已恢复 ${data.snapshots_applied} 项数据；因恢复期间保存过新设置，云端偏好设置已跳过`,
-            "dirty"
-          );
-        } else if (keptUnsavedChanges) {
-          setNotice(`已从云端恢复 ${data.snapshots_applied} 项数据，当前表单仍有未保存的更改`, "dirty");
+        if (cmd === "personalization-clear") {
+          renderHabitStats(data);
+          setNotice("已清空个人习惯记忆（置顶词已保留）", "ok");
+        } else if (cmd === "sync-now") {
+          const health = data;
+          renderSyncHealth(health);
+          if (health.pure_offline || !health.cloud_configured || !health.last_cloud_sync_ms) {
+            throw new Error("云端同步未完成，请检查同步设置后重试");
+          }
+          if (health.last_cloud_error) throw new Error(`云端同步失败：${health.last_cloud_error}`);
+          setNotice("已完成云端同步", "ok");
+        } else if (cmd === "restore-from-koofr") {
+          if (skippedPreferences && keptUnsavedChanges) {
+            setNotice(
+              `已恢复 ${data.snapshots_applied} 项数据；因恢复期间保存过新设置，云端偏好设置已跳过，且表单仍有未保存更改`,
+              "dirty"
+            );
+          } else if (skippedPreferences) {
+            setNotice(
+              `已恢复 ${data.snapshots_applied} 项数据；因恢复期间保存过新设置，云端偏好设置已跳过`,
+              "dirty"
+            );
+          } else if (keptUnsavedChanges) {
+            setNotice(`已从云端恢复 ${data.snapshots_applied} 项数据，当前表单仍有未保存的更改`, "dirty");
+          } else {
+            setNotice(`已从云端恢复 ${data.snapshots_applied} 项数据`, "ok");
+          }
+        } else if (cmd === "clipboard-clear-unpinned") {
+          if (typeof loadClipboardMediaStats === "function") {
+            await loadClipboardMediaStats();
+          }
+          setNotice("已清空未置顶剪贴板记录", "ok");
+        } else if (cmd === "relay-discover") {
+          setNotice(data.length ? `已发现 ${data.length} 台设备` : "已开启接收，尚未发现周边设备", "ok");
+        } else if (cmd === "relay-stop-discovery") {
+          setNotice("已关闭局域网接收", "ok");
         } else {
-          setNotice(`已从云端恢复 ${data.snapshots_applied} 项数据`, "ok");
+          setNotice("已完成", "ok");
         }
-      } else if (cmd === "clipboard-clear-unpinned") {
-        if (typeof loadClipboardMediaStats === "function") {
-          await loadClipboardMediaStats();
-        }
-        setNotice("已清空未置顶剪贴板记录", "ok");
-      } else if (cmd === "relay-discover") {
-        setNotice(data.length ? `已发现 ${data.length} 台设备` : "已开启接收，尚未发现周边设备", "ok");
-      } else if (cmd === "relay-stop-discovery") {
-        setNotice("已关闭局域网接收", "ok");
-      } else {
-        setNotice("已完成", "ok");
+      },
+      {
+        scope: CLOUD_ACTIONS.has(cmd)
+          ? "sync"
+          : cmd.startsWith("relay-")
+            ? "relay"
+            : cmd.startsWith("clipboard-")
+              ? "clipboard"
+              : "settings",
+        allowConcurrent: cmd === "relay-stop-discovery",
       }
-    });
+    );
   };
 });
 
 function renderSyncHealth(status) {
   const el = $("#sync-health");
   if (!el || !status) return;
+  if (status.encryption_security_level && typeof renderSecurityLevel === "function") {
+    renderSecurityLevel(status.encryption_security_level);
+  }
   const fmtTs = ms => (ms > 0 ? new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "尚未同步");
   const lanText = status.pure_offline
     ? "纯离线已阻断"
@@ -2279,14 +2824,21 @@ function renderSyncHealth(status) {
       : status.last_cloud_error
         ? `异常：${status.last_cloud_error}`
         : status.last_cloud_sync_ms ? `已同步 · ${fmtTs(status.last_cloud_sync_ms)}` : "已配置 · 尚未同步";
+  const encText =
+    status.encryption_security_level === "user_key_v2"
+      ? "v2 独立用户密钥"
+      : status.encryption_security_level === "default_fallback_key"
+        ? "默认回退密钥（建议升级）"
+        : "未知";
   const cells = [
     ["局域网通道", lanText],
     ["私有云通道", cloudText],
-    ["本地词库快照", `${status.backup_count || 0} 份滚动备份`],
+    ["加密与备份", `${encText} · ${status.backup_count || 0} 份备份`],
   ];
   el.replaceChildren();
   for (const [k, v] of cells) {
     const div = document.createElement("div");
+    div.className = "usage-tile";
     const dt = document.createElement("dt");
     dt.textContent = k;
     const dd = document.createElement("dd");
@@ -2296,6 +2848,140 @@ function renderSyncHealth(status) {
   }
   el.hidden = false;
 }
+
+function renderSecurityLevel(level) {
+  lastSyncSecurityLevel = level || null;
+  const syncBadge = $("#sync-security-badge");
+  const contBanner = $("#continuum-security-banner");
+  const isV2 = level === "user_key_v2";
+  if (syncBadge) {
+    if (!level) {
+      syncBadge.textContent = "加密等级待检测";
+      syncBadge.className = "badge";
+    } else if (isV2) {
+      syncBadge.textContent = "v2 独立用户密钥（HKDF + AAD）";
+      syncBadge.className = "badge is-ok";
+    } else {
+      syncBadge.textContent = "默认回退密钥（建议设置独立口令）";
+      syncBadge.className = "badge is-warn";
+    }
+  }
+  if (contBanner) {
+    if (!level) {
+      contBanner.hidden = true;
+    } else if (isV2) {
+      contBanner.hidden = false;
+      contBanner.className = "inline-alert";
+      contBanner.style.background = "var(--success-soft)";
+      contBanner.style.borderColor = "rgba(16, 185, 129, 0.32)";
+      contBanner.style.color = "var(--success)";
+      contBanner.textContent =
+        "端到端加密等级：v2 独立用户密钥（HKDF 派生用途子密钥 + AAD 绑定对象与设备），跨端同步与协同链路已启用强认证保护。";
+    } else {
+      contBanner.hidden = false;
+      contBanner.className = "inline-alert is-info";
+      contBanner.style.background = "";
+      contBanner.style.borderColor = "";
+      contBanner.style.color = "";
+      contBanner.textContent =
+        "安全提示（默认回退密钥）：当前尚未设置独立端到端同步密钥，云端同步正使用内置回退口令；建议在上方填写「端到端同步密钥」以升级至 v2 独立用户密钥保护。";
+    }
+  }
+}
+
+function renderStagedRelayFiles(files) {
+  const wrap = $("#inbox-wrap");
+  const list = $("#inbox");
+  const countBadge = $("#staged-count");
+  if (!wrap || !list) return;
+  const items = Array.isArray(files) ? files : [];
+  list.replaceChildren();
+  if (countBadge) countBadge.textContent = String(items.length);
+  wrap.hidden = items.length === 0;
+  for (const file of items) {
+    const row = document.createElement("li");
+    row.className = "staged-file-item";
+
+    const info = document.createElement("div");
+    info.className = "staged-file-info";
+    const nameEl = document.createElement("strong");
+    nameEl.textContent = file.file_name || "payload.bin";
+    const sourceLabel =
+      file.source === "lan"
+        ? "局域网直连"
+        : file.source === "recovered"
+          ? "崩溃恢复暂存"
+          : "私有云中转";
+    const metaEl = document.createElement("span");
+    metaEl.className = "staged-file-meta";
+    const parts = [
+      formatBytes(file.size_bytes),
+      sourceLabel,
+      file.sender_device ? `来自 ${file.sender_device}` : null,
+      file.sha256 ? `SHA-256 ✓ ${String(file.sha256).slice(0, 10)}` : null,
+      formatTime(file.received_at_ms),
+    ].filter(Boolean);
+    metaEl.textContent = parts.join(" · ");
+    info.append(nameEl, metaEl);
+
+    const actions = document.createElement("div");
+    actions.className = "btn-cluster";
+
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "btn-mini";
+    saveBtn.textContent = "另存为";
+    saveBtn.onclick = () =>
+      run(
+        async () => {
+          const res = await invoke("save_staged_relay_file", {
+            transferId: file.transfer_id,
+          });
+          if (res?.saved) {
+            setNotice(`已安全另存至 ${res.path}（${formatBytes(res.bytes)}）`, "ok");
+          } else {
+            setNotice("");
+          }
+        },
+        { scope: "relay", controls: [saveBtn], busyText: "正在另存暂存文件…" }
+      );
+
+    const discardBtn = document.createElement("button");
+    discardBtn.type = "button";
+    discardBtn.className = "btn-mini is-danger";
+    discardBtn.textContent = "清理暂存";
+    discardBtn.onclick = () =>
+      run(
+        async () => {
+          await api("relay-discard-staged", { transfer_id: file.transfer_id });
+          const listed = await api("relay-list-staged");
+          renderStagedRelayFiles(listed?.files || []);
+          setNotice(`已清理暂存文件「${file.file_name || file.transfer_id}」`, "ok");
+        },
+        { scope: "relay", controls: [discardBtn], busyText: "正在清理暂存文件…" }
+      );
+
+    actions.append(saveBtn, discardBtn);
+    row.append(info, actions);
+    list.append(row);
+  }
+}
+
+async function loadStagedRelayFiles(silent = true) {
+  if (!invoke) return;
+  try {
+    const res = await api("relay-list-staged");
+    renderStagedRelayFiles(res?.files || []);
+    if (!silent) {
+      const n = (res?.files || []).length;
+      setNotice(n ? `暂存区共有 ${n} 个已校验文件` : "暂存区为空", "ok");
+    }
+  } catch (err) {
+    if (!silent) setNotice(String(err), "error");
+  }
+}
+
+$("#btn-relay-refresh-staged")?.addEventListener("click", () => loadStagedRelayFiles(false));
 
 // ================= LEXICON IMPORT =================
 async function importPaths(paths) {
@@ -2319,26 +3005,38 @@ async function importPaths(paths) {
 
 const dropBtn = $("#import");
 dropBtn.onclick = () =>
-  run(async () => {
-    const path = await invoke("choose_file", { lexicon: true });
-    if (path) await importPaths([path]);
-    else setNotice("");
-  });
+  run(
+    async () => {
+      const path = await invoke("choose_file", { lexicon: true });
+      if (path) await importPaths([path]);
+      else setNotice("");
+    },
+    { scope: "settings", controls: [dropBtn] }
+  );
 
 window.__TAURI__?.event.listen("tauri://drag-enter", () => dropBtn.classList.add("is-dragover"));
 window.__TAURI__?.event.listen("tauri://drag-leave", () => dropBtn.classList.remove("is-dragover"));
 window.__TAURI__?.event.listen("tauri://drag-drop", e => {
   dropBtn.classList.remove("is-dragover");
-  if (e.payload?.paths?.length) run(() => importPaths(e.payload.paths));
+  if (e.payload?.paths?.length) run(() => importPaths(e.payload.paths), { scope: "settings", controls: [dropBtn] });
 });
 
 // ================= VOICE & AI WORKBENCH =================
+const WORKBENCH_AI_OWNER = "desktop_workbench";
+const WB_BAR_WEIGHTS = [0.46, 0.72, 0.94, 1.0, 0.92, 0.7, 0.44];
 const sourceInput = $("#source");
 const restoreRawSourceBtn = $("#restore-raw-source");
 const undoApplySourceBtn = $("#undo-apply-source");
 const cancelAiStreamBtn = $("#cancel-ai-stream");
+const cancelRecordBtn = $("#cancel-record");
 const toggleDiffBtn = $("#toggle-diff-result");
+const applyResultBtn = $("#apply-result");
 const resultRouteBadge = $("#result-route-badge");
+const resultStatusBadge = $("#result-status-badge");
+const resultStaleBadge = $("#result-stale-badge");
+const resultTruncatedWarn = $("#result-truncated-warn");
+const resultFactWarningsBox = $("#result-fact-warnings");
+const voiceFactWarningsBox = $("#voice-fact-warnings");
 const resultDiffBox = $("#result-diff");
 let lastVoiceCleaned = "";
 let lastVoiceRaw = "";
@@ -2348,10 +3046,97 @@ let lastAiSourceText = "";
 let lastAiOutputText = "";
 let diffVisible = false;
 let activeWorkbenchAiId = 0;
+let sourceRevision = 0;
+let aiResultMeta = {
+  sourceRevision: null,
+  status: "idle", // "idle" | "streaming" | "cancelled" | "error" | "done"
+  truncated: false,
+  factWarnings: [],
+};
+
+const FACT_GUARD_LABELS = {
+  number: "数字",
+  money: "金额",
+  date: "日期",
+  entity: "专名",
+  negation: "否定词",
+  locked_span: "锁定片段",
+};
+
+function formatFactWarnings(warnings = [], corrections = []) {
+  const lines = [];
+  if (Array.isArray(warnings) && warnings.length > 0) {
+    lines.push("事实护栏差异提示（请核对数字、日期、专名、否定词或锁定片段）：");
+    for (const w of warnings) {
+      const k = FACT_GUARD_LABELS[w.kind] || w.kind || "事实项";
+      const sev = w.severity === "high" ? "[高风险]" : "[提示]";
+      lines.push(`${sev} ${k}：「${w.before || ""}」→「${w.after || ""}」`);
+    }
+  }
+  if (Array.isArray(corrections) && corrections.length > 0) {
+    lines.push(`已应用口语改口/术语纠偏：${corrections.map(([a, b]) => `「${a}」→「${b}」`).join("、")}`);
+  }
+  return lines.join("\n");
+}
+
+function syncAiResultState() {
+  const hasOutput = Boolean($("#result")?.textContent);
+  const isStale =
+    aiResultMeta.sourceRevision !== null &&
+    aiResultMeta.sourceRevision !== sourceRevision &&
+    hasOutput;
+  if (resultStaleBadge) {
+    resultStaleBadge.hidden = !isStale;
+  }
+  if (resultStatusBadge) {
+    if (aiResultMeta.status === "streaming") {
+      resultStatusBadge.hidden = false;
+      resultStatusBadge.textContent = "生成中草稿";
+      resultStatusBadge.className = "badge is-accent";
+    } else if (aiResultMeta.status === "cancelled") {
+      resultStatusBadge.hidden = false;
+      resultStatusBadge.textContent = "未完成草稿（已中断）";
+      resultStatusBadge.className = "badge is-warn";
+    } else if (aiResultMeta.status === "error") {
+      resultStatusBadge.hidden = false;
+      resultStatusBadge.textContent = "未完成草稿（异常中断）";
+      resultStatusBadge.className = "badge is-danger";
+    } else if (aiResultMeta.status === "done") {
+      resultStatusBadge.hidden = false;
+      resultStatusBadge.textContent = "最终结果";
+      resultStatusBadge.className = "badge is-ok";
+    } else {
+      resultStatusBadge.hidden = true;
+    }
+  }
+  if (resultTruncatedWarn) {
+    resultTruncatedWarn.hidden = !aiResultMeta.truncated;
+  }
+  if (resultFactWarningsBox) {
+    const text = formatFactWarnings(aiResultMeta.factWarnings);
+    resultFactWarningsBox.hidden = !text;
+    resultFactWarningsBox.textContent = text;
+  }
+  if (applyResultBtn) {
+    const canApply = hasOutput && aiResultMeta.status === "done" && !isStale;
+    applyResultBtn.disabled = !canApply;
+    applyResultBtn.title = !hasOutput
+      ? "暂无可应用的结果"
+      : isStale
+        ? "原文已改动，旧 AI 结果已过期，已禁止直接覆盖原文"
+        : aiResultMeta.status !== "done"
+          ? "未完成草稿禁止直接覆盖原文，可先复制或重新生成"
+          : "用最终结果替换上方原文（支持一键撤销）";
+  }
+}
 
 const updateCount = () => {
   $("#source-count").textContent = `${sourceInput.value.length} 字`;
 };
+function bumpSourceRevision() {
+  sourceRevision += 1;
+  syncAiResultState();
+}
 function syncWorkbenchActions() {
   const canToggleRaw = Boolean(lastVoiceRaw && lastVoiceCleaned && lastVoiceRaw !== lastVoiceCleaned);
   if (restoreRawSourceBtn) {
@@ -2361,6 +3146,10 @@ function syncWorkbenchActions() {
   if (undoApplySourceBtn) {
     undoApplySourceBtn.hidden = !lastAppliedPrevSource;
   }
+  if (cancelRecordBtn) {
+    cancelRecordBtn.hidden = !recorderActive;
+    cancelRecordBtn.disabled = !recorderActive;
+  }
 }
 sourceInput.addEventListener("input", () => {
   if (sourceInput.value !== lastVoiceCleaned && sourceInput.value !== lastVoiceRaw) {
@@ -2368,11 +3157,13 @@ sourceInput.addEventListener("input", () => {
     lastVoiceRaw = "";
     showingVoiceRaw = false;
   }
+  bumpSourceRevision();
   updateCount();
   syncWorkbenchActions();
 });
 updateCount();
 syncWorkbenchActions();
+syncAiResultState();
 
 $("#privacy-apps-input")?.addEventListener("input", () => markDirty("privacy_apps"));
 $("#clip-excluded-apps-input")?.addEventListener("input", () => markDirty("clipboard_excluded_apps"));
@@ -2460,6 +3251,12 @@ const AUDIT_OP_LABELS = {
   ai_translate: "AI 翻译",
   ai_polish: "AI 润色",
   ai_summary: "AI 摘要",
+  ai_concise: "AI 精简",
+  ai_formal: "AI 专业正式",
+  ai_casual: "AI 自然口语",
+  ai_fix_grammar: "AI 纠错顺句",
+  ai_explain: "AI 清晰解释",
+  ai_custom: "AI 自由指令",
   predict_llm: "本地预测推理",
   profile_distill: "画像蒸馏",
 };
@@ -2512,18 +3309,21 @@ async function loadPrivacyAudit(silent = true) {
 
 $("#btn-audit-refresh")?.addEventListener("click", () => loadPrivacyAudit(false));
 $("#btn-audit-clear")?.addEventListener("click", () =>
-  run(async () => {
-    await api("privacy-audit-clear");
-    await loadPrivacyAudit(true);
-    setNotice("已清空本地隐私审计记录", "ok");
-  })
+  run(
+    async () => {
+      await api("privacy-audit-clear");
+      await loadPrivacyAudit(true);
+      setNotice("已清空本地隐私审计记录", "ok");
+    },
+    { scope: "settings" }
+  )
 );
 
 cancelAiStreamBtn?.addEventListener("click", () => {
   const id = activeWorkbenchAiId;
   if (!id || !invoke) return;
   cancelAiStreamBtn.disabled = true;
-  api("ai-inline-cancel", { id })
+  api("ai-inline-cancel", { id, owner_id: WORKBENCH_AI_OWNER })
     .then(res => {
       if (!res?.cancelled && activeWorkbenchAiId === id) {
         cancelAiStreamBtn.disabled = false;
@@ -2544,80 +3344,138 @@ toggleDiffBtn?.addEventListener("click", () => {
   toggleDiffBtn.textContent = diffVisible ? "隐藏对比" : "对比改动";
 });
 
-const AI_LABELS = { translate: "翻译结果", polish: "润色结果", summary: "提炼摘要" };
+const AI_LABELS = {
+  translate: "翻译结果",
+  polish: "润色结果",
+  summary: "提炼摘要",
+  concise: "精简结果",
+  formal: "专业正式改写",
+  casual: "自然口语改写",
+  fix_grammar: "纠错顺句结果",
+  explain: "清晰解释",
+  custom: "自由指令结果",
+};
 all("[data-ai]").forEach(b => {
   b.onclick = () => {
+    const mode = b.dataset.ai;
     const text = sourceInput.value.trim();
     if (!text) {
       setNotice("请先输入或录制需要处理的原文", "error");
       sourceInput.focus();
       return;
     }
-    run(async () => {
-      const mode = b.dataset.ai;
-      diffVisible = false;
-      lastAiSourceText = text;
-      lastAiOutputText = "";
-      let receivedStreamText = false;
-      if (resultDiffBox) resultDiffBox.hidden = true;
-      if (toggleDiffBtn) {
-        toggleDiffBtn.hidden = true;
-        toggleDiffBtn.textContent = "对比改动";
-      }
-      $("#result-title").textContent = AI_LABELS[mode] || "处理结果";
-      $("#result").textContent = "";
-      $("#result-card").hidden = true;
-      const started = await api("ai-inline-start", {
-        mode,
-        text,
-        target_lang: $("#target-lang").value,
-      });
-      activeWorkbenchAiId = Number(started.id) || 0;
-      updateRouteBadge(started.route);
-      if (cancelAiStreamBtn && activeWorkbenchAiId > 0) {
-        cancelAiStreamBtn.hidden = false;
-        cancelAiStreamBtn.disabled = false;
-      }
-      let current = started;
-      try {
-        while (current.status === "running" && activeWorkbenchAiId > 0) {
-          if (current.output_text) {
-            receivedStreamText = true;
-            $("#result-card").hidden = false;
-            $("#result").textContent = current.output_text;
+    const customInstruction = $("#ai-custom-instruction")?.value.trim() || "";
+    if (mode === "custom" && !customInstruction) {
+      setNotice("请输入自由指令内容", "error");
+      $("#ai-custom-instruction")?.focus();
+      return;
+    }
+    const capturedRevision = sourceRevision;
+    run(
+      async () => {
+        diffVisible = false;
+        lastAiSourceText = text;
+        lastAiOutputText = "";
+        let receivedStreamText = false;
+        aiResultMeta = {
+          sourceRevision: capturedRevision,
+          status: "streaming",
+          truncated: false,
+          factWarnings: [],
+        };
+        if (resultDiffBox) resultDiffBox.hidden = true;
+        if (toggleDiffBtn) {
+          toggleDiffBtn.hidden = true;
+          toggleDiffBtn.textContent = "对比改动";
+        }
+        $("#result-title").textContent = AI_LABELS[mode] || "处理结果";
+        $("#result").textContent = "";
+        $("#result-card").hidden = true;
+        syncAiResultState();
+
+        const startPayload = {
+          mode,
+          text,
+          target_lang: $("#target-lang").value,
+          owner_id: WORKBENCH_AI_OWNER,
+        };
+        if (mode === "custom") {
+          startPayload.custom_instruction = customInstruction;
+        }
+        const started = await api("ai-inline-start", startPayload);
+        activeWorkbenchAiId = Number(started.id) || 0;
+        updateRouteBadge(started.route);
+        if (cancelAiStreamBtn && activeWorkbenchAiId > 0) {
+          cancelAiStreamBtn.hidden = false;
+          cancelAiStreamBtn.disabled = false;
+        }
+        let current = started;
+        try {
+          while (current.status === "running" && activeWorkbenchAiId > 0) {
+            if (current.output_text) {
+              receivedStreamText = true;
+              lastAiOutputText = current.output_text;
+              $("#result-card").hidden = false;
+              $("#result").textContent = current.output_text;
+              syncAiResultState();
+            }
+            await new Promise(resolve => setTimeout(resolve, 80));
+            current = await api("ai-inline-poll", {
+              id: activeWorkbenchAiId,
+              owner_id: WORKBENCH_AI_OWNER,
+            });
+            if (current.route) updateRouteBadge(current.route);
           }
-          await new Promise(resolve => setTimeout(resolve, 80));
-          current = await api("ai-inline-poll", { id: activeWorkbenchAiId });
-          if (current.route) updateRouteBadge(current.route);
+        } finally {
+          activeWorkbenchAiId = 0;
+          if (cancelAiStreamBtn) cancelAiStreamBtn.hidden = true;
         }
-      } finally {
-        activeWorkbenchAiId = 0;
-        if (cancelAiStreamBtn) cancelAiStreamBtn.hidden = true;
-      }
-      loadPrivacyAudit(true);
-      if (current.status === "cancelled") {
-        if (!receivedStreamText) {
-          $("#result").textContent = "";
-          $("#result-card").hidden = true;
+        loadPrivacyAudit(true);
+        if (current.status === "cancelled") {
+          aiResultMeta.status = "cancelled";
+          aiResultMeta.truncated = Boolean(current.truncated);
+          aiResultMeta.factWarnings = Array.isArray(current.fact_warnings) ? current.fact_warnings : [];
+          if (!receivedStreamText) {
+            $("#result").textContent = "";
+            $("#result-card").hidden = true;
+          }
+          syncAiResultState();
+          setNotice(receivedStreamText ? "已停止生成，保留未完成草稿（不可直接覆盖原文）" : "已停止生成", "idle");
+          return;
         }
-        setNotice("已停止生成", "idle");
-        return;
-      }
-      if (current.status === "error") {
-        if (!receivedStreamText) {
-          $("#result").textContent = "";
-          $("#result-card").hidden = true;
+        if (current.status === "error") {
+          aiResultMeta.status = "error";
+          if (!receivedStreamText) {
+            $("#result").textContent = "";
+            $("#result-card").hidden = true;
+          }
+          syncAiResultState();
+          throw new Error(current.error || "AI 处理失败");
         }
-        throw new Error(current.error || "AI 处理失败");
-      }
-      lastAiOutputText = current.output_text || "";
-      $("#result").textContent = lastAiOutputText;
-      $("#result-card").hidden = !lastAiOutputText;
-      if (toggleDiffBtn && lastAiOutputText && lastAiOutputText !== lastAiSourceText) {
-        toggleDiffBtn.hidden = false;
-      }
-      setNotice(current.route === "local" ? "本机离线处理完成" : "远端 AI 处理完成", "ok");
-    });
+        lastAiOutputText = current.output_text || "";
+        aiResultMeta = {
+          sourceRevision: capturedRevision,
+          status: "done",
+          truncated: Boolean(current.truncated),
+          factWarnings: Array.isArray(current.fact_warnings) ? current.fact_warnings : [],
+        };
+        $("#result").textContent = lastAiOutputText;
+        $("#result-card").hidden = !lastAiOutputText;
+        if (toggleDiffBtn && lastAiOutputText && lastAiOutputText !== lastAiSourceText) {
+          toggleDiffBtn.hidden = false;
+        }
+        syncAiResultState();
+        const isStaleNow = capturedRevision !== sourceRevision;
+        if (isStaleNow) {
+          setNotice("生成已完成，但原文期间已改动，旧结果已标为过期", "dirty");
+        } else if (aiResultMeta.truncated) {
+          setNotice("处理完成（注意：输出已触达长度上限，可能被截断）", "dirty");
+        } else {
+          setNotice(current.route === "local" ? "本机离线处理完成" : "远端 AI 处理完成", "ok");
+        }
+      },
+      { scope: "ai", busyText: `正在执行「${AI_LABELS[mode] || "AI 处理"}」…` }
+    );
   };
 });
 
@@ -2634,8 +3492,18 @@ $("#copy-result").onclick = async () => {
 $("#apply-result").onclick = () => {
   const txt = $("#result").textContent;
   if (!txt) return;
+  if (aiResultMeta.status !== "done") {
+    setNotice("未完成草稿禁止直接覆盖原文", "error");
+    return;
+  }
+  if (aiResultMeta.sourceRevision !== null && aiResultMeta.sourceRevision !== sourceRevision) {
+    setNotice("原文已改动，旧 AI 结果已过期，禁止直接覆盖原文", "error");
+    syncAiResultState();
+    return;
+  }
   lastAppliedPrevSource = sourceInput.value;
   sourceInput.value = txt;
+  bumpSourceRevision();
   updateCount();
   syncWorkbenchActions();
   setNotice("已替换至原文输入框（可点击「撤销替换」还原）", "ok");
@@ -2644,6 +3512,7 @@ undoApplySourceBtn?.addEventListener("click", () => {
   if (!lastAppliedPrevSource) return;
   sourceInput.value = lastAppliedPrevSource;
   lastAppliedPrevSource = "";
+  bumpSourceRevision();
   updateCount();
   syncWorkbenchActions();
   setNotice("已撤销替换并恢复原文", "ok");
@@ -2652,10 +3521,63 @@ restoreRawSourceBtn?.addEventListener("click", () => {
   if (!lastVoiceRaw || !lastVoiceCleaned) return;
   showingVoiceRaw = !showingVoiceRaw;
   sourceInput.value = showingVoiceRaw ? lastVoiceRaw : lastVoiceCleaned;
+  bumpSourceRevision();
   updateCount();
   syncWorkbenchActions();
-  setNotice(showingVoiceRaw ? "已切回原始听写文本" : "已恢复轻度规整文本", "ok");
+  setNotice(showingVoiceRaw ? "已切回原始听写文本" : "已恢复规整文本", "ok");
 });
+
+function renderWorkbenchRms(rms) {
+  const bars = all("#wb-wave i");
+  const label = $("#wb-rms-label");
+  const raw = Math.max(0, Math.min(1, Number(rms) || 0));
+  const silent = raw < 0.008;
+  recordSmoothedRms = silent ? recordSmoothedRms * 0.45 : recordSmoothedRms * 0.35 + raw * 0.65;
+  if (recordSmoothedRms < 0.006) recordSmoothedRms = 0;
+  const visual = recordSmoothedRms <= 0 ? 0 : Math.min(1, Math.pow(recordSmoothedRms * 4.2, 0.72));
+  const reduced = Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+  bars.forEach((bar, i) => {
+    const scale = visual <= 0.02
+      ? 0.16
+      : reduced
+        ? Math.max(0.16, Math.min(1, visual * 0.85))
+        : Math.max(0.16, Math.min(1, 0.16 + visual * (WB_BAR_WEIGHTS[i] || 0.7) * 0.84));
+    bar.style.transform = `scaleY(${scale.toFixed(3)})`;
+    bar.style.opacity = visual <= 0.02 ? "0.38" : String(Math.min(1, 0.52 + visual * 0.48).toFixed(2));
+  });
+  if (label) {
+    label.textContent = !recorderActive ? "待机" : visual <= 0.02 ? "静音" : `${Math.round(visual * 100)}%`;
+  }
+}
+
+function stopWorkbenchRms() {
+  clearInterval(recordRmsTimer);
+  recordRmsTimer = null;
+  recordSmoothedRms = 0;
+  renderWorkbenchRms(0);
+  const meter = $("#wb-meter");
+  if (meter) meter.hidden = true;
+}
+
+function startWorkbenchRms() {
+  stopWorkbenchRms();
+  const meter = $("#wb-meter");
+  if (meter) meter.hidden = false;
+  if (!invoke) return;
+  let inFlight = false;
+  recordRmsTimer = setInterval(async () => {
+    if (!recorderActive || inFlight) return;
+    inFlight = true;
+    try {
+      const res = await invoke("get_recording_rms");
+      if (recorderActive) renderWorkbenchRms(res?.rms_level ?? 0);
+    } catch {
+      // Ignore transient poll errors
+    } finally {
+      inFlight = false;
+    }
+  }, 80);
+}
 
 function startTimer() {
   recordStartedAt = Date.now();
@@ -2674,41 +3596,73 @@ function stopTimer() {
   $("#rec-timer").hidden = true;
 }
 
+cancelRecordBtn?.addEventListener("click", async () => {
+  if (!invoke || !recorderActive) return;
+  recorderActive = false;
+  stopTimer();
+  stopWorkbenchRms();
+  $("#record").textContent = "开始录音";
+  syncWorkbenchActions();
+  try {
+    await invoke("cancel_recording");
+    setNotice("已取消录音并释放音频缓冲", "idle");
+  } catch (err) {
+    setNotice(`取消录音失败：${err}`, "error");
+  }
+});
+
 $("#record").onclick = () =>
-  run(async () => {
-    if (recorderActive) {
-      recorderActive = false;
-      stopTimer();
-      $("#record").textContent = "开始录音";
-      const r = await invoke("stop_recording");
-      const text = r.transcript || "";
-      lastVoiceCleaned = text;
-      lastVoiceRaw = r.cleaned ? (r.raw_transcript || "") : "";
-      showingVoiceRaw = false;
-      sourceInput.value = text;
-      updateCount();
-      syncWorkbenchActions();
-      loadPrivacyAudit(true);
-      const activeVoice = (modelsState?.models || []).find(m => m.capability === "voice" && m.active);
-      const voiceName = activeVoice?.name || "本机离线语音";
-      setNotice(
-        text
-          ? (r.cleaned ? `${voiceName} 转写并完成轻度规整（可一键还原原话）` : `${voiceName} 转写完成`)
-          : "未识别到有效语音",
-        "ok"
-      );
-    } else {
-      lastVoiceCleaned = "";
-      lastVoiceRaw = "";
-      showingVoiceRaw = false;
-      syncWorkbenchActions();
-      await invoke("start_recording");
-      recorderActive = true;
-      startTimer();
-      $("#record").textContent = "停止并转写";
-      setNotice("正在录音，再次点击即可离线转写", "busy");
-    }
-  });
+  run(
+    async () => {
+      if (recorderActive) {
+        recorderActive = false;
+        stopTimer();
+        stopWorkbenchRms();
+        $("#record").textContent = "开始录音";
+        syncWorkbenchActions();
+        const r = await invoke("stop_recording");
+        const text = r.transcript || "";
+        lastVoiceCleaned = text;
+        lastVoiceRaw = r.cleaned ? (r.raw_transcript || "") : "";
+        showingVoiceRaw = false;
+        sourceInput.value = text;
+        bumpSourceRevision();
+        updateCount();
+        syncWorkbenchActions();
+        if (voiceFactWarningsBox) {
+          const warnText = formatFactWarnings(r.fact_warnings || [], r.applied_corrections || []);
+          voiceFactWarningsBox.hidden = !warnText;
+          voiceFactWarningsBox.textContent = warnText;
+        }
+        loadPrivacyAudit(true);
+        const activeVoice = (modelsState?.models || []).find(m => m.capability === "voice" && m.active);
+        const voiceName = activeVoice?.name || "本机离线语音";
+        const fb = r.fallback_reason ? `（已自动回退：${r.fallback_reason}）` : "";
+        setNotice(
+          text
+            ? (r.cleaned ? `${voiceName} 转写并完成规整${fb}（可一键还原原话）` : `${voiceName} 转写完成${fb}`)
+            : "未识别到有效语音",
+          "ok"
+        );
+      } else {
+        lastVoiceCleaned = "";
+        lastVoiceRaw = "";
+        showingVoiceRaw = false;
+        if (voiceFactWarningsBox) {
+          voiceFactWarningsBox.hidden = true;
+          voiceFactWarningsBox.textContent = "";
+        }
+        await invoke("start_recording");
+        recorderActive = true;
+        startTimer();
+        startWorkbenchRms();
+        $("#record").textContent = "停止并转写";
+        syncWorkbenchActions();
+        setNotice("正在录音（静音归静、说话跳动；可随时取消或停止转写）", "busy");
+      }
+    },
+    { scope: "recorder", controls: [$("#record")], busyText: recorderActive ? "正在离线转写…" : "正在启动录音…" }
+  );
 
 // ================= SHORTCUTS =================
 function checkShortcutConflicts() {
@@ -2986,16 +3940,97 @@ function syncModelsPolling(state) {
   }
 }
 
+const VOICE_PREVIEW_ID = "voice-sensevoice-small";
+const VOICE_FINAL_ID = "voice-qwen3-asr-0.6b";
+const VOICE_ROLE_LABELS = {
+  [VOICE_PREVIEW_ID]: "快速预览语音（SenseVoice）",
+  [VOICE_FINAL_ID]: "高精定稿语音（Qwen3-ASR）",
+};
+const READINESS_STAGES = [
+  { id: "not_installed", label: "未安装" },
+  { id: "verified", label: "已校验" },
+  { id: "loadable", label: "可加载" },
+  { id: "self_checked", label: "自检通过" },
+  { id: "warmed", label: "已预热" },
+];
+
+function isCoexistingVoicePair(idA, idB) {
+  return (
+    (idA === VOICE_PREVIEW_ID && idB === VOICE_FINAL_ID) ||
+    (idA === VOICE_FINAL_ID && idB === VOICE_PREVIEW_ID)
+  );
+}
+
+function modelReadinessRank(readiness, model) {
+  const key = readiness || (model?.installed || model?.bundled ? "verified" : "not_installed");
+  const idx = READINESS_STAGES.findIndex(s => s.id === key);
+  return idx >= 0 ? idx : 0;
+}
+
+function buildReadinessStepper(model) {
+  const rank = modelReadinessRank(model.readiness, model);
+  const hasErr = Boolean(model.readiness_error);
+  const stepper = document.createElement("div");
+  stepper.className = "readiness-stepper";
+  stepper.setAttribute("aria-label", `${model.name} 五态自检进度`);
+  READINESS_STAGES.forEach((stage, idx) => {
+    const step = document.createElement("div");
+    let cls = "readiness-step";
+    if (idx < rank) cls += " is-done";
+    else if (idx === rank) cls += hasErr ? " is-error" : rank === 0 ? "" : " is-current";
+    step.className = cls;
+    const dot = document.createElement("span");
+    dot.className = "readiness-dot";
+    dot.setAttribute("aria-hidden", "true");
+    const label = document.createElement("span");
+    label.textContent = stage.label;
+    step.append(dot, label);
+    stepper.append(step);
+  });
+  return stepper;
+}
+
+async function runModelReadinessCheck(model, target = "self_checked") {
+  if (!invoke || modelCheckingIds.has(model.id)) return;
+  modelCheckingIds.add(model.id);
+  renderModels();
+  setNotice(
+    target === "warmed"
+      ? `正在预热「${model.name}」并校验推理输出…`
+      : `正在对「${model.name}」执行五态自检…`,
+    "busy"
+  );
+  try {
+    const updated = await api("models-check-readiness", { id: model.id, target });
+    if (modelsState?.models && updated?.id) {
+      modelsState.models = modelsState.models.map(item =>
+        item.id === updated.id ? { ...item, ...updated } : item
+      );
+    }
+    if (updated?.readiness_error) {
+      setNotice(`模型「${model.name}」自检未通过：${updated.readiness_error}`, "error");
+    } else {
+      const stageLabel = READINESS_STAGES[modelReadinessRank(updated?.readiness, updated)]?.label || "自检通过";
+      setNotice(`模型「${model.name}」已达到「${stageLabel}」状态`, "ok");
+    }
+  } catch (err) {
+    setNotice(`模型「${model.name}」自检失败：${err}`, "error");
+  } finally {
+    modelCheckingIds.delete(model.id);
+    renderModels();
+  }
+}
+
 const MODEL_GROUP_DEFS = [
   { id: "input", title: "输入与语言增强", subtitle: "万象长句语法解码与上下文语义重排", caps: ["grammar", "reranker"] },
-  { id: "multimodal", title: "多模态交互", subtitle: "离线手写认字与本地语音转写", caps: ["handwriting", "voice"] },
+  { id: "multimodal", title: "多模态交互", subtitle: "离线手写认字与双角色语音协同（快速预览 + 高精定稿）", caps: ["handwriting", "voice"] },
   { id: "ai", title: "本地大模型与智能预测", subtitle: "端侧语境预测、用户画像蒸馏与离线 AI 工具", caps: ["local_llm"] },
 ];
 const MODEL_CAP_DEFS = {
   grammar: { title: "中文语法模型", subtitle: "提升全拼与双拼长句切分及语境排序" },
   reranker: { title: "语义重排模型", subtitle: "连续手写模糊字位重排与语义增强" },
   handwriting: { title: "离线手写识别", subtitle: "单字查音与连续手写联句（含生僻字索引）" },
-  voice: { title: "离线语音转写", subtitle: "按硬件档位选择轻快均衡或高精多语方言" },
+  voice: { title: "离线语音转写（双角色可共存）", subtitle: "SenseVoice 快速预览与 Qwen3-ASR 高精定稿可同时启用，失败自动无缝回退" },
   local_llm: { title: "本地 Qwen3 推理", subtitle: "按内存档位选择低 / 中 / 高精端侧预测与 AI" },
 };
 let modelNav = { group: null, cap: null };
@@ -3186,6 +4221,13 @@ function renderModels() {
   }
 
   // Level 3: Tiered Models (Low / Mid / High)
+  if (modelNav.cap === "voice") {
+    const banner = document.createElement("div");
+    banner.className = "voice-coexist-banner";
+    banner.textContent =
+      "双语音角色可共存协同：SenseVoice-Small 负责低延迟实时预览，Qwen3-ASR-0.6B 负责高精定稿；两者可同时开启，任一后端加载或推理失败时核心自动无缝回退至另一可用后端。";
+    list.append(banner);
+  }
   if (modelNav.cap === "local_llm") {
     const builtin = document.createElement("article");
     builtin.className = "model-card is-active";
@@ -3202,6 +4244,8 @@ function renderModels() {
     card.className = `model-card${m.active ? " is-active" : ""}`;
     const dl = m.download;
     const isDownloading = dl?.status === "downloading";
+    const isChecking = modelCheckingIds.has(m.id);
+    const modelScopeBusy = isScopePending("models");
     const totalBytes = modelTotalBytes(m);
 
     const head = document.createElement("div");
@@ -3216,6 +4260,13 @@ function renderModels() {
     title.className = "model-title";
     title.textContent = m.name;
     titleLine.append(title);
+
+    if (VOICE_ROLE_LABELS[m.id]) {
+      const roleTag = document.createElement("span");
+      roleTag.className = m.id === VOICE_FINAL_ID ? "badge is-ok" : "badge is-accent";
+      roleTag.textContent = VOICE_ROLE_LABELS[m.id];
+      titleLine.append(roleTag);
+    }
 
     const tierTag = document.createElement("span");
     tierTag.className = "badge is-accent";
@@ -3254,6 +4305,12 @@ function renderModels() {
     if (isDownloading) {
       statusBadge.className = "badge is-accent";
       statusBadge.textContent = "下载中";
+    } else if (isChecking) {
+      statusBadge.className = "badge is-accent";
+      statusBadge.textContent = "自检中…";
+    } else if (m.readiness_error) {
+      statusBadge.className = "badge is-danger";
+      statusBadge.textContent = "自检异常";
     } else if (m.active) {
       statusBadge.className = "badge is-ok";
       statusBadge.textContent = m.installed ? "已下载 · 已启用" : "本地内置 · 已启用";
@@ -3267,6 +4324,14 @@ function renderModels() {
 
     head.append(titleGroup, statusBadge);
     card.append(head);
+    card.append(buildReadinessStepper(m));
+
+    if (m.readiness_error) {
+      const rErr = document.createElement("div");
+      rErr.className = "model-error";
+      rErr.textContent = `自检失败原因：${m.readiness_error}`;
+      card.append(rErr);
+    }
 
     if (isDownloading) {
       const box = document.createElement("div");
@@ -3308,28 +4373,41 @@ function renderModels() {
     toggle.type = "checkbox";
     toggle.className = "switch";
     toggle.checked = Boolean(m.enabled && (m.installed || m.bundled));
-    toggle.disabled = busy || isDownloading || (!m.installed && !m.bundled);
+    toggle.disabled = modelScopeBusy || isChecking || isDownloading || (!m.installed && !m.bundled);
     toggle.setAttribute("aria-label", `启用${m.name}`);
     toggle.onchange = () => {
       const nextEnabled = toggle.checked;
+      const peerList = modelsState?.models || [];
+      const coexistingVoice = nextEnabled
+        ? peerList.find(x => isCoexistingVoicePair(m.id, x.id) && x.active)?.name || ""
+        : "";
       const replacedPeer = nextEnabled
-        ? ((modelsState?.models || []).find(
-            (x) => x.capability === m.capability && x.id !== m.id && x.active
+        ? (peerList.find(
+            x =>
+              x.capability === m.capability &&
+              x.id !== m.id &&
+              !isCoexistingVoicePair(m.id, x.id) &&
+              x.active
           )?.name || "")
         : "";
-      run(async () => {
-        modelsState = await api("models-set-enabled", { id: m.id, enabled: nextEnabled });
-        renderModels();
-        syncModelsPolling(modelsState);
-        setNotice(
-          nextEnabled
-            ? (replacedPeer
-                ? `已切换为「${m.name}」，已自动关闭「${replacedPeer}」并释放缓存`
-                : `已启用「${m.name}」并完成热加载`)
-            : `已停用「${m.name}」并释放缓存`,
-          "ok"
-        );
-      });
+      run(
+        async () => {
+          modelsState = await api("models-set-enabled", { id: m.id, enabled: nextEnabled });
+          renderModels();
+          syncModelsPolling(modelsState);
+          setNotice(
+            nextEnabled
+              ? coexistingVoice
+                ? `已启用「${m.name}」，与「${coexistingVoice}」双角色共存协同`
+                : replacedPeer
+                  ? `已切换为「${m.name}」，已自动关闭「${replacedPeer}」并释放缓存`
+                  : `已启用「${m.name}」并完成热加载`
+              : `已停用「${m.name}」并释放缓存`,
+            "ok"
+          );
+        },
+        { scope: "models" }
+      );
     };
     const toggleText = document.createElement("span");
     toggleText.textContent = m.installed || m.bundled ? (m.enabled ? "功能已启用" : "已暂停使用") : "下载后可启用";
@@ -3338,24 +4416,47 @@ function renderModels() {
     const actions = document.createElement("div");
     actions.className = "model-actions";
 
+    if ((m.installed || m.bundled) && !isDownloading) {
+      const checkBtn = document.createElement("button");
+      checkBtn.type = "button";
+      checkBtn.className = "btn-ghost";
+      checkBtn.disabled = isChecking || !m.enabled;
+      checkBtn.textContent = isChecking ? "自检中…" : "一键自检";
+      checkBtn.title = m.enabled ? "验证文件完整性、加载能力与实际推理输出" : "请先启用该模型后再执行自检";
+      checkBtn.onclick = () => runModelReadinessCheck(m, "self_checked");
+      actions.append(checkBtn);
+
+      const warmBtn = document.createElement("button");
+      warmBtn.type = "button";
+      warmBtn.className = "btn-mini";
+      warmBtn.disabled = isChecking || !m.enabled;
+      warmBtn.textContent = "预热";
+      warmBtn.title = "预热模型运行时缓存以降低首次响应延迟";
+      warmBtn.onclick = () => runModelReadinessCheck(m, "warmed");
+      actions.append(warmBtn);
+    }
+
     if (isDownloading) {
       const cancelBtn = document.createElement("button");
       cancelBtn.type = "button";
       cancelBtn.className = "btn-danger-ghost";
       cancelBtn.textContent = "取消下载";
       cancelBtn.onclick = () =>
-        run(async () => {
-          modelsState = await api("models-cancel", { id: m.id });
-          renderModels();
-          syncModelsPolling(modelsState);
-          setNotice(`已取消下载「${m.name}」`, "idle");
-        });
+        run(
+          async () => {
+            modelsState = await api("models-cancel", { id: m.id });
+            renderModels();
+            syncModelsPolling(modelsState);
+            setNotice(`已取消下载「${m.name}」`, "idle");
+          },
+          { scope: "models", allowConcurrent: true }
+        );
       actions.append(cancelBtn);
     } else if (!m.installed) {
       const dlBtn = document.createElement("button");
       dlBtn.type = "button";
       dlBtn.className = "online btn-accent-soft";
-      dlBtn.disabled = onlineBlocked;
+      dlBtn.disabled = onlineBlocked || modelScopeBusy;
       dlBtn.textContent =
         dl?.status === "failed"
           ? "重试下载"
@@ -3365,12 +4466,15 @@ function renderModels() {
               ? "下载到用户目录"
               : "下载并启用";
       dlBtn.onclick = () =>
-        run(async () => {
-          modelsState = await api("models-download", { id: m.id });
-          renderModels();
-          syncModelsPolling(modelsState);
-          setNotice(`开始下载「${m.name}」…`, "busy");
-        });
+        run(
+          async () => {
+            modelsState = await api("models-download", { id: m.id });
+            renderModels();
+            syncModelsPolling(modelsState);
+            setNotice(`开始下载「${m.name}」…`, "busy");
+          },
+          { scope: "models" }
+        );
       actions.append(dlBtn);
     }
 
@@ -3379,7 +4483,7 @@ function renderModels() {
       delBtn.type = "button";
       const confirming = confirmDeleteModel.id === m.id;
       delBtn.className = "btn-danger-ghost";
-      delBtn.disabled = busy;
+      delBtn.disabled = modelScopeBusy || isChecking;
       delBtn.textContent = confirming ? "确认删除文件" : "删除模型";
       delBtn.onclick = () => {
         if (confirmDeleteModel.id !== m.id) {
@@ -3396,12 +4500,15 @@ function renderModels() {
         }
         clearTimeout(confirmDeleteModel.timer);
         confirmDeleteModel = { id: null, timer: null };
-        run(async () => {
-          modelsState = await api("models-delete", { id: m.id });
-          renderModels();
-          syncModelsPolling(modelsState);
-          setNotice(`已删除「${m.name}」并释放空间`, "ok");
-        });
+        run(
+          async () => {
+            modelsState = await api("models-delete", { id: m.id });
+            renderModels();
+            syncModelsPolling(modelsState);
+            setNotice(`已删除「${m.name}」并释放空间`, "ok");
+          },
+          { scope: "models" }
+        );
       };
       actions.append(delBtn);
     }
@@ -3420,20 +4527,41 @@ async function loadModels(silent = false) {
       store_root: "~/.local/share/vitral/model_store",
       models: [
         {
-          id: "wanxiang-grammar",
-          capability: "grammar",
-          name: "万象中文语法模型",
-          description: "提升全拼与双拼长句解码及语境排序准确度",
-          version: "LTS",
-          license: "CC-BY-4.0",
+          id: VOICE_PREVIEW_ID,
+          capability: "voice",
+          name: "SenseVoice-Small",
+          description: "低延迟快速语音预览引擎，可与 Qwen3-ASR 共存协同",
+          version: "1.0",
+          license: "Apache-2.0",
+          min_ram_mb: 1024,
+          recommended_ram_mb: 2048,
+          files: [{ size: 228000000 }],
+          fit: "recommended",
+          installed: true,
+          bundled: false,
+          enabled: true,
+          active: true,
+          readiness: "self_checked",
+          readiness_error: null,
+          download: null,
+        },
+        {
+          id: VOICE_FINAL_ID,
+          capability: "voice",
+          name: "Qwen3-ASR-0.6B",
+          description: "高精定稿离线语音识别引擎，支持个人术语热词偏置",
+          version: "1.0",
+          license: "Apache-2.0",
           min_ram_mb: 2048,
           recommended_ram_mb: 4096,
-          files: [{ size: 390786092 }],
+          files: [{ size: 612000000 }],
           fit: "recommended",
-          installed: false,
+          installed: true,
           bundled: false,
-          enabled: false,
-          active: false,
+          enabled: true,
+          active: true,
+          readiness: "verified",
+          readiness_error: null,
           download: null,
         },
       ],
@@ -3450,21 +4578,1509 @@ async function loadModels(silent = false) {
       syncModelsPolling(modelsState);
       if (!silent) setNotice("已刷新模型状态", "ok");
     },
-    { silent }
+    { scope: "models", silent }
   );
 }
 
 $("#models-refresh")?.addEventListener("click", () => loadModels(false));
 $("#models-update-catalog")?.addEventListener("click", () =>
-  run(async () => {
-    const customUrl = $("#model-catalog-url")?.value.trim() || "";
-    const payload = customUrl ? { url: customUrl } : {};
-    modelsState = await api("models-refresh-catalog", payload);
-    modelsLoaded = true;
-    renderModels();
-    syncModelsPolling(modelsState);
-    setNotice("模型目录已更新", "ok");
-  })
+  run(
+    async () => {
+      const customUrl = $("#model-catalog-url")?.value.trim() || "";
+      const payload = customUrl ? { url: customUrl } : {};
+      modelsState = await api("models-refresh-catalog", payload);
+      modelsLoaded = true;
+      renderModels();
+      syncModelsPolling(modelsState);
+      setNotice("模型目录已更新", "ok");
+    },
+    { scope: "models" }
+  )
+);
+
+// ================= PARAMETERIZED DYNAMIC TEMPLATES =================
+function extractTemplateVars(body) {
+  const vars = [];
+  const seen = new Set();
+  const re = /\$\{([A-Za-z0-9_]+)(?::[^}]*)?\}/g;
+  for (const m of String(body || "").matchAll(re)) {
+    const key = m[1];
+    if (key && !seen.has(key)) {
+      seen.add(key);
+      vars.push(key);
+    }
+  }
+  return vars;
+}
+
+function syncTemplateVarInputs() {
+  const box = $("#tpl-vars-inputs");
+  const body = $("#tpl-body")?.value || "";
+  if (!box) return;
+  const builtinAuto = new Set([
+    "date",
+    "iso_date",
+    "time",
+    "datetime",
+    "weekday",
+    "clipboard",
+    "selection",
+    "uuid",
+  ]);
+  const vars = extractTemplateVars(body).filter(k => !builtinAuto.has(k));
+  const existing = new Map(
+    [...box.querySelectorAll("input[data-tpl-var]")].map(el => [el.dataset.tplVar, el.value])
+  );
+  box.replaceChildren();
+  box.hidden = vars.length === 0;
+  for (const key of vars) {
+    const label = document.createElement("label");
+    label.className = "profile-field";
+    const span = document.createElement("span");
+    span.textContent = `变量 ${key}（可留空由剪贴板自动识别）`;
+    const input = document.createElement("input");
+    input.type = "text";
+    input.dataset.tplVar = key;
+    input.value = existing.get(key) || "";
+    input.placeholder = `测试值：${key}`;
+    label.append(span, input);
+    box.append(label);
+  }
+}
+
+function renderTemplatePreviewResult(rendered) {
+  const box = $("#tpl-preview-box");
+  const view = $("#tpl-preview-rendered");
+  const cursorBadge = $("#tpl-cursor-badge");
+  const meta = $("#tpl-preview-meta");
+  if (!box || !view || !rendered) return;
+
+  const text = String(rendered.text || "");
+  const chars = [...text];
+  const delta = Number(rendered.cursor_delta_chars) || 0;
+  const splitIdx = Math.max(0, Math.min(chars.length, chars.length + delta));
+  const before = chars.slice(0, splitIdx).join("");
+  const after = chars.slice(splitIdx).join("");
+
+  view.replaceChildren(document.createTextNode(before));
+  const caret = document.createElement("span");
+  caret.className = "tpl-cursor-caret";
+  caret.textContent = "$|$";
+  caret.title = "展开后光标将自动停在此处";
+  view.append(caret, document.createTextNode(after));
+
+  if (cursorBadge) {
+    cursorBadge.textContent = delta < 0 ? `光标回移 ${Math.abs(delta)} 字` : "光标停在末尾";
+  }
+  if (meta) {
+    const bits = [];
+    const filled = Array.isArray(rendered.filled_vars) ? rendered.filled_vars : [];
+    const unresolved = Array.isArray(rendered.unresolved_vars) ? rendered.unresolved_vars : [];
+    if (filled.length) {
+      bits.push(`已填充：${filled.map(([k, v]) => `${k}=${v}`).join(" · ")}`);
+    }
+    if (unresolved.length) {
+      bits.push(`未解析变量：${unresolved.join("、")}`);
+    }
+    meta.textContent = bits.join(" ｜ ") || "全部变量已就绪";
+  }
+  box.dataset.renderedText = text;
+  box.hidden = false;
+}
+
+function resetTemplateEditor() {
+  editingTemplateId = "";
+  if ($("#tpl-name")) $("#tpl-name").value = "";
+  if ($("#tpl-trigger")) $("#tpl-trigger").value = "";
+  if ($("#tpl-scope-app")) $("#tpl-scope-app").value = "";
+  if ($("#tpl-tags")) $("#tpl-tags").value = "";
+  if ($("#tpl-body")) $("#tpl-body").value = "";
+  if ($("#tpl-preview-box")) $("#tpl-preview-box").hidden = true;
+  syncTemplateVarInputs();
+}
+
+function fillTemplateEditor(tpl) {
+  editingTemplateId = tpl.id || "";
+  if ($("#tpl-name")) $("#tpl-name").value = tpl.name || "";
+  if ($("#tpl-trigger")) $("#tpl-trigger").value = tpl.trigger || "";
+  if ($("#tpl-scope-app")) $("#tpl-scope-app").value = tpl.scope_app || "";
+  if ($("#tpl-tags")) $("#tpl-tags").value = (tpl.tags || []).join(", ");
+  if ($("#tpl-body")) $("#tpl-body").value = tpl.body || "";
+  syncTemplateVarInputs();
+}
+
+function renderTemplatesList() {
+  const list = $("#templates-list");
+  const empty = $("#templates-empty");
+  if (!list || !empty) return;
+  list.replaceChildren();
+  empty.hidden = templatesList.length > 0;
+  for (const tpl of templatesList) {
+    const li = document.createElement("li");
+    li.className = "clip-item";
+
+    const body = document.createElement("div");
+    body.className = "clip-body";
+    const title = document.createElement("div");
+    title.className = "clip-text";
+    title.textContent = `${tpl.name || tpl.id} — ${tpl.body}`;
+    const meta = document.createElement("div");
+    meta.className = "clip-meta";
+    if (tpl.trigger) {
+      const trig = document.createElement("span");
+      trig.className = "clip-code-pill";
+      trig.textContent = `/tpl ${tpl.trigger}`;
+      meta.append(trig);
+    }
+    if (tpl.scope_app) {
+      const sc = document.createElement("span");
+      sc.className = "clip-group-pill";
+      sc.textContent = `应用：${tpl.scope_app}`;
+      meta.append(sc);
+    }
+    for (const tag of tpl.tags || []) {
+      const tg = document.createElement("span");
+      tg.className = "clip-group-pill";
+      tg.textContent = tag;
+      meta.append(tg);
+    }
+    body.append(title, meta);
+
+    const actions = document.createElement("div");
+    actions.className = "clip-actions";
+
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "btn-mini";
+    editBtn.textContent = "编辑";
+    editBtn.onclick = () => {
+      fillTemplateEditor(tpl);
+      $("#tpl-body")?.focus();
+    };
+
+    const renderBtn = document.createElement("button");
+    renderBtn.type = "button";
+    renderBtn.className = "btn-mini";
+    renderBtn.textContent = "试渲染";
+    renderBtn.onclick = () => {
+      fillTemplateEditor(tpl);
+      renderCurrentTemplate(tpl.id);
+    };
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "btn-mini is-danger";
+    delBtn.textContent = "删除";
+    delBtn.onclick = () =>
+      run(
+        async () => {
+          const res = await api("template-delete", { id: tpl.id });
+          templatesList = Array.isArray(res?.templates) ? res.templates : [];
+          if (editingTemplateId === tpl.id) resetTemplateEditor();
+          renderTemplatesList();
+          setNotice(`已删除模板「${tpl.name || tpl.id}」`, "ok");
+        },
+        { scope: "templates" }
+      );
+
+    actions.append(editBtn, renderBtn, delBtn);
+    li.append(body, actions);
+    list.append(li);
+  }
+}
+
+async function loadTemplates(silent = true) {
+  if (!invoke) return;
+  await run(
+    async () => {
+      const res = await api("template-list");
+      templatesList = Array.isArray(res?.templates) ? res.templates : [];
+      renderTemplatesList();
+      if (!silent) setNotice(`已加载 ${templatesList.length} 个参数化模板`, "ok");
+    },
+    { scope: "templates", silent }
+  );
+}
+
+async function saveCurrentTemplate() {
+  const name = $("#tpl-name")?.value.trim() || "";
+  const trigger = $("#tpl-trigger")?.value.trim() || "";
+  const scopeApp = $("#tpl-scope-app")?.value.trim() || "";
+  const tags = splitTags($("#tpl-tags")?.value || "");
+  const body = $("#tpl-body")?.value || "";
+  if (!body.trim()) {
+    setNotice("模板正文不能为空", "error");
+    $("#tpl-body")?.focus();
+    return null;
+  }
+  const id =
+    editingTemplateId ||
+    (trigger ? `tpl-${trigger.toLowerCase().replace(/[^a-z0-9_-]+/g, "-")}` : `tpl-${Date.now()}`);
+  const res = await api("template-upsert", {
+    template: {
+      id,
+      trigger: trigger || id,
+      name: name || trigger || id,
+      body,
+      scope_app: scopeApp || null,
+      tags,
+    },
+  });
+  templatesList = Array.isArray(res?.templates) ? res.templates : [];
+  editingTemplateId = id;
+  renderTemplatesList();
+  return id;
+}
+
+function renderCurrentTemplate(explicitId = null) {
+  run(
+    async () => {
+      let id = explicitId || editingTemplateId;
+      if (!id || !templatesList.some(t => t.id === id)) {
+        id = await saveCurrentTemplate();
+        if (!id) return;
+      } else {
+        const curBody = $("#tpl-body")?.value || "";
+        const existing = templatesList.find(t => t.id === id);
+        if (existing && curBody && curBody !== existing.body) {
+          id = await saveCurrentTemplate();
+          if (!id) return;
+        }
+      }
+      const vars = {};
+      for (const input of all("#tpl-vars-inputs input[data-tpl-var]")) {
+        const val = input.value.trim();
+        if (val) vars[input.dataset.tplVar] = val;
+      }
+      const clipText = $("#tpl-test-clipboard")?.value.trim() || "";
+      const payload = { template_id: id, vars };
+      if (clipText) payload.clipboard_text = clipText;
+      const rendered = await api("template-render", payload);
+      renderTemplatePreviewResult(rendered);
+      setNotice("模板实时试渲染完成", "ok");
+    },
+    { scope: "templates" }
+  );
+}
+
+all("[data-tpl-insert]").forEach(btn => {
+  btn.onclick = () => {
+    const area = $("#tpl-body");
+    if (!area) return;
+    const token = btn.dataset.tplInsert || "";
+    const start = area.selectionStart ?? area.value.length;
+    const end = area.selectionEnd ?? area.value.length;
+    area.value = area.value.slice(0, start) + token + area.value.slice(end);
+    area.focus();
+    const nextPos = start + token.length;
+    area.setSelectionRange?.(nextPos, nextPos);
+    syncTemplateVarInputs();
+  };
+});
+
+$("#tpl-body")?.addEventListener("input", syncTemplateVarInputs);
+$("#btn-tpl-refresh")?.addEventListener("click", () => loadTemplates(false));
+$("#btn-tpl-reset")?.addEventListener("click", resetTemplateEditor);
+$("#btn-tpl-fill-clip")?.addEventListener("click", () => {
+  const latestText = clipboardEntries.find(e => e.kind !== "image" && e.content)?.content || "";
+  if (!latestText) {
+    setNotice("当前剪贴板历史中没有可用文本条目", "idle");
+    return;
+  }
+  const input = $("#tpl-test-clipboard");
+  if (input) input.value = latestText;
+  setNotice("已填入最新剪贴板文本用于变量提取", "ok");
+});
+$("#btn-tpl-save")?.addEventListener("click", () =>
+  run(
+    async () => {
+      const id = await saveCurrentTemplate();
+      if (id) setNotice("参数化模板已保存，支持 /tpl 光标命令展开", "ok");
+    },
+    { scope: "templates" }
+  )
+);
+$("#btn-tpl-render")?.addEventListener("click", () => renderCurrentTemplate());
+$("#btn-tpl-copy-preview")?.addEventListener("click", () => {
+  const txt = $("#tpl-preview-box")?.dataset?.renderedText || "";
+  if (!txt) return;
+  copyClipboardPlainText(txt, "已复制模板渲染结果");
+});
+
+// ================= SCOPED PERSONAL MEMORY & STYLE FINGERPRINT =================
+const TERM_SOURCE_LABELS = {
+  explicit_correction: "主动纠偏",
+  manual_entry: "手动添加",
+  imported_lexicon: "词库导入",
+  confirmed_selection: "高频确认",
+};
+
+function encodeScope(type, val) {
+  if (type === "app") {
+    const v = String(val || "").trim();
+    if (!v) throw new Error("请填写应用标识");
+    return { app: v };
+  }
+  if (type === "project") {
+    const v = String(val || "").trim();
+    if (!v) throw new Error("请填写项目名称");
+    return { project: v };
+  }
+  return "global";
+}
+
+function describeScope(scope) {
+  if (!scope || scope === "global") return { kind: "global", text: "全局" };
+  if (typeof scope === "object") {
+    if (scope.app) return { kind: "app", text: `应用：${scope.app}` };
+    if (scope.project) return { kind: "project", text: `项目：${scope.project}` };
+    if (scope.session) return { kind: "session", text: `会话：${scope.session}` };
+  }
+  return { kind: "global", text: "全局" };
+}
+
+function deriveStyleTone(fp) {
+  if (fp.manual_tone_override) return fp.manual_tone_override;
+  if (!fp.sample_count) return "尚无样本";
+  if (fp.polite_marker_ratio >= 0.5) {
+    return fp.avg_char_len >= 24 ? "正式礼貌长句" : "简洁礼貌短句";
+  }
+  if (fp.english_mix_ratio >= 0.4) {
+    return fp.avg_char_len <= 32 ? "简洁技术中英混排" : "详细技术中英混排";
+  }
+  if (fp.newline_ratio >= 0.5) return "分行分段叙述";
+  if (fp.question_ratio >= 0.5) return "口语询问为主";
+  if (fp.avg_char_len <= 16) return "口语轻量短句";
+  if (fp.cjk_punct_ratio >= 0.5) return "完整中文书面表达";
+  return "口语长句叙述";
+}
+
+function renderMemoryState() {
+  const st = memoryState;
+  const activeBadge = $("#memory-active-project-badge");
+  const activeInput = $("#memory-active-project-input");
+  const projectChips = $("#memory-project-chips");
+  const bindingsList = $("#memory-bindings-list");
+  const bindingsEmpty = $("#memory-bindings-empty");
+  const termsList = $("#memory-terms-list");
+  const termsEmpty = $("#memory-terms-empty");
+  const factsList = $("#memory-facts-list");
+  const factsEmpty = $("#memory-facts-empty");
+  const stylesList = $("#memory-styles-list");
+  const stylesEmpty = $("#memory-styles-empty");
+  if (!st) return;
+
+  const activeProj = st.active_project || "";
+  if (activeBadge) {
+    activeBadge.textContent = activeProj ? `当前项目：${activeProj}` : "全局默认（未选项目）";
+    activeBadge.className = `badge ${activeProj ? "is-ok" : "is-accent"}`;
+  }
+  if (activeInput && document.activeElement !== activeInput) {
+    activeInput.value = activeProj;
+  }
+
+  const allTerms = Object.values(st.terms || {}).filter(t => !t.deleted);
+  const allFacts = Object.values(st.facts || {}).filter(f => !f.deleted);
+  const bindings = Object.entries(st.app_project_bindings || {});
+  const styles = Object.entries(st.app_styles || {});
+
+  // Known projects quick chips
+  if (projectChips) {
+    const projects = new Set();
+    if (activeProj) projects.add(activeProj);
+    for (const [, p] of bindings) if (p) projects.add(p);
+    for (const t of allTerms) if (t.scope?.project) projects.add(t.scope.project);
+    for (const f of allFacts) if (f.scope?.project) projects.add(f.scope.project);
+    projectChips.replaceChildren();
+    projectChips.hidden = projects.size === 0;
+    for (const p of [...projects].sort()) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = `chip-btn${p === activeProj ? " is-active" : ""}`;
+      chip.textContent = p;
+      chip.onclick = () =>
+        run(
+          async () => {
+            await api("memory-set-active-project", { project: p });
+            await loadMemoryState(true);
+            setNotice(`已切换当前活跃项目为「${p}」`, "ok");
+          },
+          { scope: "memory" }
+        );
+      projectChips.append(chip);
+    }
+  }
+
+  // App-Project bindings
+  if (bindingsList && bindingsEmpty) {
+    bindingsList.replaceChildren();
+    bindingsEmpty.hidden = bindings.length > 0;
+    for (const [appId, proj] of bindings) {
+      const li = document.createElement("li");
+      li.className = "friend-item";
+      const span = document.createElement("span");
+      span.className = "friend-url";
+      span.textContent = `${appId}  →  ${proj}`;
+      const rmBtn = document.createElement("button");
+      rmBtn.type = "button";
+      rmBtn.className = "btn-mini is-danger";
+      rmBtn.textContent = "解绑";
+      rmBtn.onclick = () =>
+        run(
+          async () => {
+            await api("memory-bind-app-project", { app_id: appId, project: null });
+            await loadMemoryState(true);
+            setNotice(`已解除应用「${appId}」的项目绑定`, "ok");
+          },
+          { scope: "memory" }
+        );
+      li.append(span, rmBtn);
+      bindingsList.append(li);
+    }
+  }
+
+  // Scoped terms
+  if (termsList && termsEmpty) {
+    all("[data-memory-scope]").forEach(btn => {
+      const active = btn.dataset.memoryScope === memoryScopeFilter;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+    const filteredTerms = allTerms.filter(t => {
+      if (memoryScopeFilter === "all") return true;
+      return describeScope(t.scope).kind === memoryScopeFilter;
+    });
+    termsList.replaceChildren();
+    termsEmpty.hidden = filteredTerms.length > 0;
+    for (const t of filteredTerms) {
+      const li = document.createElement("li");
+      li.className = `clip-item${t.locked ? " is-pinned" : ""}`;
+      const body = document.createElement("div");
+      body.className = "clip-body";
+      const title = document.createElement("div");
+      title.className = "clip-text";
+      title.textContent = t.canonical;
+      const meta = document.createElement("div");
+      meta.className = "clip-meta";
+      const sc = describeScope(t.scope);
+      const scTag = document.createElement("span");
+      scTag.className = "clip-code-pill";
+      scTag.textContent = sc.text;
+      meta.append(scTag);
+      if (t.locked) {
+        const lk = document.createElement("span");
+        lk.className = "badge is-ok";
+        lk.textContent = "已锁定";
+        meta.append(lk);
+      }
+      const srcTag = document.createElement("span");
+      srcTag.className = "clip-group-pill";
+      srcTag.textContent = TERM_SOURCE_LABELS[t.source] || t.source;
+      meta.append(srcTag);
+      const infoBits = [];
+      if (t.readings?.length) infoBits.push(`读音：${t.readings.join(", ")}`);
+      if (t.aliases?.length) infoBits.push(`纠偏别名：${t.aliases.join(", ")}`);
+      if (t.confirmed_count) infoBits.push(`确认 ${t.confirmed_count} 次`);
+      if (infoBits.length) {
+        const sp = document.createElement("span");
+        sp.textContent = infoBits.join(" · ");
+        meta.append(sp);
+      }
+      body.append(title, meta);
+
+      const actions = document.createElement("div");
+      actions.className = "clip-actions";
+
+      const lockBtn = document.createElement("button");
+      lockBtn.type = "button";
+      lockBtn.className = "btn-mini";
+      lockBtn.textContent = t.locked ? "解锁" : "锁定";
+      lockBtn.onclick = () =>
+        run(
+          async () => {
+            await api("memory-upsert-term", {
+              term: { ...t, locked: !t.locked, revision: (Number(t.revision) || 0) + 1 },
+            });
+            await loadMemoryState(true);
+            setNotice(t.locked ? `已解锁术语「${t.canonical}」` : `已锁定术语「${t.canonical}」`, "ok");
+          },
+          { scope: "memory" }
+        );
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn-mini is-danger";
+      delBtn.textContent = "删除";
+      delBtn.onclick = () =>
+        run(
+          async () => {
+            await api("memory-delete-term", { id: t.id });
+            await loadMemoryState(true);
+            setNotice(`已删除术语「${t.canonical}」`, "ok");
+          },
+          { scope: "memory" }
+        );
+
+      actions.append(lockBtn, delBtn);
+      li.append(body, actions);
+      termsList.append(li);
+    }
+  }
+
+  // Memory facts
+  if (factsList && factsEmpty) {
+    factsList.replaceChildren();
+    factsEmpty.hidden = allFacts.length > 0;
+    for (const f of allFacts) {
+      const li = document.createElement("li");
+      li.className = "clip-item";
+      const body = document.createElement("div");
+      body.className = "clip-body";
+      const title = document.createElement("div");
+      title.className = "clip-text";
+      title.textContent = `${f.title}：${f.content}`;
+      const meta = document.createElement("div");
+      meta.className = "clip-meta";
+      const scTag = document.createElement("span");
+      scTag.className = "clip-code-pill";
+      scTag.textContent = describeScope(f.scope).text;
+      meta.append(scTag);
+      for (const tg of f.tags || []) {
+        const pill = document.createElement("span");
+        pill.className = "clip-group-pill";
+        pill.textContent = tg;
+        meta.append(pill);
+      }
+      body.append(title, meta);
+
+      const actions = document.createElement("div");
+      actions.className = "clip-actions";
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn-mini is-danger";
+      delBtn.textContent = "删除";
+      delBtn.onclick = () =>
+        run(
+          async () => {
+            await api("memory-delete-fact", { id: f.id });
+            await loadMemoryState(true);
+            setNotice(`已删除知识条目「${f.title}」`, "ok");
+          },
+          { scope: "memory" }
+        );
+      actions.append(delBtn);
+      li.append(body, actions);
+      factsList.append(li);
+    }
+  }
+
+  // App style fingerprints
+  if (stylesList && stylesEmpty) {
+    stylesList.replaceChildren();
+    stylesEmpty.hidden = styles.length > 0;
+    for (const [appId, fp] of styles) {
+      const li = document.createElement("li");
+      li.className = `clip-item${fp.manual_tone_override ? " is-pinned" : ""}`;
+      const body = document.createElement("div");
+      body.className = "clip-body";
+
+      const head = document.createElement("div");
+      head.className = "title-with-badge";
+      const appTitle = document.createElement("strong");
+      appTitle.textContent = appId;
+      const toneBadge = document.createElement("span");
+      toneBadge.className = fp.manual_tone_override ? "badge is-ok" : "badge is-accent";
+      toneBadge.textContent = fp.manual_tone_override
+        ? `手工语气（受保护）：${fp.manual_tone_override}`
+        : `推断风格：${deriveStyleTone(fp)}`;
+      head.append(appTitle, toneBadge);
+
+      const metrics = document.createElement("div");
+      metrics.className = "style-metrics-row";
+      const pct = v => `${Math.round((Number(v) || 0) * 100)}%`;
+      for (const txt of [
+        `样本 ${fp.sample_count || 0} 次`,
+        `均长 ${(Number(fp.avg_char_len) || 0).toFixed(1)} 字`,
+        `中文标点 ${pct(fp.cjk_punct_ratio)}`,
+        `中英混排 ${pct(fp.english_mix_ratio)}`,
+        `礼貌词 ${pct(fp.polite_marker_ratio)}`,
+        `分段 ${pct(fp.newline_ratio)}`,
+      ]) {
+        const pill = document.createElement("span");
+        pill.className = "style-metric-pill";
+        pill.textContent = txt;
+        metrics.append(pill);
+      }
+
+      const overrideRow = document.createElement("div");
+      overrideRow.className = "friend-add-bar";
+      overrideRow.style.marginTop = "8px";
+      const toneInput = document.createElement("input");
+      toneInput.type = "text";
+      toneInput.value = fp.manual_tone_override || "";
+      toneInput.placeholder = "输入手工语气覆盖（永不被自动统计覆盖）";
+      toneInput.setAttribute("aria-label", `${appId} 手工语气`);
+
+      const saveToneBtn = document.createElement("button");
+      saveToneBtn.type = "button";
+      saveToneBtn.className = "btn-mini";
+      saveToneBtn.textContent = "保存手工语气";
+      saveToneBtn.onclick = () =>
+        run(
+          async () => {
+            const val = toneInput.value.trim();
+            await api("memory-set-app-tone", { app_id: appId, tone: val || null });
+            await loadMemoryState(true);
+            setNotice(
+              val
+                ? `已为「${appId}」锁定手工语气（永不被统计覆盖）`
+                : `已清除「${appId}」的手工语气覆盖`,
+              "ok"
+            );
+          },
+          { scope: "memory" }
+        );
+
+      overrideRow.append(toneInput, saveToneBtn);
+      if (fp.manual_tone_override) {
+        const clearBtn = document.createElement("button");
+        clearBtn.type = "button";
+        clearBtn.className = "btn-mini is-danger";
+        clearBtn.textContent = "恢复自动推断";
+        clearBtn.onclick = () =>
+          run(
+            async () => {
+              await api("memory-set-app-tone", { app_id: appId, tone: null });
+              await loadMemoryState(true);
+              setNotice(`已恢复「${appId}」自动统计推断`, "ok");
+            },
+            { scope: "memory" }
+          );
+        overrideRow.append(clearBtn);
+      }
+
+      body.append(head, metrics, overrideRow);
+      li.append(body);
+      stylesList.append(li);
+    }
+  }
+}
+
+async function loadMemoryState(silent = true) {
+  if (!invoke) return;
+  await run(
+    async () => {
+      memoryState = await api("memory-state");
+      renderMemoryState();
+      if (!silent) setNotice("已刷新作用域个人记忆状态", "ok");
+    },
+    { scope: "memory", silent }
+  );
+}
+
+$("#mem-term-scope-type")?.addEventListener("change", e => {
+  const valInput = $("#mem-term-scope-val");
+  if (!valInput) return;
+  valInput.hidden = e.target.value === "global";
+  valInput.placeholder = e.target.value === "app" ? "应用标识（如 wechat, code）" : "项目名称";
+});
+
+$("#mem-fact-scope-type")?.addEventListener("change", e => {
+  const valInput = $("#mem-fact-scope-val");
+  if (!valInput) return;
+  valInput.hidden = e.target.value === "global";
+  valInput.placeholder = e.target.value === "app" ? "应用标识（如 wechat, code）" : "项目名称";
+});
+
+all("[data-memory-scope]").forEach(btn => {
+  btn.onclick = () => {
+    memoryScopeFilter = btn.dataset.memoryScope || "all";
+    renderMemoryState();
+  };
+});
+
+$("#btn-memory-refresh")?.addEventListener("click", () => loadMemoryState(false));
+
+$("#btn-memory-set-project")?.addEventListener("click", () =>
+  run(
+    async () => {
+      const proj = $("#memory-active-project-input")?.value.trim() || "";
+      if (!proj) {
+        setNotice("请输入要激活的项目名称", "error");
+        return;
+      }
+      await api("memory-set-active-project", { project: proj });
+      await loadMemoryState(true);
+      setNotice(`当前活跃项目已切换为「${proj}」`, "ok");
+    },
+    { scope: "memory" }
+  )
+);
+
+$("#btn-memory-clear-project")?.addEventListener("click", () =>
+  run(
+    async () => {
+      await api("memory-set-active-project", { project: null });
+      await loadMemoryState(true);
+      setNotice("已清除当前活跃项目，回到全局作用域", "ok");
+    },
+    { scope: "memory" }
+  )
+);
+
+$("#btn-memory-bind-app")?.addEventListener("click", () =>
+  run(
+    async () => {
+      const appId = $("#memory-app-bind-app")?.value.trim() || "";
+      const proj = $("#memory-app-bind-proj")?.value.trim() || "";
+      if (!appId || !proj) {
+        setNotice("请填写应用标识和目标项目名", "error");
+        return;
+      }
+      await api("memory-bind-app-project", { app_id: appId, project: proj });
+      $("#memory-app-bind-app").value = "";
+      $("#memory-app-bind-proj").value = "";
+      await loadMemoryState(true);
+      setNotice(`已将应用「${appId}」自动绑定至项目「${proj}」`, "ok");
+    },
+    { scope: "memory" }
+  )
+);
+
+$("#btn-mem-term-save")?.addEventListener("click", () =>
+  run(
+    async () => {
+      const canonical = $("#mem-term-canonical")?.value.trim() || "";
+      if (!canonical) {
+        setNotice("请输入规范专名或正确写法", "error");
+        $("#mem-term-canonical")?.focus();
+        return;
+      }
+      const scopeType = $("#mem-term-scope-type")?.value || "global";
+      const scope = encodeScope(scopeType, $("#mem-term-scope-val")?.value || "");
+      const readings = splitTags($("#mem-term-readings")?.value || "");
+      const aliases = splitTags($("#mem-term-aliases")?.value || "");
+      const locked = Boolean($("#mem-term-locked")?.checked);
+      const id = `term-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      await api("memory-upsert-term", {
+        term: { id, canonical, readings, aliases, scope, locked, confirmed_count: 1, revision: 1 },
+      });
+      $("#mem-term-canonical").value = "";
+      $("#mem-term-readings").value = "";
+      $("#mem-term-aliases").value = "";
+      await loadMemoryState(true);
+      setNotice(`已保存分作用域术语「${canonical}」并全模态生效`, "ok");
+    },
+    { scope: "memory" }
+  )
+);
+
+$("#btn-mem-fact-save")?.addEventListener("click", () =>
+  run(
+    async () => {
+      const title = $("#mem-fact-title")?.value.trim() || "";
+      const content = $("#mem-fact-content")?.value.trim() || "";
+      if (!title || !content) {
+        setNotice("知识条目标题与内容均不能为空", "error");
+        return;
+      }
+      const scopeType = $("#mem-fact-scope-type")?.value || "global";
+      const scope = encodeScope(scopeType, $("#mem-fact-scope-val")?.value || "");
+      const tags = splitTags($("#mem-fact-tags")?.value || "");
+      const id = `fact-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      await api("memory-upsert-fact", {
+        fact: { id, title, content, tags, scope },
+      });
+      $("#mem-fact-title").value = "";
+      $("#mem-fact-content").value = "";
+      $("#mem-fact-tags").value = "";
+      await loadMemoryState(true);
+      setNotice(`已保存授权知识条目「${title}」`, "ok");
+    },
+    { scope: "memory" }
+  )
+);
+
+$("#btn-mem-tone-save")?.addEventListener("click", () =>
+  run(
+    async () => {
+      const appId = $("#mem-tone-app")?.value.trim() || "";
+      const tone = $("#mem-tone-val")?.value.trim() || "";
+      if (!appId || !tone) {
+        setNotice("请填写应用标识与手工语气描述", "error");
+        return;
+      }
+      await api("memory-set-app-tone", { app_id: appId, tone });
+      $("#mem-tone-app").value = "";
+      $("#mem-tone-val").value = "";
+      await loadMemoryState(true);
+      setNotice(`已为「${appId}」设定受保护的手工语气`, "ok");
+    },
+    { scope: "memory" }
+  )
+);
+
+// ================= CROSS-DEVICE CURSOR CONTINUUM =================
+const CONTINUUM_CAP_LABELS = {
+  voice_mic: "无线麦",
+  handwriting_pad: "手写板",
+  ocr_scanner: "OCR 取字",
+  draft_handoff: "活句草稿接力",
+  clue_assist: "线索协助",
+};
+
+function getContinuumActiveSessions(st = continuumState) {
+  if (!st) return [];
+  if (Array.isArray(st.active_sessions)) {
+    return st.active_sessions.filter(Boolean);
+  }
+  return st.session ? [st.session] : [];
+}
+
+function renderContinuumTicket(ticket) {
+  continuumActiveTicket = ticket || null;
+  clearInterval(continuumTicketTimer);
+  continuumTicketTimer = null;
+  const box = $("#continuum-ticket-box");
+  const ttlEl = $("#continuum-ticket-ttl");
+  const metaEl = $("#continuum-ticket-meta");
+  const jsonEl = $("#continuum-ticket-json");
+  if (!box) return;
+  if (!ticket) {
+    box.hidden = true;
+    if (ttlEl) ttlEl.textContent = "";
+    if (metaEl) metaEl.textContent = "";
+    if (jsonEl) jsonEl.value = "";
+    return;
+  }
+  box.hidden = false;
+  const sess = ticket.session || {};
+  const grant = ticket.grant || {};
+  const sid = ticket.session_id || sess.session_id || "";
+  const capLabel = CONTINUUM_CAP_LABELS[sess.capability] || sess.capability || "协同会话";
+  const secretPreview =
+    typeof grant.shared_secret_hex === "string" && grant.shared_secret_hex.length >= 8
+      ? `${grant.shared_secret_hex.slice(0, 8)}…`
+      : "一次性临时密钥";
+  if (metaEl) {
+    metaEl.textContent = [
+      `服务地址：${ticket.base_url || "未知"}`,
+      `会话：${sid.slice(0, 12) || "未知"}`,
+      `能力：${capLabel}`,
+      `短期授权：${grant.device_id || sess.peer_device_id || "对端设备"}（${secretPreview}）`,
+    ].join(" · ");
+  }
+  if (jsonEl) {
+    // Strictly display-only; never auto-write session tickets into the system clipboard sync chain.
+    jsonEl.value = JSON.stringify(
+      {
+        base_url: ticket.base_url || "",
+        device_name: ticket.device_name || "",
+        session_id: sid,
+        target_device_id: ticket.target_device_id || sess.target_device_id || "",
+        expires_at_ms: ticket.expires_at_ms || sess.expires_at_ms || 0,
+        grant: ticket.grant || null,
+        session: ticket.session || null,
+      },
+      null,
+      2
+    );
+  }
+  const expiresAt = Number(ticket.expires_at_ms || sess.expires_at_ms) || 0;
+  const tick = () => {
+    if (!ttlEl) return;
+    if (!expiresAt) {
+      ttlEl.textContent = "一次性有效";
+      return;
+    }
+    const rem = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+    ttlEl.textContent = rem > 0 ? `${rem}s 后过期` : "已过期";
+    if (rem <= 0) {
+      clearInterval(continuumTicketTimer);
+      continuumTicketTimer = null;
+    }
+  };
+  tick();
+  if (expiresAt) {
+    continuumTicketTimer = setInterval(tick, 1000);
+  }
+}
+
+function syncContinuumOpenSelectors(grants) {
+  const devSelect = $("#cont-open-device");
+  const capSelect = $("#cont-open-capability");
+  if (!devSelect || !capSelect) return;
+  const activeGrants = (Array.isArray(grants) ? grants : []).filter(g => !g.revoked);
+  const prevDev = devSelect.value;
+  devSelect.replaceChildren();
+  if (!activeGrants.length) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "请先配对并授权设备";
+    devSelect.append(opt);
+    devSelect.disabled = true;
+    capSelect.disabled = true;
+    updateScopeControls("continuum");
+    return;
+  }
+  devSelect.disabled = false;
+  for (const g of activeGrants) {
+    const opt = document.createElement("option");
+    opt.value = g.device_id;
+    opt.textContent = g.device_name ? `${g.device_name} (${g.device_id})` : g.device_id;
+    devSelect.append(opt);
+  }
+  if (activeGrants.some(g => g.device_id === prevDev)) {
+    devSelect.value = prevDev;
+  }
+  const selectedGrant = activeGrants.find(g => g.device_id === devSelect.value) || activeGrants[0];
+  const prevCap = capSelect.value;
+  const caps = Array.isArray(selectedGrant?.capabilities) && selectedGrant.capabilities.length
+    ? selectedGrant.capabilities
+    : Object.keys(CONTINUUM_CAP_LABELS);
+  capSelect.replaceChildren();
+  for (const cap of caps) {
+    const opt = document.createElement("option");
+    opt.value = cap;
+    opt.textContent = CONTINUUM_CAP_LABELS[cap] || cap;
+    capSelect.append(opt);
+  }
+  if (caps.includes(prevCap)) {
+    capSelect.value = prevCap;
+  }
+  capSelect.disabled = false;
+  updateScopeControls("continuum");
+}
+
+function renderContinuumState() {
+  const st = continuumState;
+  const availBadge = $("#continuum-avail-badge");
+  const grantsList = $("#continuum-grants-list");
+  const grantsEmpty = $("#continuum-grants-empty");
+  const grantsCount = $("#continuum-grants-count");
+  const sessionsCount = $("#continuum-sessions-count");
+  const sessionSummary = $("#continuum-session-summary");
+  const cancelSessionBtn = $("#btn-continuum-cancel-session");
+  const activeSessionsList = $("#continuum-active-sessions-list");
+  const draftsList = $("#continuum-drafts-list");
+  if (!st) return;
+
+  if (availBadge) {
+    if (st.available) {
+      availBadge.textContent = `协同就绪 · 本机 ${st.device_id || ""}`;
+      availBadge.className = "badge is-ok";
+    } else {
+      availBadge.textContent = "已由隐私或离线策略暂停";
+      availBadge.className = "badge is-warn";
+    }
+  }
+
+  const grants = Array.isArray(st.grants) ? st.grants : [];
+  if (grantsCount) grantsCount.textContent = String(grants.filter(g => !g.revoked).length);
+  syncContinuumOpenSelectors(grants);
+  if (grantsList && grantsEmpty) {
+    grantsList.replaceChildren();
+    grantsEmpty.hidden = grants.length > 0;
+    for (const g of grants) {
+      const li = document.createElement("li");
+      li.className = `clip-item${!g.revoked ? " is-pinned" : ""}`;
+      const body = document.createElement("div");
+      body.className = "clip-body";
+      const title = document.createElement("div");
+      title.className = "title-with-badge";
+      const name = document.createElement("strong");
+      name.textContent = g.device_name || g.device_id;
+      const status = document.createElement("span");
+      status.className = `badge ${g.revoked ? "is-danger" : "is-ok"}`;
+      status.textContent = g.revoked ? "已撤销" : "已授权";
+      title.append(name, status);
+
+      const meta = document.createElement("div");
+      meta.className = "clip-meta";
+      for (const cap of g.capabilities || []) {
+        const pill = document.createElement("span");
+        pill.className = "clip-code-pill";
+        pill.textContent = CONTINUUM_CAP_LABELS[cap] || cap;
+        meta.append(pill);
+      }
+      const idSpan = document.createElement("span");
+      idSpan.textContent = [g.device_id, formatTime(g.paired_at_ms)].filter(Boolean).join(" · ");
+      meta.append(idSpan);
+      body.append(title, meta);
+
+      const actions = document.createElement("div");
+      actions.className = "clip-actions";
+      if (!g.revoked) {
+        const revokeBtn = document.createElement("button");
+        revokeBtn.type = "button";
+        revokeBtn.className = "btn-mini is-danger";
+        revokeBtn.textContent = "撤销授权";
+        revokeBtn.onclick = () =>
+          run(
+            async () => {
+              await api("continuum-revoke-device", { peer_device_id: g.device_id });
+              if (continuumActiveTicket?.session?.peer_device_id === g.device_id) {
+                renderContinuumTicket(null);
+              }
+              await loadContinuumState(true);
+              setNotice(`已撤销设备「${g.device_name || g.device_id}」的协同授权`, "ok");
+            },
+            { scope: "continuum" }
+          );
+        actions.append(revokeBtn);
+      }
+      li.append(body, actions);
+      grantsList.append(li);
+    }
+  }
+
+  const activeSessions = getContinuumActiveSessions(st);
+  if (sessionsCount) sessionsCount.textContent = String(activeSessions.length);
+  if (
+    continuumActiveTicket?.session_id &&
+    !activeSessions.some(s => s.session_id === continuumActiveTicket.session_id)
+  ) {
+    renderContinuumTicket(null);
+  }
+
+  if (sessionSummary && cancelSessionBtn) {
+    if (activeSessions.length > 0) {
+      const primary = activeSessions[0];
+      const capText = CONTINUUM_CAP_LABELS[primary.capability] || primary.capability;
+      sessionSummary.textContent =
+        activeSessions.length === 1
+          ? [
+              `活跃会话：${primary.session_id.slice(0, 10)}`,
+              `对端：${primary.peer_device_id}`,
+              `能力：${capText}`,
+              `状态：${primary.state}`,
+            ].join(" · ")
+          : `当前共有 ${activeSessions.length} 个活跃跨设备协同会话（可按会话独立生成票据或精准中断）`;
+      cancelSessionBtn.hidden = activeSessions.length !== 1;
+      cancelSessionBtn.disabled = false;
+      cancelSessionBtn.dataset.sessionId = primary.session_id;
+    } else {
+      sessionSummary.textContent = "当前无活跃跨设备协同会话";
+      cancelSessionBtn.hidden = true;
+      delete cancelSessionBtn.dataset.sessionId;
+    }
+  }
+
+  if (activeSessionsList) {
+    activeSessionsList.replaceChildren();
+    activeSessionsList.hidden = activeSessions.length === 0;
+    for (const sess of activeSessions) {
+      const li = document.createElement("li");
+      li.className = "clip-item is-pinned";
+      const body = document.createElement("div");
+      body.className = "clip-body";
+      const title = document.createElement("div");
+      title.className = "title-with-badge";
+      const capName = document.createElement("strong");
+      capName.textContent = `${CONTINUUM_CAP_LABELS[sess.capability] || sess.capability} · ${sess.peer_device_id}`;
+      const stBadge = document.createElement("span");
+      stBadge.className = `badge ${sess.state === "active" ? "is-ok" : "is-warn"}`;
+      stBadge.textContent = sess.state === "pending" ? "待接入" : sess.state === "active" ? "进行中" : String(sess.state || "");
+      title.append(capName, stBadge);
+
+      const meta = document.createElement("div");
+      meta.className = "clip-meta";
+      const sidTag = document.createElement("span");
+      sidTag.className = "clip-code-pill";
+      sidTag.textContent = sess.session_id.slice(0, 12);
+      sidTag.title = sess.session_id;
+      const details = document.createElement("span");
+      details.textContent = [
+        sess.expires_at_ms ? `过期：${formatTime(sess.expires_at_ms)}` : null,
+        sess.latest_preview ? `实时预览：「${sess.latest_preview}」` : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      meta.append(sidTag, details);
+      body.append(title, meta);
+
+      const actions = document.createElement("div");
+      actions.className = "clip-actions";
+
+      if (sess.state === "pending") {
+        const ticketBtn = document.createElement("button");
+        ticketBtn.type = "button";
+        ticketBtn.className = "btn-mini";
+        ticketBtn.textContent = "生成一次性票据";
+        ticketBtn.onclick = () =>
+          run(
+            async () => {
+              const res = await api("continuum-session-ticket", {
+                session_id: sess.session_id,
+              });
+              if (!res?.ticket) throw new Error("未能签发一次性会话票据");
+              renderContinuumTicket(res.ticket);
+              setNotice("已签发新的一次性会话票据（旧票据已自动作废，未写入剪贴板）", "ok");
+            },
+            { scope: "continuum" }
+          );
+        actions.append(ticketBtn);
+      }
+
+      const pendingOffer = Array.isArray(sess.pending_offer) && sess.pending_offer.length >= 2
+        ? { commit_id: String(sess.pending_offer[0] || ""), text: String(sess.pending_offer[1] || "") }
+        : null;
+      if (pendingOffer?.commit_id) {
+        const acceptOfferBtn = document.createElement("button");
+        acceptOfferBtn.type = "button";
+        acceptOfferBtn.className = "btn-mini";
+        acceptOfferBtn.textContent = "确认并取回";
+        acceptOfferBtn.onclick = () =>
+          run(
+            async () => {
+              const accepted = await api("continuum-accept-offer", {
+                session_id: sess.session_id,
+                commit_id: pendingOffer.commit_id,
+              });
+              const text = String(accepted?.commit_text || pendingOffer.text || "");
+              let applied = false;
+              try {
+                const wb = $("#ai-source-input");
+                if (wb) {
+                  wb.value = text;
+                  wb.dispatchEvent(new Event("input"));
+                  applied = true;
+                } else if (navigator.clipboard?.writeText) {
+                  await navigator.clipboard.writeText(text);
+                  applied = true;
+                }
+              } finally {
+                await api("continuum-commit-ack", {
+                  session_id: sess.session_id,
+                  commit_id: pendingOffer.commit_id,
+                  applied,
+                }).catch(() => {});
+              }
+              await loadContinuumState(true);
+              setNotice(
+                applied ? `已确认取回协同内容：「${text.slice(0, 24)}」` : "写入失败，保留待确认内容可重试",
+                applied ? "ok" : "warn"
+              );
+            },
+            { scope: "continuum" }
+          );
+        actions.append(acceptOfferBtn);
+      }
+
+      const pollOneBtn = document.createElement("button");
+      pollOneBtn.type = "button";
+      pollOneBtn.className = "btn-mini";
+      pollOneBtn.textContent = "拉取事件";
+      pollOneBtn.onclick = () =>
+        run(
+          async () => {
+            const res = await api("continuum-poll", { session_id: sess.session_id });
+            const events = Array.isArray(res?.events) ? res.events : [];
+            const newDrafts = events.filter(ev => ev.type === "draft");
+            for (const d of newDrafts) {
+              if (!continuumDraftEvents.some(x => x.draft_id === d.draft_id && x.revision === d.revision)) {
+                continuumDraftEvents.push({
+                  session_id: sess.session_id,
+                  draft_id: d.draft_id,
+                  revision: d.revision,
+                  text: "",
+                });
+              }
+            }
+            const messages = events.filter(ev => ev.type === "message");
+            const lastMsg = messages[messages.length - 1]?.payload;
+            const clueText = lastMsg?.clue_text || lastMsg?.radical || "";
+            const offerText = lastMsg?.type === "final_offer" ? lastMsg?.text : "";
+            const previewText = lastMsg?.text || "";
+            await loadContinuumState(true);
+            setNotice(
+              newDrafts.length
+                ? `会话 ${sess.session_id.slice(0, 8)} 收到 ${newDrafts.length} 条待接力草稿`
+                : offerText
+                  ? `会话 ${sess.session_id.slice(0, 8)} 收到待确认结果：「${offerText.slice(0, 20)}」`
+                  : clueText
+                    ? `会话 ${sess.session_id.slice(0, 8)} 收到线索提示：${clueText}`
+                    : previewText
+                      ? `会话 ${sess.session_id.slice(0, 8)} 实时预览：「${previewText.slice(0, 20)}」`
+                      : `会话 ${sess.session_id.slice(0, 8)} 暂无新事件`,
+              "ok"
+            );
+          },
+          { scope: "continuum" }
+        );
+
+      const cancelOneBtn = document.createElement("button");
+      cancelOneBtn.type = "button";
+      cancelOneBtn.className = "btn-mini is-danger";
+      cancelOneBtn.textContent = "中断会话";
+      cancelOneBtn.onclick = () =>
+        run(
+          async () => {
+            await api("continuum-cancel", { session_id: sess.session_id });
+            continuumDraftEvents = continuumDraftEvents.filter(x => x.session_id !== sess.session_id);
+            if (continuumActiveTicket?.session_id === sess.session_id) {
+              renderContinuumTicket(null);
+            }
+            await loadContinuumState(true);
+            setNotice(`已精准中断协同会话 ${sess.session_id.slice(0, 10)}`, "idle");
+          },
+          { scope: "continuum", allowConcurrent: true }
+        );
+
+      actions.append(pollOneBtn, cancelOneBtn);
+      li.append(body, actions);
+      activeSessionsList.append(li);
+    }
+  }
+
+  if (draftsList) {
+    draftsList.replaceChildren();
+    draftsList.hidden = continuumDraftEvents.length === 0;
+    for (const ev of continuumDraftEvents) {
+      const row = document.createElement("div");
+      row.className = "clip-item";
+      const body = document.createElement("div");
+      body.className = "clip-body";
+      const title = document.createElement("div");
+      title.className = "clip-text";
+      title.textContent = ev.text
+        ? `活句草稿：${ev.text}`
+        : `待接力活句草稿 #${ev.draft_id}（版本 v${ev.revision}）`;
+      body.append(title);
+
+      const actions = document.createElement("div");
+      actions.className = "clip-actions";
+      if (!ev.text) {
+        const takeBtn = document.createElement("button");
+        takeBtn.type = "button";
+        takeBtn.className = "btn-mini";
+        takeBtn.textContent = "提取接力草稿";
+        takeBtn.onclick = () =>
+          run(
+            async () => {
+              const res = await api("continuum-handoff-take", {
+                session_id: ev.session_id || "",
+                draft_id: ev.draft_id,
+                expected_revision: ev.revision,
+              });
+              const draft = res?.draft;
+              if (draft?.text) {
+                ev.text = draft.text;
+                renderContinuumState();
+                setNotice("已接力活句草稿，可复制或导入工作台继续编辑", "ok");
+              } else {
+                setNotice("草稿已过期或已被其他设备接力", "idle");
+              }
+            },
+            { scope: "continuum" }
+          );
+        actions.append(takeBtn);
+      } else {
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "btn-mini";
+        copyBtn.textContent = "复制草稿";
+        copyBtn.onclick = () => copyClipboardPlainText(ev.text, "已复制接力草稿");
+        const toWbBtn = document.createElement("button");
+        toWbBtn.type = "button";
+        toWbBtn.className = "btn-mini";
+        toWbBtn.textContent = "送入 AI 工作台";
+        toWbBtn.onclick = () => {
+          sourceInput.value = ev.text;
+          bumpSourceRevision();
+          updateCount();
+          switchTab("tools");
+          setNotice("已将接力活句草稿载入 AI 工作台", "ok");
+        };
+        actions.append(copyBtn, toWbBtn);
+      }
+      row.append(body, actions);
+      draftsList.append(row);
+    }
+  }
+}
+
+async function loadContinuumState(silent = true) {
+  if (!invoke) return;
+  await run(
+    async () => {
+      continuumState = await api("continuum-state");
+      renderContinuumState();
+      if (!silent) setNotice("已刷新跨设备光标连续体状态", "ok");
+    },
+    { scope: "continuum", silent }
+  );
+}
+
+$("#btn-continuum-refresh")?.addEventListener("click", () => loadContinuumState(false));
+
+$("#btn-continuum-challenge")?.addEventListener("click", () =>
+  run(
+    async () => {
+      const res = await api("continuum-pair-challenge");
+      const code = res?.challenge || "";
+      if (!code) throw new Error("未能生成配对挑战码");
+      const box = $("#continuum-challenge-box");
+      const codeEl = $("#continuum-challenge-code");
+      const ttlEl = $("#continuum-challenge-ttl");
+      if (codeEl) codeEl.textContent = code;
+      if ($("#cont-accept-challenge")) $("#cont-accept-challenge").value = code;
+      if (box) box.hidden = false;
+      clearInterval(continuumChallengeTimer);
+      const expiresAt = Date.now() + 120_000;
+      const tick = () => {
+        const rem = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+        if (ttlEl) ttlEl.textContent = rem > 0 ? `${rem}s 有效` : "已过期";
+        if (rem <= 0) clearInterval(continuumChallengeTimer);
+      };
+      tick();
+      continuumChallengeTimer = setInterval(tick, 1000);
+      setNotice("已生成一次性配对挑战码（120 秒内有效）", "ok");
+    },
+    { scope: "continuum" }
+  )
+);
+
+$("#btn-continuum-copy-challenge")?.addEventListener("click", () => {
+  const code = $("#continuum-challenge-code")?.textContent || "";
+  if (!code) return;
+  copyClipboardPlainText(code, "已复制一次性配对挑战码");
+});
+
+$("#btn-continuum-accept")?.addEventListener("click", () =>
+  run(
+    async () => {
+      const challenge = $("#cont-accept-challenge")?.value.trim() || "";
+      const peerId = $("#cont-accept-device-id")?.value.trim() || "";
+      const deviceName = $("#cont-accept-device-name")?.value.trim() || peerId;
+      const capabilities = all("#cont-accept-caps input[type=checkbox]:checked").map(el => el.value);
+      if (!challenge || !peerId || !capabilities.length) {
+        setNotice("请填写配对码、对端设备 ID，并至少勾选一项能力", "error");
+        return;
+      }
+      await api("continuum-pair-accept", {
+        challenge,
+        peer_device_id: peerId,
+        device_name: deviceName,
+        capabilities,
+      });
+      $("#cont-accept-challenge").value = "";
+      $("#cont-accept-device-id").value = "";
+      $("#cont-accept-device-name").value = "";
+      if ($("#continuum-challenge-box")) $("#continuum-challenge-box").hidden = true;
+      await loadContinuumState(true);
+      setNotice(`已授权协同设备「${deviceName}」`, "ok");
+    },
+    { scope: "continuum" }
+  )
+);
+
+$("#cont-open-device")?.addEventListener("change", () => {
+  syncContinuumOpenSelectors(continuumState?.grants || []);
+});
+
+$("#btn-continuum-open")?.addEventListener("click", () =>
+  run(
+    async () => {
+      const peerId = $("#cont-open-device")?.value?.trim() || "";
+      const capability = $("#cont-open-capability")?.value?.trim() || "voice_mic";
+      if (!peerId) {
+        setNotice("请先配对并选择已授权的协同设备", "error");
+        return;
+      }
+      const opened = await api("continuum-open", {
+        peer_device_id: peerId,
+        capability,
+      });
+      let ticket = opened?.ticket || null;
+      if (!ticket && opened?.session_id) {
+        const issued = await api("continuum-session-ticket", {
+          session_id: opened.session_id,
+        });
+        ticket = issued?.ticket || null;
+      }
+      await loadContinuumState(true);
+      if (ticket) {
+        renderContinuumTicket(ticket);
+        setNotice("已开启协同会话并生成一次性手机会话票据（未写入剪贴板同步链）", "ok");
+      } else {
+        setNotice("已开启协同会话", "ok");
+      }
+    },
+    { scope: "continuum" }
+  )
+);
+
+$("#btn-continuum-select-ticket")?.addEventListener("click", () => {
+  const el = $("#continuum-ticket-json");
+  if (!el || !el.value) return;
+  el.focus();
+  el.select();
+});
+
+$("#btn-continuum-hide-ticket")?.addEventListener("click", () => {
+  renderContinuumTicket(null);
+});
+
+$("#btn-continuum-cancel-session")?.addEventListener("click", () =>
+  run(
+    async () => {
+      const sid =
+        $("#btn-continuum-cancel-session")?.dataset?.sessionId ||
+        getContinuumActiveSessions(continuumState)[0]?.session_id ||
+        "";
+      if (!sid) {
+        setNotice("当前没有可中断的活跃协同会话", "idle");
+        return;
+      }
+      await api("continuum-cancel", { session_id: sid });
+      if (continuumActiveTicket?.session_id === sid) {
+        renderContinuumTicket(null);
+      }
+      await loadContinuumState(true);
+      setNotice(`已立即中断协同会话 ${sid.slice(0, 10)}`, "idle");
+    },
+    { scope: "continuum", allowConcurrent: true }
+  )
+);
+
+$("#btn-continuum-poll")?.addEventListener("click", () =>
+  run(
+    async () => {
+      const sessions = getContinuumActiveSessions(continuumState);
+      if (!sessions.length) {
+        setNotice("当前无活跃协同会话，请先开启协同会话", "idle");
+        return;
+      }
+      let newDraftCount = 0;
+      let newMsgCount = 0;
+      for (const sess of sessions) {
+        const res = await api("continuum-poll", { session_id: sess.session_id });
+        const events = Array.isArray(res?.events) ? res.events : [];
+        const newDrafts = events.filter(ev => ev.type === "draft");
+        for (const d of newDrafts) {
+          if (!continuumDraftEvents.some(x => x.draft_id === d.draft_id && x.revision === d.revision)) {
+            continuumDraftEvents.push({
+              session_id: sess.session_id,
+              draft_id: d.draft_id,
+              revision: d.revision,
+              text: "",
+            });
+            newDraftCount += 1;
+          }
+        }
+        newMsgCount += events.filter(ev => ev.type === "message").length;
+      }
+      await loadContinuumState(true);
+      setNotice(
+        newDraftCount || newMsgCount
+          ? `收到 ${newDraftCount} 条草稿、${newMsgCount} 条协同消息`
+          : "暂无新的协同事件",
+        "ok"
+      );
+    },
+    { scope: "continuum" }
+  )
 );
 
 // ================= LOCAL USER PROFILE =================
@@ -3502,37 +6118,46 @@ function renderProfile(state) {
 }
 
 $("#btn-profile-distill")?.addEventListener("click", () =>
-  run(async () => {
-    const state = await api("profile-distill");
-    renderProfile(state);
-    setNotice(
-      state?.profile?.source === "local_qwen"
-        ? "已完成本地 Qwen 画像蒸馏"
-        : "已完成本地统计画像蒸馏",
-      "ok"
-    );
-  })
+  run(
+    async () => {
+      const state = await api("profile-distill");
+      renderProfile(state);
+      setNotice(
+        state?.profile?.source === "local_qwen"
+          ? "已完成本地 Qwen 画像蒸馏"
+          : "已完成本地统计画像蒸馏",
+        "ok"
+      );
+    },
+    { scope: "memory", controls: [$("#btn-profile-distill")] }
+  )
 );
 
 $("#btn-profile-save")?.addEventListener("click", () =>
-  run(async () => {
-    const state = await api("profile-update", {
-      summary: $("#profile-summary").value.trim(),
-      domains: splitTags($("#profile-domains").value),
-      entities: splitTags($("#profile-entities").value),
-      style_traits: splitTags($("#profile-traits").value),
-    });
-    renderProfile(state);
-    setNotice("个人画像已保存并即时生效", "ok");
-  })
+  run(
+    async () => {
+      const state = await api("profile-update", {
+        summary: $("#profile-summary").value.trim(),
+        domains: splitTags($("#profile-domains").value),
+        entities: splitTags($("#profile-entities").value),
+        style_traits: splitTags($("#profile-traits").value),
+      });
+      renderProfile(state);
+      setNotice("个人画像已保存并即时生效", "ok");
+    },
+    { scope: "memory", controls: [$("#btn-profile-save")] }
+  )
 );
 
 $("#btn-profile-clear")?.addEventListener("click", () =>
-  run(async () => {
-    const state = await api("profile-clear");
-    renderProfile(state);
-    setNotice("个人画像已清空", "ok");
-  })
+  run(
+    async () => {
+      const state = await api("profile-clear");
+      renderProfile(state);
+      setNotice("个人画像已清空", "ok");
+    },
+    { scope: "memory", controls: [$("#btn-profile-clear")] }
+  )
 );
 
 // ================= BOOT =================
@@ -3542,6 +6167,7 @@ function settingsComparable(s) {
   delete copy._settings_token;
   delete copy._settings_version;
   delete copy.launch_page;
+  delete copy.platform;
   return JSON.stringify(copy);
 }
 
@@ -3560,7 +6186,7 @@ async function pollEngineHealth(force = false) {
     if (myPollSeq !== pollSeq || epochAtStart !== mutationEpoch || saving) return;
     livePureOffline =
       typeof status.live_pure_offline === "boolean" ? status.live_pure_offline : null;
-    if (!busy && status.settings) {
+    if (!isScopePending("settings") && status.settings) {
       const incomingRev = settingsRev(status.settings);
       const currentRev = settingsRev(saved);
       if (incomingRev < 0 || currentRev < 0 || incomingRev >= currentRev) {
@@ -3592,6 +6218,7 @@ if (invoke) {
     .then(settings => {
       apply(settings);
       pollEngineHealth(true).then(() => {
+        evaluateSandbox({ input: $("#sandbox-input")?.value || "yongRustchongxie" });
         if (!engineConnected) return;
         api("personalization-stats")
           .then(stats => {
@@ -3607,6 +6234,7 @@ if (invoke) {
     });
 } else {
   apply({
+    platform: "linux",
     schema: "double_pinyin_flypy",
     opencc_mode: "simplified",
     frecency_half_life_sec: 604800,
@@ -3628,6 +6256,8 @@ if (invoke) {
       { id: "clipboard", label: "打开剪贴板" },
       { id: "lookup", label: "打开查词" },
       { id: "handwriting", label: "打开手写" },
+      { id: "retroactive_fix", label: "句尾纠错" },
+      { id: "continuum_assist", label: "手机协同输入" },
     ],
     shortcuts: [
       { action: "toggle_language", key: "Shift", text: "" },
@@ -3635,7 +6265,10 @@ if (invoke) {
       { action: "clipboard", key: "Ctrl+Shift+V", text: "" },
       { action: "lookup", key: "", text: "" },
       { action: "handwriting", key: "", text: "" },
+      { action: "retroactive_fix", key: "", text: "" },
+      { action: "continuum_assist", key: "", text: "" },
     ],
   });
   updateEngineStatus(false);
+  evaluateSandbox({ input: $("#sandbox-input")?.value || "yongRustchongxie" });
 }

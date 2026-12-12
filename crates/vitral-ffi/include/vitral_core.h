@@ -193,6 +193,17 @@ struct VitralStringResult vitral_process_key(struct VitralEngine *engine,
                                              VitralSwipeDir swipe_dir);
 
 /**
+ * Process a Unicode scalar without interpreting it as a platform keysym.
+ *
+ * # Safety
+ * Pass a live engine and release the returned string with vitral_free_result.
+ */
+struct VitralStringResult vitral_process_text_char(struct VitralEngine *engine,
+                                                   uint32_t codepoint,
+                                                   uint32_t modifiers,
+                                                   VitralSwipeDir swipe_dir);
+
+/**
  * Process a key with up to two alternate lowercase ASCII keys. Zero means absent.
  *
  * # Safety
@@ -394,6 +405,12 @@ struct VitralStringResult vitral_relay_cleanup_orphans(struct VitralEngine *engi
  * expected C types and any returned strings are freed via `vitral_free_string` / `vitral_free_result`.
  */
 enum VitralStatus vitral_voice_start(struct VitralEngine *engine);
+
+/**
+ * # Safety
+ * Pass a live engine. Cancels recording and releases the audio buffer.
+ */
+enum VitralStatus vitral_voice_cancel(struct VitralEngine *engine);
 
 /**
  * # Safety
