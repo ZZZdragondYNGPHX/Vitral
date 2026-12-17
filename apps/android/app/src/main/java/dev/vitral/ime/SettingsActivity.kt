@@ -55,6 +55,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 class SettingsActivity : ComponentActivity() {
+    private companion object {
+        const val KEY_DESTINATION = "relay_destination"
+        const val KEY_EXPORT_ITEM_ID = "relay_export_item_id"
+        const val KEY_EXPORT_ITEM_PATH = "relay_export_item_path"
+    }
+
     private var toastText by mutableStateOf("")
     private var toastSeq by mutableIntStateOf(0)
     private var requestedTab by mutableIntStateOf(0)
@@ -160,19 +166,39 @@ class SettingsActivity : ComponentActivity() {
     private var recording by mutableStateOf(false)
     private var devices by mutableStateOf(listOf<JSONObject>())
     private var destination = ""
-    private data class InboxItem(val file: File, val name: String, val transferId: String? = null, val size: Long = file.length())
+    private data class InboxItem(
+        val file: File,
+        val name: String,
+        val transferId: String? = null,
+        val size: Long = file.length(),
+        val source: String = "",
+    )
     private val received = mutableStateListOf<InboxItem>()
     private var exportItem: InboxItem? = null
+    private var exportItemId: String? = null
+    private var exportItemPath: String? = null
     private val export =
         registerForActivityResult(
             ActivityResultContracts.CreateDocument("application/octet-stream")
         ) { uri ->
-            val file = exportItem
-            if (uri != null && file != null) {
+            val current = exportItem
+            val savedId = exportItemId
+            val savedPath = exportItemPath
+            exportItem = null
+            exportItemId = null
+            exportItemPath = null
+            if (uri != null && (current != null || savedId != null || savedPath != null)) {
                 Core.run(
                     this,
                     true,
                     { handle ->
+                        val file =
+                            current
+                                ?: loadInboxItems(handle).firstOrNull { item ->
+                                    (savedId != null && item.transferId == savedId) ||
+                                        (savedId == null && savedPath != null && item.file.canonicalPath == savedPath)
+                                }
+                                ?: error("暂存文件已失效，请重新选择")
                         check(file.file.length() == file.size) { "暂存文件大小已变化" }
                         requireNotNull(contentResolver.openOutputStream(uri)).use { out ->
                             file.file.inputStream().use { check(it.copyTo(out) == file.size) { "文件写入不完整" } }
@@ -184,11 +210,15 @@ class SettingsActivity : ComponentActivity() {
                             val ack = unpack(PlatformCommands.execute(handle, "relay-discard-staged", args.toString()))
                             check((ack as JSONObject).getBoolean("discarded")) { "已保存，暂存副本未清理" }
                         }
+                        file
                     },
                 ) { result ->
                     result
-                        .onSuccess {
-                            received.remove(file)
+                        .onSuccess { exported ->
+                            val item = exported as InboxItem
+                            received.removeAll {
+                                it.file == item.file || (item.transferId != null && it.transferId == item.transferId)
+                            }
                             showToast("文件已保存")
                         }
                         .onFailure { showToast(it.message.orEmpty()) }
@@ -197,8 +227,13 @@ class SettingsActivity : ComponentActivity() {
         }
     private val transfer =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri == null) return@registerForActivityResult
             val device = destination
+            destination = ""
+            if (uri == null) return@registerForActivityResult
+            if (device.isBlank()) {
+                showToast("发送目标已失效，请重新选择设备")
+                return@registerForActivityResult
+            }
             busy = true
             Core.run(
                 this,
@@ -222,7 +257,9 @@ class SettingsActivity : ComponentActivity() {
                 },
             ) { result ->
                 busy = false
-                showToast(result.fold({ "文件已发送" }, { it.message.orEmpty() }))
+                val feedback = formatRelaySendFeedback(result)
+                showToast(feedback.message)
+                refreshRelayDevices(syncRemote = false, silent = true)
             }
         }
 
@@ -436,33 +473,119 @@ class SettingsActivity : ComponentActivity() {
     private val inboxDir
         get() = File(noBackupFilesDir, "inbox")
 
-    private fun readInbox() {
-        busy = true
-        Core.call(this, "relay-poll-staged", background = true) { result ->
-            busy = false
+    private fun refreshRelayDevices(syncRemote: Boolean, silent: Boolean = true) {
+        Core.call(this, "relay-devices-mru", background = true) { mruResult ->
+            mruResult.onSuccess { value ->
+                val entries = value as? JSONArray ?: return@onSuccess
+                devices = List(entries.length()) { entries.getJSONObject(it) }
+            }
+        }
+        val pureOffline = Core.settings(this).optBoolean("pure_offline", false)
+        if (!syncRemote || pureOffline) {
+            if (!silent && pureOffline) showToast("当前为纯离线模式，仅展示本地缓存设备")
+            return
+        }
+        if (!silent) busy = true
+        Core.call(this, "relay-sync-devices", background = true) { syncResult ->
+            if (!silent) busy = false
+            syncResult.onSuccess { value ->
+                val entries = value as? JSONArray
+                if (entries != null) {
+                    devices = List(entries.length()) { entries.getJSONObject(it) }
+                }
+                Core.call(this, "relay-devices-mru", background = true) { mru ->
+                    mru.onSuccess { latest ->
+                        val list = latest as? JSONArray ?: return@onSuccess
+                        devices = List(list.length()) { list.getJSONObject(it) }
+                    }
+                    if (!silent) {
+                        showToast(
+                            if (devices.isEmpty()) "已完成设备同步，暂无可用设备"
+                            else "已同步 ${devices.size} 台常驻设备"
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                Core.call(this, "relay-devices-mru", background = true) { mru ->
+                    mru.onSuccess { latest ->
+                        val list = latest as? JSONArray ?: return@onSuccess
+                        devices = List(list.length()) { list.getJSONObject(it) }
+                    }
+                }
+                if (!silent) showToast(err.message.orEmpty().ifBlank { "刷新设备失败" })
+            }
+        }
+    }
+
+    private fun readInbox(silent: Boolean = false) {
+        val pureOffline = Core.settings(this).optBoolean("pure_offline", false)
+        if (pureOffline) {
             refreshInbox()
-            result.onSuccess { showToast("已接收 " + (it as JSONObject).getJSONArray("files").length() + " 项") }
-                .onFailure { showToast(it.message.orEmpty()) }
+            if (!silent) showToast("纯离线模式：仅展示本地暂存文件")
+            return
+        }
+        if (!silent) busy = true
+        Core.call(this, "relay-poll-auto", background = true) { result ->
+            if (!silent) busy = false
+            refreshInbox()
+            if (!silent) {
+                result.onSuccess {
+                    val count = (it as? JSONObject)?.optJSONArray("files")?.length() ?: 0
+                    showToast(if (count > 0) "新接收 $count 个文件" else "暂无新文件")
+                }.onFailure { showToast(it.message.orEmpty().ifBlank { "刷新收件箱失败" }) }
+            }
+        }
+    }
+
+    private fun discardInboxItem(file: InboxItem) {
+        Core.run(
+            this,
+            true,
+            { handle ->
+                if (file.transferId == null) {
+                    check(!file.file.exists() || file.file.delete()) { "清除暂存文件失败" }
+                } else {
+                    val args = json("transfer_id" to file.transferId)
+                    val ack = unpack(PlatformCommands.execute(handle, "relay-discard-staged", args.toString()))
+                    check((ack as JSONObject).optBoolean("discarded", false)) { "清除暂存文件失败" }
+                }
+            },
+        ) { result ->
+            result
+                .onSuccess {
+                    received.remove(file)
+                    showToast("已清除暂存文件")
+                }
+                .onFailure { showToast(it.message.orEmpty().ifBlank { "清除暂存文件失败" }) }
+        }
+    }
+
+    private fun loadInboxItems(handle: Long): List<InboxItem> {
+        val response = unpack(PlatformCommands.execute(handle, "relay-list-staged", "{}")) as JSONObject
+        val items = response.getJSONArray("files")
+        val root = File(noBackupFilesDir, "relay-staged").canonicalFile
+        return buildList {
+            // Existing unsaved downloads remain accessible after an upgrade.
+            inboxDir.walkTopDown().filter { it.isFile }.forEach { add(InboxItem(it, it.name)) }
+            for (i in 0 until items.length()) {
+                val item = items.getJSONObject(i)
+                val file = File(item.getString("local_path")).canonicalFile
+                check(file.parentFile == root && file.isFile) { "暂存文件不可用" }
+                add(
+                    InboxItem(
+                        file = file,
+                        name = safeName(item.getString("file_name")),
+                        transferId = item.getString("transfer_id"),
+                        size = item.getLong("size_bytes"),
+                        source = item.optString("source"),
+                    )
+                )
+            }
         }
     }
 
     private fun refreshInbox() {
-        Core.run(this, true, { handle ->
-            val response = unpack(PlatformCommands.execute(handle, "relay-list-staged", "{}")) as JSONObject
-            val items = response.getJSONArray("files")
-            val root = File(noBackupFilesDir, "relay-staged").canonicalFile
-            buildList {
-                // Existing unsaved downloads remain accessible after an upgrade.
-                inboxDir.walkTopDown().filter { it.isFile }.forEach { add(InboxItem(it, it.name)) }
-                for (i in 0 until items.length()) {
-                    val item = items.getJSONObject(i)
-                    val file = File(item.getString("local_path")).canonicalFile
-                    check(file.parentFile == root && file.isFile) { "暂存文件不可用" }
-                    add(InboxItem(file, safeName(item.getString("file_name")), item.getString("transfer_id"),
-                        item.getLong("size_bytes")))
-                }
-            }
-        }) { result ->
+        Core.run(this, true, { handle -> loadInboxItems(handle) }) { result ->
             result.onSuccess { files ->
                 received.clear()
                 received.addAll((files as List<*>).filterIsInstance<InboxItem>())
@@ -474,6 +597,7 @@ class SettingsActivity : ComponentActivity() {
         super.onResume()
         settingsRevision++
         refreshImeStatus()
+        refreshInbox()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -483,12 +607,8 @@ class SettingsActivity : ComponentActivity() {
 
     override fun onDestroy() {
         recorder.cancel()
-        if (devices.isNotEmpty() || discoveryStarted)
-            Core.call(this, "relay-stop-discovery", background = true)
         super.onDestroy()
     }
-
-    private var discoveryStarted = false
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -502,9 +622,19 @@ class SettingsActivity : ComponentActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(KEY_DESTINATION, destination)
+        (exportItem?.transferId ?: exportItemId)?.let { outState.putString(KEY_EXPORT_ITEM_ID, it) }
+        (exportItem?.file?.canonicalPath ?: exportItemPath)?.let { outState.putString(KEY_EXPORT_ITEM_PATH, it) }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        destination = savedInstanceState?.getString(KEY_DESTINATION).orEmpty()
+        exportItemId = savedInstanceState?.getString(KEY_EXPORT_ITEM_ID)
+        exportItemPath = savedInstanceState?.getString(KEY_EXPORT_ITEM_PATH)
         requestedTab = intent.getIntExtra("tab", 0).coerceIn(0, 3)
         requestedModelGroup = intent.getStringExtra("model_group")
         requestedModelCap = intent.getStringExtra("model_cap")
@@ -855,7 +985,11 @@ class SettingsActivity : ComponentActivity() {
                     0 -> Core.call(this@SettingsActivity, "profile-state", background = true) { r ->
                         r.onSuccess { profileState = it as? JSONObject }
                     }
-                    1 -> refreshClipboard()
+                    1 -> {
+                        refreshClipboard()
+                        refreshRelayDevices(syncRemote = !offline, silent = true)
+                        readInbox(silent = true)
+                    }
                     2 -> refreshModels(true)
                     3 -> Core.call(this@SettingsActivity, "privacy-audit", background = true) { r ->
                         r.onSuccess { privacyAudit = it as? JSONObject }
@@ -1898,42 +2032,46 @@ class SettingsActivity : ComponentActivity() {
                                     // Air Transfer
                                     GlassPanel {
                                         GlassSectionHeader(
-                                            "设备隔空闪传",
-                                            "局域网 LocalSend 直连优先，跨网校验 SHA-256 后即焚",
+                                            "常驻设备与隔空闪传",
+                                            "自动同步已授权常驻设备，局域网直连优先、跨网自动云端投递与后台收件",
                                         )
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             GlassButton(
-                                                "发现附近设备",
+                                                "刷新设备",
                                                 style = GlassButtonStyle.AccentSoft,
                                                 enabled = !busy && !offline,
                                                 modifier = Modifier.weight(1f),
                                                 onClick = {
-                                                    busy = true
-                                                    discoveryStarted = true
-                                                    Core.call(this@SettingsActivity, "relay-discover", background = true) { result ->
-                                                        busy = false
-                                                        result.onSuccess { value ->
-                                                            val entries = value as JSONArray
-                                                            devices = List(entries.length()) { entries.getJSONObject(it) }
-                                                            showToast(
-                                                                if (devices.isEmpty()) "已开启接收，暂未发现设备"
-                                                                else "已发现 ${devices.size} 台设备"
-                                                            )
-                                                        }.onFailure { showToast(it.message.orEmpty()) }
-                                                    }
+                                                    refreshRelayDevices(syncRemote = true, silent = false)
                                                 },
                                             )
                                             GlassButton(
-                                                "收件箱",
+                                                "刷新收件箱",
                                                 style = GlassButtonStyle.Ghost,
                                                 enabled = !busy && !offline,
-                                                onClick = ::readInbox,
+                                                onClick = { readInbox(silent = false) },
+                                            )
+                                        }
+                                        if (devices.isEmpty() && received.isEmpty()) {
+                                            Spacer(Modifier.height(8.dp))
+                                            Text(
+                                                if (offline) "纯离线模式下暂停设备同步与自动收件"
+                                                else "暂无常驻设备或待保存文件，点击刷新以同步局域网与云端名片",
+                                                fontSize = 12.sp,
+                                                color = palette.textSecondary,
                                             )
                                         }
                                         if (devices.isNotEmpty() || received.isNotEmpty()) {
                                             Spacer(Modifier.height(10.dp))
                                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                                 devices.forEach { device ->
+                                                    val cloudConfigured =
+                                                        !offline &&
+                                                            (syncHealth?.optBoolean("cloud_configured")
+                                                                ?: (config.optString("koofr_endpoint").isNotBlank() &&
+                                                                    config.optString("koofr_username").isNotBlank()))
+                                                    val channel =
+                                                        formatRelayDeviceChannel(device, cloudConfigured = cloudConfigured)
                                                     Row(
                                                         Modifier.fillMaxWidth()
                                                             .clip(RoundedCornerShape(12.dp))
@@ -1947,20 +2085,85 @@ class SettingsActivity : ComponentActivity() {
                                                         horizontalArrangement = Arrangement.SpaceBetween,
                                                         verticalAlignment = Alignment.CenterVertically,
                                                     ) {
-                                                        Text(device.getString("device_name"), fontWeight = FontWeight.Medium, color = palette.textPrimary)
-                                                        GlassPillBadge("发送 ›", palette.accentText, palette.accentSoft)
+                                                        Column(modifier = Modifier.weight(1f)) {
+                                                            Text(
+                                                                device.optString("device_name").ifBlank { device.optString("device_id") },
+                                                                fontWeight = FontWeight.Medium,
+                                                                color = palette.textPrimary,
+                                                            )
+                                                            Spacer(Modifier.height(4.dp))
+                                                            GlassPillBadge(
+                                                                channel.label,
+                                                                when {
+                                                                    channel.lanAvailable -> palette.success
+                                                                    channel.wanDeliverable -> palette.accentText
+                                                                    else -> palette.textSecondary
+                                                                },
+                                                                when {
+                                                                    channel.lanAvailable -> palette.successSoft
+                                                                    channel.wanDeliverable -> palette.accentSoft
+                                                                    else -> palette.fieldBg
+                                                                },
+                                                            )
+                                                        }
+                                                        Spacer(Modifier.width(8.dp))
+                                                        GlassPillBadge("发送文件 ›", palette.accentText, palette.accentSoft)
                                                     }
                                                 }
-                                                received.forEach { file ->
-                                                    GlassButton(
-                                                        "保存已接收：${file.name}",
-                                                        style = GlassButtonStyle.AccentSoft,
-                                                        modifier = Modifier.fillMaxWidth(),
-                                                        onClick = {
-                                                            exportItem = file
-                                                            export.launch(file.name)
-                                                        },
+                                                if (received.isNotEmpty()) {
+                                                    Text(
+                                                        "已收暂存文件（${received.size}）",
+                                                        fontSize = 12.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        color = palette.textSecondary,
                                                     )
+                                                }
+                                                received.forEach { file ->
+                                                    val srcTag =
+                                                        when (file.source.lowercase()) {
+                                                            "lan" -> "局域网直连"
+                                                            "webdav", "cloud" -> "云端投递"
+                                                            else -> "已暂存"
+                                                        }
+                                                    Row(
+                                                        Modifier.fillMaxWidth()
+                                                            .clip(RoundedCornerShape(12.dp))
+                                                            .background(palette.elevated)
+                                                            .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
+                                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    ) {
+                                                        Column(modifier = Modifier.weight(1f)) {
+                                                            Text(
+                                                                file.name,
+                                                                fontWeight = FontWeight.Medium,
+                                                                color = palette.textPrimary,
+                                                            )
+                                                            Text(
+                                                                "${formatBytes(file.size)} · $srcTag",
+                                                                fontSize = 12.sp,
+                                                                color = palette.textSecondary,
+                                                            )
+                                                        }
+                                                        GlassButton(
+                                                            "保存",
+                                                            style = GlassButtonStyle.AccentSoft,
+                                                            enabled = !busy,
+                                                            onClick = {
+                                                                exportItem = file
+                                                                exportItemId = file.transferId
+                                                                exportItemPath = file.file.canonicalPath
+                                                                export.launch(file.name)
+                                                            },
+                                                        )
+                                                        GlassButton(
+                                                            "清除",
+                                                            style = GlassButtonStyle.DangerGhost,
+                                                            enabled = !busy,
+                                                            onClick = { discardInboxItem(file) },
+                                                        )
+                                                    }
                                                 }
                                             }
                                         }

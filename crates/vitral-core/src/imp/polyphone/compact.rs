@@ -10,10 +10,10 @@ use std::path::Path;
 pub(super) type Fingerprint = [u8; 32];
 
 const MAGIC: &[u8; 8] = b"VTRLCORP";
-const VERSION: u32 = 1;
+pub(super) const VERSION: u32 = 4;
 const SOURCE_END: usize = 48;
 const CHECKSUM_END: usize = SOURCE_END + 32;
-const SECTION_COUNT: usize = Section::ContinuationValues as usize + 1;
+const SECTION_COUNT: usize = Section::CoverageSyllables as usize + 1;
 const HEADER_LEN: usize = CHECKSUM_END + 4 * SECTION_COUNT;
 const BUCKET_ROW: usize = 12;
 const WORD_ROW: usize = 20;
@@ -38,9 +38,44 @@ pub(super) enum Section {
     AbbreviationValues,
     Continuations,
     ContinuationValues,
+    Idioms,
+    CoverageWords,
+    CoverageReadings,
+    CoverageSyllables,
 }
 
 use Section::*;
+
+// Two bytes for the missing position and two per retained syllable.
+pub(super) fn idiom_keys(ids: [u16; 4]) -> [u64; 4] {
+    std::array::from_fn(|skip| {
+        let mut key = skip as u64;
+        for (i, &id) in ids.iter().enumerate() {
+            if i != skip {
+                key = (key << 16) | u64::from(id);
+            }
+        }
+        key
+    })
+}
+
+pub(crate) struct ReadingEntry<'a> {
+    pub word: &'a str,
+    pub weight: u64,
+    pub coverage_only: bool,
+}
+
+pub(super) const MAX_COVERAGE_SYLLABLES: usize = 32;
+
+// Both directional indexes share length-prefixed little-endian syllable IDs.
+pub(super) fn coverage_key(pool: &[u8], offset: u32) -> &[u8] {
+    pool.get(offset as usize..)
+        .and_then(|tail| {
+            let (&len, bytes) = tail.split_first()?;
+            bytes.get(..usize::from(len) * 2)
+        })
+        .unwrap_or_default()
+}
 
 pub(super) enum CorpusBacking {
     Owned(Vec<u8>),
@@ -60,6 +95,7 @@ pub struct RimeDictCorpus {
     backing: CorpusBacking,
     ends: [usize; SECTION_COUNT],
     max_word_chars: usize,
+    syllable_ids: std::collections::HashMap<Box<str>, u16>,
 }
 
 impl fmt::Debug for RimeDictCorpus {
@@ -86,15 +122,21 @@ fn u64_at(bytes: &[u8], offset: usize) -> u64 {
 fn checksum(bytes: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(&bytes[..SOURCE_END]);
-    hash.update(&bytes[CHECKSUM_END..]);
+    // Check the header and section boundaries without faulting in the payload.
+    // Interior references are checked on access, including on 32-bit devices.
+    hash.update(&bytes[CHECKSUM_END..HEADER_LEN]);
+    for field in bytes[CHECKSUM_END..HEADER_LEN].chunks_exact(4) {
+        let end = (u32_at(field, 0) as usize).min(bytes.len());
+        hash.update(&bytes[end.saturating_sub(32)..end]);
+    }
     hash.finalize().into()
 }
 
-fn matches_source(bytes: &[u8], fingerprint: &Fingerprint) -> bool {
+fn matches_source(bytes: &[u8], fingerprint: Option<&Fingerprint>) -> bool {
     bytes.len() >= SOURCE_END
         && &bytes[..8] == MAGIC
         && u32_at(bytes, 8) == VERSION
-        && &bytes[16..SOURCE_END] == fingerprint
+        && fingerprint.is_none_or(|expected| &bytes[16..SOURCE_END] == expected)
 }
 
 fn find_row<const WIDTH: usize>(rows: &[u8], cmp: impl Fn(&[u8]) -> Ordering) -> Option<&[u8]> {
@@ -112,9 +154,9 @@ fn find_row<const WIDTH: usize>(rows: &[u8], cmp: impl Fn(&[u8]) -> Ordering) ->
 }
 
 impl RimeDictCorpus {
-    pub(super) fn open(path: &Path, fingerprint: &Fingerprint) -> Option<Self> {
+    pub(super) fn open(path: &Path, fingerprint: Option<&Fingerprint>) -> Option<Self> {
         let mut file = File::open(path).ok()?;
-        if !Self::file_matches_source(&mut file, fingerprint) {
+        if fingerprint.is_some_and(|fp| !Self::file_matches_source(&mut file, fp)) {
             return None;
         }
         // Cache writers publish a new inode via rename and never write or truncate a
@@ -125,10 +167,10 @@ impl RimeDictCorpus {
 
     pub(super) fn file_matches_source(file: &mut File, fingerprint: &Fingerprint) -> bool {
         let mut header = [0; SOURCE_END];
-        file.read_exact(&mut header).is_ok() && matches_source(&header, fingerprint)
+        file.read_exact(&mut header).is_ok() && matches_source(&header, Some(fingerprint))
     }
 
-    fn validate(backing: CorpusBacking, fingerprint: &Fingerprint) -> Option<Self> {
+    fn validate(backing: CorpusBacking, fingerprint: Option<&Fingerprint>) -> Option<Self> {
         let bytes = backing.as_ref();
         if bytes.len() < HEADER_LEN || !matches_source(bytes, fingerprint) {
             return None;
@@ -150,109 +192,57 @@ impl RimeDictCorpus {
             return None;
         }
 
-        let corpus = Self {
+        let mut corpus = Self {
             backing,
             ends,
             max_word_chars,
+            syllable_ids: Default::default(),
         };
-        corpus.valid_tables().then_some(corpus)
+        let offsets = corpus.section(StringOffsets);
+        if offsets.len() < 4
+            || u32_at(offsets, 0) != 0
+            || u32_at(offsets, offsets.len() - 4) as usize != corpus.section(Strings).len()
+            || corpus.section(Syllables).len() / 4 > usize::from(u16::MAX) + 1
+            || corpus.section(Bloom).len() != CORPUS_BLOOM_WORDS * 8
+        {
+            return None;
+        }
+        for (table, width) in [
+            (StringOffsets, 4),
+            (Syllables, 4),
+            (Chars, BUCKET_ROW),
+            (CharValues, CHAR_VALUE),
+            (Words, WORD_ROW),
+            (WordSyllables, 2),
+            (Readings, BUCKET_ROW),
+            (ReadingValues, WEIGHTED_VALUE),
+            (Initials, BUCKET_ROW),
+            (InitialValues, 4),
+            (Abbreviations, BUCKET_ROW),
+            (AbbreviationValues, WEIGHTED_VALUE),
+            (Continuations, BUCKET_ROW),
+            (ContinuationValues, WEIGHTED_VALUE),
+            (Idioms, 16),
+            (CoverageWords, 8),
+            (CoverageReadings, 8),
+        ] {
+            if corpus.section(table).len() % width != 0 {
+                return None;
+            }
+        }
+        corpus.syllable_ids = corpus.index_syllables()?;
+        Some(corpus)
     }
 
-    fn valid_tables(&self) -> bool {
-        let Ok(strings) = std::str::from_utf8(self.section(Strings)) else {
-            return false;
-        };
-        let offsets = self.section(StringOffsets);
-        let syllables = self.section(Syllables);
-        if offsets.len() < 4
-            || offsets.len() % 4 != 0
-            || u32_at(offsets, 0) != 0
-            || syllables.len() % 4 != 0
-            || syllables.len() / 4 > usize::from(u16::MAX) + 1
-            || self.section(Bloom).len() != CORPUS_BLOOM_WORDS * 8
-        {
-            return false;
-        }
-        let mut previous = 0;
-        for offset in offsets[4..].chunks_exact(4) {
-            let end = u32_at(offset, 0) as usize;
-            if end <= previous || !strings.is_char_boundary(end) {
-                return false;
-            }
-            previous = end;
-        }
-        if previous != strings.len() {
-            return false;
-        }
-
-        let string_count = offsets.len() / 4 - 1;
-        let valid_string = |row: &[u8]| (u32_at(row, 0) as usize) < string_count;
-        let valid_syllable = |row: &[u8]| usize::from(u16_at(row, 0)) < syllables.len() / 4;
-        if !syllables.chunks_exact(4).all(valid_string) {
-            return false;
-        }
-
-        for (keys, values, value_width, limit) in [
-            (Chars, CharValues, CHAR_VALUE, usize::MAX),
-            (Words, WordSyllables, 2, usize::MAX),
-            (Readings, ReadingValues, WEIGHTED_VALUE, 120),
-            (Initials, InitialValues, 4, 128),
-            (Abbreviations, AbbreviationValues, WEIGHTED_VALUE, 16),
-            (Continuations, ContinuationValues, WEIGHTED_VALUE, 24),
-        ] {
-            let rows = self.section(keys);
-            let data = self.section(values);
-            let key_width = if matches!(keys, Words) {
-                WORD_ROW
-            } else {
-                BUCKET_ROW
-            };
-            if rows.len() % key_width != 0 || data.len() % value_width != 0 {
-                return false;
-            }
-            let mut previous_char = None;
-            let mut previous_key = None;
-            let value_count = data.len() / value_width;
-            let mut next = 0;
-            for row in rows.chunks_exact(key_width) {
-                let id = u32_at(row, 0);
-                let start = u32_at(row, 4) as usize;
-                let len = u32_at(row, 8) as usize;
-                if start != next || len == 0 || len > limit || len > value_count - next {
-                    return false;
-                }
-                next += len;
-                if matches!(keys, Chars) {
-                    if char::from_u32(id).is_none() || previous_char.is_some_and(|prev| prev >= id)
-                    {
-                        return false;
-                    }
-                    previous_char = Some(id);
-                } else {
-                    if !valid_string(row) {
-                        return false;
-                    }
-                    let key = self.string(id);
-                    if previous_key.is_some_and(|prev| prev >= key)
-                        || (matches!(keys, Words) && key.chars().count() != len)
-                    {
-                        return false;
-                    }
-                    previous_key = Some(key);
-                }
-            }
-            if next != value_count {
-                return false;
-            }
-            let valid = data.chunks_exact(value_width).all(|row| match values {
-                CharValues | WordSyllables => valid_syllable(row),
-                _ => valid_string(row),
-            });
-            if !valid {
-                return false;
+    fn index_syllables(&self) -> Option<std::collections::HashMap<Box<str>, u16>> {
+        let mut ids = std::collections::HashMap::new();
+        for (id, row) in self.section(Syllables).chunks_exact(4).enumerate() {
+            let syllable = self.string(u32_at(row, 0));
+            if syllable.is_empty() || ids.insert(syllable.into(), id as u16).is_some() {
+                return None;
             }
         }
-        true
+        Some(ids)
     }
 
     fn bytes(&self) -> &[u8] {
@@ -276,6 +266,9 @@ impl RimeDictCorpus {
 
     fn string(&self, id: u32) -> &str {
         let offsets = self.section(StringOffsets);
+        if (id as usize) >= (offsets.len() / 4).saturating_sub(1) {
+            return "";
+        }
         let index = id as usize * 4;
         let start = u32_at(offsets, index) as usize;
         let end = u32_at(offsets, index + 4) as usize;
@@ -286,14 +279,28 @@ impl RimeDictCorpus {
     }
 
     fn syllable(&self, id: u16) -> &str {
-        self.string(u32_at(self.section(Syllables), usize::from(id) * 4))
+        let index = usize::from(id) * 4;
+        self.section(Syllables)
+            .get(index..index + 4)
+            .map_or("", |row| self.string(u32_at(row, 0)))
     }
 
     fn bucket(&self, section: Section, row: Option<&[u8]>, width: usize) -> &[u8] {
         let Some(row) = row else { return &[] };
-        let start = u32_at(row, 4) as usize * width;
-        let len = u32_at(row, 8) as usize * width;
-        &self.section(section)[start..start + len]
+        let data = self.section(section);
+        let start = u32_at(row, 4) as usize;
+        let len = u32_at(row, 8) as usize;
+        let limit = match section {
+            ReadingValues => 120,
+            InitialValues => 128,
+            AbbreviationValues => 16,
+            ContinuationValues => 24,
+            _ => usize::MAX,
+        };
+        if len > limit || start > data.len() / width || len > data.len() / width - start {
+            return &[];
+        }
+        &data[start * width..(start + len) * width]
     }
 
     fn keyed_row<const WIDTH: usize>(&self, section: Section, key: &str) -> Option<&[u8]> {
@@ -326,6 +333,11 @@ impl RimeDictCorpus {
         self.section(Words)
             .chunks_exact(WORD_ROW)
             .map(|row| (self.string(u32_at(row, 0)), u64_at(row, 12)))
+            .chain(
+                self.section(CoverageWords)
+                    .chunks_exact(8)
+                    .map(|row| (self.string(u32_at(row, 0)), 1)),
+            )
     }
 
     #[cfg(test)]
@@ -351,24 +363,135 @@ impl RimeDictCorpus {
         &self,
         word: &str,
     ) -> Option<(impl ExactSizeIterator<Item = &str> + Clone, u64)> {
-        let row = self.keyed_row::<WORD_ROW>(Words, word)?;
-        let syllables = self
-            .bucket(WordSyllables, Some(row), 2)
+        let (bytes, weight) = if let Some(row) = self.keyed_row::<WORD_ROW>(Words, word) {
+            (self.bucket(WordSyllables, Some(row), 2), u64_at(row, 12))
+        } else {
+            let row = self.keyed_row::<8>(CoverageWords, word)?;
+            (self.coverage_key(u32_at(row, 4)), 1)
+        };
+        let syllables = bytes
             .chunks_exact(2)
             .map(|entry| self.syllable(u16_at(entry, 0)));
-        Some((syllables, u64_at(row, 12)))
+        Some((syllables, weight))
     }
 
     pub fn word_weight(&self, word: &str) -> Option<u64> {
         self.keyed_row::<WORD_ROW>(Words, word)
             .map(|row| u64_at(row, 12))
+            .or_else(|| self.keyed_row::<8>(CoverageWords, word).map(|_| 1))
+    }
+
+    fn coverage_key(&self, offset: u32) -> &[u8] {
+        coverage_key(self.section(CoverageSyllables), offset)
+    }
+
+    fn coverage_matches(&self, reading: &str) -> &[u8] {
+        let rows = self.section(CoverageReadings);
+        if rows.is_empty() {
+            return &[];
+        }
+        let mut key = [0; 2 * MAX_COVERAGE_SYLLABLES];
+        let mut end = 0;
+        for syllable in reading.split(' ') {
+            let Some(id) = self.syllable_ids.get(syllable) else {
+                return &[];
+            };
+            if end == key.len() {
+                return &[];
+            }
+            key[end..end + 2].copy_from_slice(&id.to_le_bytes());
+            end += 2;
+        }
+        let key = &key[..end];
+        let (mut lo, mut hi) = (0, rows.len() / 8);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.coverage_key(u32_at(rows, mid * 8)) < key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let tail = &rows[lo * 8..];
+        let count = tail
+            .chunks_exact(8)
+            .take(120)
+            .take_while(|row| self.coverage_key(u32_at(row, 0)) == key)
+            .count();
+        &tail[..count * 8]
+    }
+
+    pub(crate) fn core_words(
+        &self,
+        reading: &str,
+    ) -> impl ExactSizeIterator<Item = (&str, u64)> + Clone {
+        self.weighted_bucket(Readings, ReadingValues, reading)
+    }
+
+    pub(crate) fn reading_entries(
+        &self,
+        reading: &str,
+    ) -> impl ExactSizeIterator<Item = ReadingEntry<'_>> + Clone {
+        let row = self.keyed_row::<BUCKET_ROW>(Readings, reading);
+        let core = self.bucket(ReadingValues, row, WEIGHTED_VALUE);
+        let n = core.len() / WEIGHTED_VALUE;
+        let coverage = self.coverage_matches(reading);
+        let limit: usize = if reading.contains(' ') { 48 } else { 120 };
+        let extra = (coverage.len() / 8).min(limit.saturating_sub(n));
+        (0..n + extra).map(move |i| {
+            if i < n {
+                let offset = i * WEIGHTED_VALUE;
+                ReadingEntry {
+                    word: self.string(u32_at(core, offset)),
+                    weight: u64_at(core, offset + 4),
+                    coverage_only: false,
+                }
+            } else {
+                ReadingEntry {
+                    word: self.string(u32_at(coverage, (i - n) * 8 + 4)),
+                    weight: 1,
+                    coverage_only: true,
+                }
+            }
+        })
     }
 
     pub fn spaced_pinyin_words(
         &self,
         reading: &str,
     ) -> impl ExactSizeIterator<Item = (&str, u64)> + Clone {
-        self.weighted_bucket(Readings, ReadingValues, reading)
+        self.reading_entries(reading)
+            .map(|entry| (entry.word, entry.weight))
+    }
+
+    pub(crate) fn visit_idioms(
+        &self,
+        syllables: &[&str; 4],
+        mut visit: impl FnMut(&str, &str, u64),
+    ) {
+        let ids = syllables.map(|s| self.syllable_ids.get(s).copied().unwrap_or(u16::MAX));
+        let rows = self.section(Idioms);
+        for key in idiom_keys(ids) {
+            let (mut lo, mut hi) = (0, rows.len() / 16);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if u64_at(rows, mid * 16) < key {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            for row in rows[lo * 16..].chunks_exact(16) {
+                if u64_at(row, 0) != key {
+                    break;
+                }
+                let reading = self.string(u32_at(row, 8));
+                let word = self.string(u32_at(row, 12));
+                if let Some((_, weight)) = self.core_words(reading).find(|&(w, _)| w == word) {
+                    visit(reading, word, weight);
+                }
+            }
+        }
     }
 
     pub fn initial_readings(&self, initials: &str) -> impl ExactSizeIterator<Item = &str> + Clone {
@@ -420,12 +543,7 @@ impl RimeDictCorpus {
             // encode_utf8 writes whole UTF-8 scalars.
             return self.word_weight(unsafe { std::str::from_utf8_unchecked(&buffer[..end]) });
         }
-        find_row::<WORD_ROW>(self.section(Words), |row| {
-            self.string(u32_at(row, 0))
-                .chars()
-                .cmp(chars.iter().copied())
-        })
-        .map(|row| u64_at(row, 12))
+        self.word_weight(&chars.iter().collect::<String>())
     }
 
     pub fn lookup_joined_str(&self, first: &str, second: &str) -> Option<u64> {
@@ -449,12 +567,7 @@ impl RimeDictCorpus {
                 .then(|| self.word_weight(word))
                 .flatten();
         }
-        find_row::<WORD_ROW>(self.section(Words), |row| {
-            self.string(u32_at(row, 0))
-                .bytes()
-                .cmp(first.bytes().chain(second.bytes()))
-        })
-        .map(|row| u64_at(row, 12))
+        self.word_weight(&format!("{first}{second}"))
     }
 }
 
@@ -508,20 +621,16 @@ impl CorpusWriter {
         bytes.extend_from_slice(&as_u32(max_word_chars).to_le_bytes());
         bytes.extend_from_slice(fingerprint);
         bytes.resize(HEADER_LEN, 0);
-        let mut ends = [0; SECTION_COUNT];
         for (idx, section) in self.sections.into_iter().enumerate() {
             bytes.extend_from_slice(&section);
-            ends[idx] = bytes.len();
+            let end = as_u32(bytes.len());
             let field = CHECKSUM_END + idx * 4;
-            bytes[field..field + 4].copy_from_slice(&as_u32(ends[idx]).to_le_bytes());
+            bytes[field..field + 4].copy_from_slice(&end.to_le_bytes());
         }
         let digest = checksum(&bytes);
         bytes[SOURCE_END..CHECKSUM_END].copy_from_slice(&digest);
-        RimeDictCorpus {
-            backing: CorpusBacking::Owned(bytes),
-            ends,
-            max_word_chars,
-        }
+        RimeDictCorpus::validate(CorpusBacking::Owned(bytes), Some(fingerprint))
+            .expect("valid compiled corpus")
     }
 }
 

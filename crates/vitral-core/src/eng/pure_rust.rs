@@ -7,6 +7,8 @@ use crate::eng::quanpin::decode_quanpin_context;
 use crate::eng::quanpin::{decode_quanpin_with_touch, decode_xiaohe_with_touch, FuzzyPairs, QuanpinCandidate};
 use crate::eng::spatial::TouchKeyHint;
 use super::segmenter::{format_mixed_join, segment_mixed_input, should_use_segmented_decode, SegmentKind};
+use vitral_protocol::CandidateKind;
+#[cfg(feature = "experimental-extensions")]
 use crate::living::{CompositionSpan, SpanOrigin};
 use crate::eng::{CandidateItem, OpenCcMode, PageInfo, SchemaKind, TypoCorrectionLevel};
 use crate::imp::polyphone::RimeDictCorpus;
@@ -17,10 +19,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use vitral_tokens::TOKENS;
 
+pub(super) struct SegmentedCandidates {
+    pub items: Vec<DecodedCandidate>,
+    #[cfg(feature = "experimental-extensions")]
+    pub spans: Vec<CompositionSpan>,
+}
+
 #[derive(Debug)]
 pub(crate) struct DecodedCandidate {
     pub item: CandidateItem,
     pub canonical: String,
+    #[cfg(feature = "experimental-extensions")]
     pub segments: Vec<String>,
     pub consumed_len: usize,
     pub lm_score: f64,
@@ -33,6 +42,7 @@ impl DecodedCandidate {
         word: &str,
         text: String,
         comment: &str,
+        kind: CandidateKind,
         consumed_len: usize,
         retention: Option<&RetentionEngine>,
     ) -> Option<Self> {
@@ -44,18 +54,19 @@ impl DecodedCandidate {
         });
         Some(Self {
             item: CandidateItem {
+                kind,
                 index: 0,
                 text,
                 comment: comment.into(),
                 pinned,
                 is_clipboard_shortcut: false,
-                quick_paste_id: None,
                 function_action: None,
                 shortcut_code: None,
                 frecency_score: 0.0,
                 ..CandidateItem::default()
             },
             canonical: word.into(),
+            #[cfg(feature = "experimental-extensions")]
             segments: Vec::new(),
             consumed_len,
             lm_score: 0.0,
@@ -82,10 +93,9 @@ pub struct PureRustEngine {
     corpus: OnceLock<Arc<RimeDictCorpus>>,
     gram: OnceLock<Option<Arc<RimeGramDb>>>,
     english: OnceLock<Arc<EnglishDictionary>>,
-    #[cfg(all(test, target_os = "linux", feature = "native-rime"))]
-    pub(super) decode_calls: std::cell::Cell<usize>,
     pub(super) editor_before: String,
     pub(super) editor_after: String,
+    #[cfg(feature = "experimental-extensions")]
     pub(super) scoped_memory: Vec<(String, String, f64, crate::memory::TermSourceRef)>,
     pub(super) confirmed_prefix: String,
     pub(super) confirming_initials: bool,
@@ -111,10 +121,9 @@ impl PureRustEngine {
             corpus: OnceLock::new(),
             gram: OnceLock::new(),
             english: OnceLock::new(),
-            #[cfg(all(test, target_os = "linux", feature = "native-rime"))]
-            decode_calls: std::cell::Cell::new(0),
             editor_before: String::new(),
             editor_after: String::new(),
+            #[cfg(feature = "experimental-extensions")]
             scoped_memory: Vec::new(),
             confirmed_prefix: String::new(),
             confirming_initials: false,
@@ -291,7 +300,6 @@ impl PureRustEngine {
                     comment: reading,
                     pinned,
                     is_clipboard_shortcut: false,
-                    quick_paste_id: None,
                     function_action: None,
                     shortcut_code: None,
                     frecency_score,
@@ -455,7 +463,7 @@ impl PureRustEngine {
         touch_hints: Option<&[TouchKeyHint]>,
     ) -> (Vec<DecodedCandidate>, Option<(String, f64)>) {
         if should_use_segmented_decode(raw_input) && !raw_input.contains(' ') {
-            return (self.segmented_candidates(raw_input, opencc_mode, imported, retention).0, None);
+            return (self.segmented_candidates(raw_input, opencc_mode, imported, retention).items, None);
         }
         let decoded = self.decode_candidates(raw_input, schema, imported, retention, touch_hints);
         self.rank_candidates(&decoded, raw_input, schema, opencc_mode, imported, retention,
@@ -465,8 +473,10 @@ impl PureRustEngine {
     pub(super) fn segmented_candidates(
         &self, raw: &str, mode: OpenCcMode, imported: Option<&ImportedLexiconIndex>,
         retention: Option<&RetentionEngine>,
-    ) -> (Vec<DecodedCandidate>, Vec<CompositionSpan>) {
+    ) -> SegmentedCandidates {
         let mut parts = Vec::new();
+        let mut has_pinyin = false;
+        #[cfg(feature = "experimental-extensions")]
         let mut spans = Vec::new();
         for segment in segment_mixed_input(raw) {
             let mut code = segment.raw.as_str();
@@ -492,11 +502,15 @@ impl PureRustEngine {
             };
             if let Some(decoded) = decoded {
                 let text = pure_rust_opencc(mode, &decoded.text);
+                has_pinyin = true;
+                #[cfg(feature = "experimental-extensions")]
                 let edges = super::decoded_spans(code, &text, decoded.syllables, decoded.segments);
                 parts.push((SegmentKind::Pinyin, text));
+                #[cfg(feature = "experimental-extensions")]
                 spans.push(edges);
             } else {
                 parts.push((segment.kind, code.to_owned()));
+                #[cfg(feature = "experimental-extensions")]
                 spans.push(vec![CompositionSpan {
                     raw_code: code.to_owned(),
                     ..CompositionSpan::new(code, SpanOrigin::Literal)
@@ -504,6 +518,7 @@ impl PureRustEngine {
             }
             if !suffix.is_empty() {
                 parts.push((SegmentKind::English, suffix.to_owned()));
+                #[cfg(feature = "experimental-extensions")]
                 spans.push(vec![CompositionSpan {
                     raw_code: suffix.to_owned(),
                     ..CompositionSpan::new(suffix, SpanOrigin::Literal)
@@ -511,29 +526,38 @@ impl PureRustEngine {
             }
         }
         let mixed = format_mixed_join(&parts, true);
-        let mut offset = 0;
-        let mut living = Vec::new();
-        for ((_, text), edges) in parts.into_iter().zip(spans) {
-            if !mixed[offset..].starts_with(&text) {
-                living.push(CompositionSpan::new(" ", SpanOrigin::Literal));
-                offset += 1;
-            }
-            offset += text.len();
-            living.extend(edges);
-        }
         let mut items = Vec::new();
-        if mixed != raw && living.iter().any(|s| s.origin == SpanOrigin::Pinyin) {
-            items.push(DecodedCandidate::language(&mixed, mixed.clone(), "中英", raw.len(), None).unwrap());
+        let use_mixed = mixed != raw && has_pinyin;
+        if use_mixed {
+            items.push(DecodedCandidate::language(&mixed, mixed.clone(), "中英", CandidateKind::Typing, raw.len(), None).unwrap());
+        }
+        #[cfg(feature = "experimental-extensions")]
+        let spans = if use_mixed {
+            let mut offset = 0;
+            let mut living = Vec::new();
+            for ((_, text), edges) in parts.into_iter().zip(spans) {
+                if !mixed[offset..].starts_with(&text) {
+                    living.push(CompositionSpan::new(" ", SpanOrigin::Literal));
+                    offset += 1;
+                }
+                offset += text.len();
+                living.extend(edges);
+            }
+            living
         } else {
-            living = vec![CompositionSpan {
+            vec![CompositionSpan {
                 raw_code: raw.into(),
                 ..CompositionSpan::new(raw, SpanOrigin::Literal)
-            }];
-        }
-        let mut raw_item = DecodedCandidate::language(raw, raw.into(), "En/Token", raw.len(), None).unwrap();
+            }]
+        };
+        let mut raw_item = DecodedCandidate::language(raw, raw.into(), "En/Token", CandidateKind::English, raw.len(), None).unwrap();
         raw_item.item.index = items.len();
         items.push(raw_item);
-        (items, living)
+        SegmentedCandidates {
+            items,
+            #[cfg(feature = "experimental-extensions")]
+            spans,
+        }
     }
 
     pub(super) fn decode_candidates(
@@ -547,8 +571,6 @@ impl PureRustEngine {
         if raw_input.is_empty() {
             return Vec::new();
         }
-        #[cfg(all(test, target_os = "linux", feature = "native-rime"))]
-        self.decode_calls.set(self.decode_calls.get() + 1);
 
         let corpus = self.get_corpus();
         let gram = self.get_gram();
@@ -556,6 +578,7 @@ impl PureRustEngine {
         let context = super::quanpin::DecodeContext {
             left: if self.confirmed_prefix.is_empty() { &self.editor_before } else { &self.confirmed_prefix },
             right: &self.editor_after,
+            #[cfg(feature = "experimental-extensions")]
             terms: &self.scoped_memory,
         };
         let mut decoded = match schema {
@@ -631,6 +654,50 @@ impl PureRustEngine {
                 )
         };
         let exact_reading = |syllables: &[String]| matches_reading(syllables, raw_input);
+        // Only consider complete, literal four-syllable paths. A suggestion
+        // stays outside the language-model and personal ranking competition.
+        let idiom = {
+            let mut best = None;
+            let mut checked = HashSet::new();
+            for candidate in decoded.iter().filter(|c| {
+                c.consumed_len == raw_input.len()
+                    && c.spatial_edits == 0
+                    && c.syllables.len() == 4
+                    && exact_reading(&c.syllables)
+            }) {
+                if !checked.insert(&candidate.syllables) {
+                    continue;
+                }
+                let reading = candidate.syllables.join(" ");
+                // An exact dictionary hit is authoritative at every frequency.
+                if corpus.spaced_pinyin_words(&reading).next().is_some() {
+                    best = None;
+                    break;
+                }
+                let syllables = std::array::from_fn(|i| candidate.syllables[i].as_str());
+                corpus.visit_idioms(&syllables, |alternative, word, weight| {
+                    if alternative == reading || best.as_ref().is_some_and(|(w, _)| *w >= weight) {
+                        return;
+                    }
+                    let text = pure_rust_opencc(opencc_mode, word);
+                    if decoded.iter().any(|c| {
+                        (c.text == word || pure_rust_opencc(opencc_mode, &c.text) == text)
+                            && (c.consumed_len < raw_input.len() || exact_reading(&c.syllables)
+                                || retention.is_some_and(|r| r.pinned_words.contains(&c.text)))
+                    }) {
+                        return;
+                    }
+                    if let Some(mut suggestion) = DecodedCandidate::language(
+                        word, text, &format!("建议 · {alternative}"),
+                        CandidateKind::IdiomSuggestion, raw_input.len(), retention,
+                    ) {
+                        suggestion.item.pinned = false;
+                        best = Some((weight, suggestion));
+                    }
+                });
+            }
+            best
+        };
         let mut has_exact_chinese = retention.is_some_and(|r| {
             !r.query_user_phrases(raw_input, schema == SchemaKind::DoublePinyinFlypy)
                 .is_empty()
@@ -668,7 +735,8 @@ impl PureRustEngine {
             } else {
                 raw_input[..cand.consumed_len].to_string()
             };
-            if retention.is_some_and(|r| r.erased_words.contains(&cand.text))
+            if idiom.as_ref().is_some_and(|(_, suggestion)| suggestion.canonical == cand.text)
+                || retention.is_some_and(|r| r.erased_words.contains(&cand.text))
                 || imported.is_some_and(|i| {
                     !i.matches_reading(&cand.text, &reading, flypy)
                         && !(xiaohe_fuzzy && i.matches_reading(
@@ -729,13 +797,13 @@ impl PureRustEngine {
             let single_syllable = cand.syllables.len() == 1;
             let comment = cand.syllables.join(" ");
             let item = CandidateItem {
+                #[cfg(feature = "experimental-extensions")]
                 scoped_sources: cand.scoped_sources.clone(),
                 index: 0,
                 text: converted,
                 comment,
                 pinned,
                 is_clipboard_shortcut: false,
-                quick_paste_id: None,
                 function_action: None,
                 shortcut_code: None,
                 frecency_score: frec,
@@ -744,6 +812,7 @@ impl PureRustEngine {
             let decoded = DecodedCandidate {
                 item,
                 canonical: cand.text.clone(),
+                #[cfg(feature = "experimental-extensions")]
                 segments: cand.segments.clone(),
                 consumed_len: cand.consumed_len,
                 lm_score: cand.score - cand.full_span_frecency_bonus,
@@ -913,8 +982,8 @@ impl PureRustEngine {
             normal_items = full;
         }
         pinned_items.extend(normal_items);
-        let mut insert_language = |at: usize, word: &str, text: String, comment: &str| {
-            let Some(candidate) = DecodedCandidate::language(word, text, comment, raw_input.len(), retention) else {
+        let mut insert_language = |at: usize, word: &str, text: String, comment: &str, kind| {
+            let Some(candidate) = DecodedCandidate::language(word, text, comment, kind, raw_input.len(), retention) else {
                 return;
             };
             if seen.insert(candidate.item.text.clone()) {
@@ -941,16 +1010,16 @@ impl PureRustEngine {
             } else {
                 exact_word_at
             };
-            insert_language(at, word, word.to_owned(), "英文");
+            insert_language(at, word, word.to_owned(), "英文", CandidateKind::English);
         } else if let Some(dictionary) = dictionary.filter(|_| !has_complete_chinese) {
             let at = if has_abbreviated_chinese { 3 } else { 0 };
             for (offset, word) in dictionary.complete_english(raw_input, retention, 2).into_iter().enumerate() {
-                insert_language(at + offset, word, word.to_owned(), "英文");
+                insert_language(at + offset, word, word.to_owned(), "英文", CandidateKind::English);
             }
         }
         if let Some(dictionary) = dictionary {
             for (offset, word) in dictionary.lookup_cn_en(raw_input, schema, retention).enumerate() {
-                insert_language(exact_word_at + offset, word, pure_rust_opencc(opencc_mode, word), "中英");
+                insert_language(exact_word_at + offset, word, pure_rust_opencc(opencc_mode, word), "中英", CandidateKind::Typing);
             }
         }
         let prediction = prev_context
@@ -1012,13 +1081,13 @@ impl PureRustEngine {
                             comment: syllables.join(" "),
                             pinned,
                             is_clipboard_shortcut: false,
-                            quick_paste_id: None,
                             function_action: None,
                             shortcut_code: None,
                             frecency_score,
                             ..CandidateItem::default()
                         },
                         canonical: word.clone(),
+                        #[cfg(feature = "experimental-extensions")]
                         segments: Vec::new(),
                         consumed_len: raw_input.len(),
                         lm_score,
@@ -1037,19 +1106,25 @@ impl PureRustEngine {
                     comment: raw_input.to_string(),
                     pinned: false,
                     is_clipboard_shortcut: false,
-                    quick_paste_id: None,
                     function_action: None,
                     shortcut_code: None,
                     frecency_score: 0.0,
                     ..CandidateItem::default()
                 },
                 canonical: raw_input.to_string(),
+                #[cfg(feature = "experimental-extensions")]
                 segments: Vec::new(),
                 consumed_len: raw_input.len(),
                 lm_score: 0.0,
                 spatial_edits: 0,
                 spatial_guarded: false,
             });
+        }
+        if let Some((_, suggestion)) = idiom {
+            let at = pinned_items.iter().take_while(|c| c.item.pinned).count().max(1);
+            if at <= pinned_items.len() && !pinned_items.iter().any(|c| c.item.text == suggestion.item.text) {
+                pinned_items.insert(at, suggestion);
+            }
         }
         for (i, candidate) in pinned_items.iter_mut().enumerate() {
             candidate.item.index = i;
@@ -1064,75 +1139,135 @@ impl PureRustEngine {
     }
 }
 
-struct OpenCcTable {
-    entries: HashMap<&'static str, [&'static str; 3]>,
+#[derive(Default)]
+struct OpenCcDict {
+    entries: HashMap<&'static str, &'static str>,
     max_prefix_bytes: HashMap<char, usize>,
+}
+
+impl OpenCcDict {
+    fn insert(&mut self, key: &'static str, value: &'static str) {
+        self.entries.entry(key).or_insert(value);
+        self.max_prefix_bytes
+            .entry(key.chars().next().unwrap())
+            .and_modify(|max| *max = (*max).max(key.len()))
+            .or_insert(key.len());
+    }
+
+    fn longest_prefix(&self, text: &str) -> Option<(usize, &'static str)> {
+        let max = *self.max_prefix_bytes.get(&text.chars().next()?)?;
+        let mut matched = None;
+        for (offset, ch) in text.char_indices() {
+            let end = offset + ch.len_utf8();
+            if end > max {
+                break;
+            }
+            if let Some(&value) = self.entries.get(&text[..end]) {
+                matched = Some((end, value));
+            }
+        }
+        matched
+    }
+}
+
+#[derive(Default)]
+struct OpenCcTable {
+    normalization: OpenCcDict,
+    characters: OpenCcDict,
+    phrases: OpenCcDict,
+    taiwan: [OpenCcDict; 3],
+    hong_kong: [OpenCcDict; 2],
 }
 
 impl OpenCcTable {
     fn load() -> Self {
-        let mut table = Self {
-            entries: HashMap::new(),
-            max_prefix_bytes: HashMap::new(),
-        };
-        for line in include_str!("opencc_delta.tsv")
-            .lines()
-            .filter(|line| !line.starts_with('#'))
-        {
-            let mut fields = line.split('\t');
-            let input = fields.next().unwrap();
-            let standard = fields.next().unwrap_or_default();
-            let regional = |value| if value == "=" { standard } else { value };
-            let taiwan = regional(fields.next().unwrap_or_default());
-            let hong_kong = regional(fields.next().unwrap_or_default());
-            table.entries.insert(input, [standard, taiwan, hong_kong]);
-            table
-                .max_prefix_bytes
-                .entry(input.chars().next().unwrap())
-                .and_modify(|max| *max = (*max).max(input.len()))
-                .or_insert(input.len());
+        let mut table = Self::default();
+        let mut dict = &mut table.normalization;
+        for line in include_str!("opencc.tsv").lines() {
+            if let Some((key, value)) = line.split_once('\t') {
+                dict.insert(key, value);
+                continue;
+            }
+            // s2t, s2twp and s2hk share a union of both ST phrase dictionaries.
+            // Regional dictionaries short-circuit in configuration order.
+            dict = match line {
+                "[CJK_Compatibility_Ideographs]" => &mut table.normalization,
+                "[STCharacters]" => &mut table.characters,
+                "[STPhrases]" | "[STPhrases_GeneratedFromRegionalPhrases]" => &mut table.phrases,
+                "[TWPhrases]" => &mut table.taiwan[0],
+                "[TWVariantsPhrases]" => &mut table.taiwan[1],
+                "[TWVariants]" => &mut table.taiwan[2],
+                "[HKVariantsPhrases]" => &mut table.hong_kong[0],
+                "[HKVariants]" => &mut table.hong_kong[1],
+                _ if line.starts_with('#') => continue,
+                _ => panic!("unknown OpenCC dictionary: {line}"),
+            };
         }
         table
     }
-}
 
-/// Use the longest matching OpenCC phrase or character for the selected locale.
-pub fn pure_rust_opencc(mode: OpenCcMode, mut text: &str) -> String {
-    let mode = match mode {
-        OpenCcMode::Simplified => return text.to_owned(),
-        OpenCcMode::Traditional => 0,
-        OpenCcMode::TaiwanStandard => 1,
-        OpenCcMode::HongKong => 2,
-    };
-    if text.is_empty() {
-        return String::new();
-    }
-
-    static TABLE: OnceLock<OpenCcTable> = OnceLock::new();
-    let table = TABLE.get_or_init(OpenCcTable::load);
-    let mut output = String::with_capacity(text.len());
-    while let Some(first) = text.chars().next() {
-        let mut matched = (first.len_utf8(), &text[..first.len_utf8()]);
-        if let Some(&max_bytes) = table.max_prefix_bytes.get(&first) {
-            for (offset, ch) in text.char_indices() {
-                let end = offset + ch.len_utf8();
-                if end > max_bytes {
-                    break;
-                }
-                if let Some(converted) = table
-                    .entries
-                    .get(&text[..end])
-                    .map(|values| values[mode])
-                    .filter(|value| !value.is_empty())
-                {
-                    matched = (end, converted);
-                }
+    fn convert_segment(mut text: &str, dictionaries: &[OpenCcDict], output: &mut String) {
+        while let Some(ch) = text.chars().next() {
+            if let Some((len, value)) = dictionaries.iter().find_map(|dict| dict.longest_prefix(text)) {
+                output.push_str(value);
+                text = &text[len..];
+            } else {
+                output.push(ch);
+                text = &text[ch.len_utf8()..];
             }
         }
-        output.push_str(matched.1);
-        text = &text[matched.0..];
     }
-    output
+
+    fn convert(&self, text: &str, regional: &[OpenCcDict]) -> String {
+        let mut normalized = String::new();
+        let mut text = if text.chars().any(|ch| self.normalization.max_prefix_bytes.contains_key(&ch)) {
+            Self::convert_segment(text, std::slice::from_ref(&self.normalization), &mut normalized);
+            normalized.as_str()
+        } else {
+            text
+        };
+        // OpenCC mmseg keeps each matched phrase separate and groups consecutive
+        // unmatched characters. Regional matches may span only one such segment.
+        let mut output = String::with_capacity(text.len());
+        let mut unmatched = String::new();
+        while let Some(ch) = text.chars().next() {
+            if let Some((len, phrase)) = self.phrases.longest_prefix(text) {
+                if regional.is_empty() {
+                    output.push_str(phrase);
+                } else {
+                    Self::convert_segment(&unmatched, regional, &mut output);
+                    unmatched.clear();
+                    Self::convert_segment(phrase, regional, &mut output);
+                }
+                text = &text[len..];
+            } else {
+                let (key, rest) = text.split_at(ch.len_utf8());
+                let value = self.characters.entries.get(key).copied().unwrap_or(key);
+                if regional.is_empty() {
+                    output.push_str(value);
+                } else {
+                    unmatched.push_str(value);
+                }
+                text = rest;
+            }
+        }
+        Self::convert_segment(&unmatched, regional, &mut output);
+        output
+    }
+}
+
+pub fn pure_rust_opencc(mode: OpenCcMode, text: &str) -> String {
+    if text.is_empty() || mode == OpenCcMode::Simplified {
+        return text.to_owned();
+    }
+    static TABLE: OnceLock<OpenCcTable> = OnceLock::new();
+    let table = TABLE.get_or_init(OpenCcTable::load);
+    let regional: &[OpenCcDict] = match mode {
+        OpenCcMode::TaiwanStandard => &table.taiwan,
+        OpenCcMode::HongKong => &table.hong_kong,
+        _ => &[],
+    };
+    table.convert(text, regional)
 }
 
 #[cfg(test)]
@@ -1207,6 +1342,7 @@ mod device_tests {
         engine.fuzzy_pairs = FuzzyPairs::from_names(&["sh_s".into()]).unwrap();
         let mut imported = ImportedLexiconIndex::new(None);
         imported.inject_hotwords(&[crate::imp::ImportedLexiconEntry {
+            coverage_only: false,
             text: "是".into(),
             pinyin: "shi".into(),
             toned_pinyin: "shì".into(),
@@ -1261,26 +1397,53 @@ mod device_tests {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
     #[test]
-    fn opencc_phrases_match_the_locked_native_configs() {
-        let opencc_dir = crate::imp::polyphone::default_assets_dir_candidates()
-            .unwrap()
-            .join("opencc");
-        for mode in [
-            OpenCcMode::Traditional,
-            OpenCcMode::TaiwanStandard,
-            OpenCcMode::HongKong,
+    fn opencc_phrases_match_locked_regional_conversions() {
+        for (source, traditional, taiwan, hong_kong) in [
+            ("如何干活", "如何幹活", "如何幹活", "如何幹活"),
+            ("进去之后里面很暗", "進去之後裏面很暗", "進去之後裡面很暗", "進去之後裏面很暗"),
+            ("刚才打印机坏了", "剛纔打印機壞了", "剛才印表機壞了", "剛才打印機壞了"),
+            ("与我何干，后里，才打", "與我何干，后里，纔打", "與我何干，后里，才打", "與我何干，后里，才打"),
+            ("車裡，軟件和鼠标", "車裡，軟件和鼠標", "車裡，軟體和滑鼠", "車裡，軟件和鼠標"),
+            ("今后里面", "今後裏面", "今後裡面", "今後裏面"),
+            ("松鼠标本和鼠标", "松鼠標本和鼠標", "松鼠標本和滑鼠", "松鼠標本和鼠標"),
+            ("网络接口", "網絡接口", "網路介面", "網絡接口"),
+            ("查看文件夹", "查看文件夾", "檢視資料夾", "查看文件夾"),
+            ("写字台与卫生", "寫字檯與衛生", "寫字檯與衛生", "寫字枱與衞生"),
+            ("純喫茶，儒林台", "純喫茶，儒林臺", "純喫茶，儒林臺", "純喫茶，儒林臺"),
+            ("头发", "頭髮", "頭髮", "頭髮"),
+            ("发财", "發財", "發財", "發財"),
+            ("理发", "理髮", "理髮", "理髮"),
+            ("皇后", "皇后", "皇后", "皇后"),
+            ("后来", "後來", "後來", "後來"),
+            ("干活", "幹活", "幹活", "幹活"),
+            ("干净", "乾淨", "乾淨", "乾淨"),
+            ("茶几", "茶几", "茶几", "茶几"),
+            ("几乎", "幾乎", "幾乎", "幾乎"),
+            ("出丑", "出醜", "出醜", "出醜"),
+            ("方便面", "方便麪", "泡麵", "方便麪"),
+            ("软件", "軟件", "軟體", "軟件"),
+            ("内存", "內存", "記憶體", "內存"),
+            ("鼠标", "鼠標", "滑鼠", "鼠標"),
+            ("信息", "信息", "資訊", "信息"),
+            ("兑换", "兌換", "兌換", "兑換"),
+            ("里面", "裏面", "裡面", "裏面"),
+            ("卫生", "衛生", "衛生", "衞生"),
+            ("写字台", "寫字檯", "寫字檯", "寫字枱"),
+            ("𫔶", "闑", "闑", "闑"),
+            ("发明了", "發明了", "發明了", "發明了"),
+            ("启发式", "啓發式", "啟發式", "啓發式"),
+            ("会发明了", "會發明瞭", "會發明瞭", "會發明瞭"),
+            ("发明了一个启发式方法", "發明了一個啓發式方法", "發明了一個啟發式方法", "發明了一個啓發式方法"),
+            ("皇后来理发，顺便买了方便面。", "皇后來理髮，順便買了方便麪。", "皇后來理髮，順便買了泡麵。", "皇后來理髮，順便買了方便麪。"),
+            ("我把软件装到电脑上，查看内存和鼠标信息。", "我把軟件裝到電腦上，查看內存和鼠標信息。", "我把軟體裝到電腦上，檢視記憶體和滑鼠資訊。", "我把軟件裝到電腦上，查看內存和鼠標信息。"),
         ] {
-            for input in [
-                "头发", "发财", "理发", "皇后", "后来", "干活", "干净", "茶几", "几乎", "出丑",
-                "方便面", "软件", "内存", "鼠标", "信息", "兑换", "里面", "卫生", "写字台", "𫔶",
-                "发明了", "启发式", "会发明了", "发明了一个启发式方法",
-                "皇后来理发，顺便买了方便面。",
-                "我把软件装到电脑上，查看内存和鼠标信息。",
+            for (mode, expected) in [
+                (OpenCcMode::Traditional, traditional),
+                (OpenCcMode::TaiwanStandard, taiwan),
+                (OpenCcMode::HongKong, hong_kong),
             ] {
-                let native = crate::eng::opencc_ffi::convert_text(&opencc_dir, mode, input).unwrap();
-                assert_eq!(pure_rust_opencc(mode, input), native, "{mode:?}: {input}");
+                assert_eq!(pure_rust_opencc(mode, source), expected, "{mode:?}: {source}");
             }
         }
     }
@@ -1361,6 +1524,7 @@ mod device_tests {
             }
             let mut imported = ImportedLexiconIndex::new(None);
             imported.inject_hotwords(&[crate::imp::ImportedLexiconEntry {
+                coverage_only: false,
                 text: "我几".into(),
                 pinyin: "wo ji".into(),
                 toned_pinyin: "wǒ jǐ".into(),
@@ -1821,6 +1985,7 @@ mod device_tests {
             assert_eq!(candidates[0].canonical, "你好");
         }
         imported.inject_hotwords(&[crate::imp::ImportedLexiconEntry {
+            coverage_only: false,
             text: "确".into(),
             pinyin: "hu".into(),
             toned_pinyin: "hú".into(),
@@ -1969,6 +2134,7 @@ mod device_tests {
         // Fix the winning homophone so this tests boundaries rather than corpus ranking.
         let mut imported = ImportedLexiconIndex::new(None);
         imported.inject_hotwords(&[crate::imp::ImportedLexiconEntry {
+            coverage_only: false,
             text: "我几".into(),
             pinyin: "wo ji".into(),
             toned_pinyin: "wo ji".into(),
@@ -2077,6 +2243,7 @@ mod device_tests {
         ]
         .into_iter()
         .map(|(text, pinyin)| crate::imp::ImportedLexiconEntry {
+            coverage_only: false,
             text: text.into(),
             pinyin: pinyin.into(),
             toned_pinyin: pinyin.into(),
@@ -2157,6 +2324,7 @@ mod device_tests {
         let learned = "妮好";
         imported.inject_hotwords(&[(preferred, 2_000), (learned, 1_000)].map(|(word, weight)| {
             crate::imp::ImportedLexiconEntry {
+                coverage_only: false,
                 text: word.into(),
                 pinyin: "ni hao".into(),
                 toned_pinyin: "nǐ hǎo".into(),

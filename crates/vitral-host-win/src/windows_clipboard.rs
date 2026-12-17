@@ -1,10 +1,11 @@
 //! One event-driven system clipboard bridge per engine host.
-use crate::{
+use crate::windows_dib;
+use vitral_core::{
     clip::{ClipboardEntry, ClipboardKind, ClipboardPayload},
     clip_media::{self, MAX_CLIPBOARD_IMAGE_BYTES},
     ret::RetentionEngine,
     sync::sha256_hex,
-    windows_dib, VitralCore,
+    VitralCore,
 };
 use std::{
     collections::VecDeque,
@@ -351,16 +352,16 @@ impl Bridge {
             return Ok(());
         }
         let marker = read_text(self.formats.marker)?.filter(|id| !id.is_empty());
-        let current = core.sync.lock().clipboard.current().current_copy.clone();
+        let current = core.current_clipboard_version();
         let transformed = marker.as_deref()
             .and_then(|id| id.strip_prefix(crate::windows_quick_paste::TRANSFORMED_COPY_PREFIX))
             .filter(|id| !id.is_empty());
-        let promoted = current.as_ref().filter(|entry| marker.as_deref() == Some(entry.id.as_str()));
+        let promoted = current.as_ref().map(|(_, id)| id.as_str()).filter(|id| marker.as_deref() == Some(*id));
         let recent = marker.as_ref().filter(|id| {
             self.self_writes.lock().is_ok_and(|recent| recent.contains(id))
         });
         let applied = marker.as_ref().filter(|id| **id == self.applied_id);
-        if let Some(id) = transformed.or_else(|| promoted.map(|entry| entry.id.as_str()))
+        if let Some(id) = transformed.or(promoted)
             .or_else(|| recent.or(applied).map(String::as_str)) {
             // Quick Paste registers its marker before writing. Match it even if a
             // concurrent remote copy has already replaced the core's current ID.
@@ -380,8 +381,8 @@ impl Bridge {
             self.initial_copy = None;
             if transformed.is_some() {
                 // A local text transform lasts until a genuinely newer copy arrives.
-                if let Some(entry) = &current {
-                    self.local_changed_at = self.local_changed_at.max(entry.timestamp_ms.saturating_add(1));
+                if let Some((timestamp_ms, _)) = &current {
+                    self.local_changed_at = self.local_changed_at.max(timestamp_ms.saturating_add(1));
                 }
             } else {
                 self.local_changed_at = previous_changed_at;
@@ -482,11 +483,11 @@ impl Bridge {
         self.applied_text_sha256.clear();
         match capture {
             Capture::Image(png, url) => {
-                core.clipboard_push_image_local(None, Some(&png), None, url, Some(ts), false)
+                core.clipboard_push_image_local(None, Some(&png), url, ts)
                     .map_err(|e| e.to_string())?;
             }
             Capture::File(path) => {
-                core.clipboard_push_image_local(Some(&path), None, None, None, Some(ts), true)
+                core.clipboard_push_image_local(Some(&path), None, None, ts)
                     .map_err(|e| e.to_string())?;
             }
             Capture::Html(text, html) => {

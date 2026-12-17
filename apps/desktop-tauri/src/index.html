@@ -299,11 +299,34 @@
 
           <div class="row">
             <div class="row-copy">
-              <label for="prediction-toggle">Codex 风格本地预测输入</label>
-              <p class="help">先以毫秒级本地记忆首显草稿，再限时由本地 Qwen3 升级；按 <kbd>Tab</kbd> 接受，继续打字立即取消；密码框自动跳过。</p>
+              <label for="prediction-toggle">本地预测输入</label>
+              <p class="help">按 <kbd>Tab</kbd> 接受，按 <kbd>Shift+Tab</kbd> 接受一词。继续打字或按 <kbd>Esc</kbd> 取消。</p>
             </div>
             <div class="row-ctrl">
               <input id="prediction-toggle" class="switch" name="prediction_enabled" type="checkbox" checked>
+            </div>
+          </div>
+
+          <div class="row">
+            <div class="row-copy">
+              <label for="prediction-mode">预测触发方式</label>
+              <p class="help">手动模式下，选词上屏后不会自动弹出预测。</p>
+            </div>
+            <div class="row-ctrl">
+              <select id="prediction-mode" name="prediction_trigger_mode">
+                <option value="manual_only" selected>仅快捷键手动唤起（推荐）</option>
+                <option value="auto">停顿后自动预测</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="row">
+            <div class="row-copy">
+              <label for="prediction-shortcut">预测快捷键</label>
+              <p class="help">两种模式下都可唤起一次预测。可填写 F8 或 Ctrl+Alt+Space 等组合键。</p>
+            </div>
+            <div class="row-ctrl">
+              <input id="prediction-shortcut" name="prediction_shortcut" type="text" value="Ctrl+Alt+Space" spellcheck="false" autocomplete="off">
             </div>
           </div>
 
@@ -959,27 +982,26 @@
           </div>
         </article>
 
-        <article class="card online-card">
+        <article class="card" id="relay-card">
           <div class="card-head row-head">
             <div>
-              <h2>设备隔空闪传（原子暂存防丢件）</h2>
-              <span class="card-sub">局域网 LocalSend 直连优先，跨网中转文件先原子落盘至本地安全暂存区并校验 SHA-256 后才删远端副本</span>
+              <h2>文件传输</h2>
+              <span class="card-sub">同网优先直连，跨网通过云端投递。输入服务会在后台自动收件。</span>
             </div>
             <div class="btn-cluster">
-              <button type="button" class="online btn-accent-soft" data-action="relay-discover">发现设备</button>
-              <button type="button" class="btn-ghost" data-action="relay-stop-discovery">停止接收</button>
-              <button type="button" class="online btn-ghost" data-action="relay-poll-staged">拉取新收件</button>
-              <button type="button" class="btn-ghost" id="btn-relay-refresh-staged">刷新暂存区</button>
+              <button type="button" class="online btn-accent-soft" data-action="relay-sync-devices">刷新设备</button>
+              <button type="button" class="online btn-ghost" data-action="relay-poll-auto">检查新收件</button>
             </div>
           </div>
 
           <div class="device-strip-wrap">
-            <ul id="devices" class="device-strip" aria-label="可用设备列表"></ul>
-            <div id="devices-empty" class="empty-state compact">点击「发现设备」扫描局域网和在线关联设备</div>
+            <ul id="devices" class="device-strip" aria-label="已授权设备"></ul>
+            <div id="devices-empty" class="empty-state compact">暂无已授权设备</div>
           </div>
 
-          <div id="inbox-wrap" hidden>
-            <div class="group-title">本地已校验暂存文件 <span class="badge is-ok" id="staged-count">0</span></div>
+          <div id="inbox-wrap" tabindex="-1">
+            <div class="group-title">收件箱 <span class="badge is-ok" id="staged-count" aria-live="polite">0</span></div>
+            <div id="inbox-empty" class="empty-state compact">暂无收到的文件</div>
             <ul id="inbox" class="inbox-list"></ul>
           </div>
         </article>

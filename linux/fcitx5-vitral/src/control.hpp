@@ -16,6 +16,7 @@
 #include <systemd/sd-bus.h>
 #include <systemd/sd-event.h>
 #include <thread>
+#include <vector>
 
 extern "C" VitralStringResult vitral_fcitx_command(VitralEngine *, const char *,
                                                    const char *);
@@ -50,17 +51,23 @@ private:
       std::string command(cmd);
       if (command == "panel-state")
         return sd_bus_reply_method_return(msg, "s", self.state_().c_str());
+      const bool waitEvent = command == "sync-wait-event";
+      const bool fastClipboard = command == "clipboard-poll-fast";
       const bool fullSync = command == "poll-services" || command == "sync-now" ||
                             command == "clipboard-poll";
       const bool asyncNetworkOrHeavy =
           command == "storage" || command == "cloud-check" || command == "relay-send" ||
           command == "relay-poll-inbox" || command == "relay-cleanup-orphans" ||
+          command == "relay-sync-devices" || command == "relay-poll-auto" ||
+          command == "relay-poll-staged" || command == "relay-discard-staged" ||
           command == "relay-discover" || command == "restore-from-koofr" ||
           command == "models-download" || command == "models-refresh-catalog" ||
           command == "ai-inline" || command == "profile-distill" ||
           command == "voice-preview" || command == "voice-stop" ||
           command == "import-lexicon" || command == "clipboard-ocr-image";
-      if (fullSync || asyncNetworkOrHeavy ||
+      if (fullSync || asyncNetworkOrHeavy || waitEvent || fastClipboard ||
+          command == "sync-event-seq" || command == "relay-list-staged" ||
+          command == "relay-devices-mru" ||
           command == "clipboard-entities" || command == "clipboard-poll-current" || command == "clipboard-push" ||
           command == "clipboard-push-image" || command == "clipboard-delete" ||
           command == "clipboard-edit" || command == "clipboard-set-group" ||
@@ -72,7 +79,9 @@ private:
           command == "models-cancel" || command == "models-delete") {
         {
           std::lock_guard lock(self.serviceMutex_);
-          auto &queue = fullSync             ? self.fullSyncQueue_
+          auto &queue = waitEvent           ? self.eventQueue_
+                        : fastClipboard       ? self.fastQueue_
+                        : fullSync            ? self.fullSyncQueue_
                         : asyncNetworkOrHeavy ? self.asyncQueue_
                                               : self.queued_;
           queue.emplace_back(msg, std::move(command), args);
@@ -197,15 +206,13 @@ private:
     if (rc >= 0)
       rc = sd_bus_attach_event(bus, event, 0);
     if (rc >= 0) {
-      std::jthread service([this, fd = wake.fd()](std::stop_token stop) {
-        runServices(stop, fd, queued_);
-      });
-      std::jthread fullSync([this, fd = wake.fd()](std::stop_token stop) {
-        runServices(stop, fd, fullSyncQueue_);
-      });
-      std::jthread asyncWork([this, fd = wake.fd()](std::stop_token stop) {
-        runServices(stop, fd, asyncQueue_);
-      });
+      // Long waits and network sync must never queue ahead of a clipboard pull.
+      const auto queues = {&queued_, &fullSyncQueue_, &asyncQueue_, &eventQueue_, &fastQueue_};
+      std::vector<std::jthread> workers;
+      for (auto *queue : queues)
+        workers.emplace_back([this, fd = wake.fd(), queue](std::stop_token stop) {
+          runServices(stop, fd, *queue);
+        });
       using Clock = std::chrono::steady_clock;
       constexpr auto clipboardInterval = std::chrono::milliseconds(25);
       auto nextClipboardCheck = Clock::now();
@@ -220,19 +227,14 @@ private:
             nextClipboardCheck - now);
         rc = sd_event_run(event, timeout.count());
       }
-      service.request_stop();
-      fullSync.request_stop();
-      asyncWork.request_stop();
-      service.join();
-      fullSync.join();
-      asyncWork.join();
+      for (auto &worker : workers) worker.request_stop();
+      vitral_free_result(vitral_fcitx_command(core_, "sync-wake", "{}"));
+      workers.clear(); // Join before draining replies and releasing the engine.
       replyCompleted();
       std::list<ServiceCall> pending;
       {
         std::lock_guard lock(serviceMutex_);
-        pending.swap(queued_);
-        pending.splice(pending.end(), fullSyncQueue_);
-        pending.splice(pending.end(), asyncQueue_);
+        for (auto *queue : queues) pending.splice(pending.end(), *queue);
       }
       for (auto &call : pending) {
         sd_bus_reply_method_errorf(call.message, "dev.vitral.IME.Error",
@@ -253,6 +255,6 @@ private:
   std::function<std::string()> state_;
   std::mutex serviceMutex_;
   std::condition_variable_any serviceReady_;
-  std::list<ServiceCall> queued_, fullSyncQueue_, asyncQueue_, completed_;
+  std::list<ServiceCall> queued_, fullSyncQueue_, asyncQueue_, eventQueue_, fastQueue_, completed_;
   std::jthread thread_;
 };

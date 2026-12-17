@@ -2,6 +2,7 @@ mod http;
 
 use crate::clip::{ClipboardEntry, ClipboardKind};
 use crate::clip_media::{is_valid_sha256, MAX_CLIPBOARD_IMAGE_BYTES};
+#[cfg(feature = "experimental-extensions")]
 use crate::continuum::{ContinuumManager, ContinuumPayload, DraftHandoff, PairedDeviceGrant, FRAME_LIMIT};
 use crate::dav::{
     network_runtime, read_http_metadata, run_on_blocking_network_thread, upload_koofr_relay,
@@ -107,9 +108,18 @@ impl PartialEq<ClipboardEntry> for IncomingClipboardItem {
     }
 }
 
+#[cfg(feature = "experimental-extensions")]
 const CONTINUUM_PATH: &str = "/api/vitral/v1/continuum";
+#[cfg(feature = "experimental-extensions")]
 const DRAFT_PATH: &str = "/api/vitral/v1/continuum/draft";
 static CLIPBOARD_RX_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn random_id(prefix: &str) -> Result<String, VitralError> {
+    let mut id = [0u8; 16];
+    getrandom::getrandom(&mut id)
+        .map_err(|e| VitralError::Internal(format!("relay CSPRNG: {e}")))?;
+    Ok(format!("{prefix}-{:032x}", u128::from_be_bytes(id)))
+}
 
 fn is_safe_query_token(val: &str) -> bool {
     !val.is_empty()
@@ -183,6 +193,10 @@ struct PrepareFileMeta {
     size: usize,
     #[serde(default)]
     sha256: Option<String>,
+    #[serde(default)]
+    transfer_id: Option<String>,
+    #[serde(default)]
+    is_file: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -203,13 +217,16 @@ struct ServerSession {
 
 #[derive(Default)]
 struct StagedInbox {
+    events: Option<Arc<crate::sync::SyncEvents>>,
     required: bool,
+    inbox: Option<Arc<Mutex<crate::relay::RelayInbox>>>,
     dir: Option<std::path::PathBuf>,
     files: Vec<StagedRelayFile>,
 }
 
 #[derive(Default)]
 struct ClipboardInbox {
+    events: Option<Arc<crate::sync::SyncEvents>>,
     sync_key: Option<String>,
     entries: Vec<IncomingClipboardItem>,
     revision: u64,
@@ -308,6 +325,9 @@ impl ClipboardInbox {
         }
         self.entries.push(item);
         self.revision = CLIPBOARD_RX_SEQ.fetch_add(1, Ordering::Relaxed);
+        if let Some(events) = &self.events {
+            events.notify();
+        }
         204
     }
 }
@@ -317,6 +337,7 @@ pub struct LocalSendReceiverHandle {
     stop: Arc<AtomicBool>,
     received: Arc<Mutex<Vec<ReceivedLocalSendTransfer>>>,
     clipboard: Arc<Mutex<ClipboardInbox>>,
+    #[cfg(feature = "experimental-extensions")]
     continuum: Arc<Mutex<ContinuumManager>>,
     staged: Arc<Mutex<StagedInbox>>,
     join: Option<std::thread::JoinHandle<()>>,
@@ -324,6 +345,7 @@ pub struct LocalSendReceiverHandle {
 
 impl LocalSendReceiverHandle {
     /// The input thread never waits for a LAN worker performing authentication.
+    #[cfg(feature = "experimental-extensions")]
     pub fn try_continuum(&self) -> Option<parking_lot::MutexGuard<'_, ContinuumManager>> {
         if self.stop.load(Ordering::Acquire) { return None; }
         self.continuum.try_lock()
@@ -371,6 +393,11 @@ pub struct DiscoverySession {
 }
 
 impl DiscoverySession {
+    #[cfg(test)]
+    pub(crate) fn loopback_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.receiver.port())
+    }
+
     pub(crate) fn lan_url(&self) -> Result<String, VitralError> {
         // Select the interface used for local multicast without transmitting a packet.
         let socket = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| VitralError::Io(e.to_string()))?;
@@ -382,6 +409,7 @@ impl DiscoverySession {
         Ok(format!("http://{ip}:{}", self.receiver.port()))
     }
 
+    #[cfg(feature = "experimental-extensions")]
     pub fn try_continuum(&self) -> Option<parking_lot::MutexGuard<'_, ContinuumManager>> {
         self.receiver.try_continuum()
     }
@@ -441,6 +469,17 @@ impl DiscoverySession {
         !self.receiver.clipboard.lock().entries.is_empty()
     }
 
+    pub(crate) fn attach_relay_inbox(&self, dir: &Path, inbox: Arc<Mutex<crate::relay::RelayInbox>>) {
+        let mut staged = self.receiver.staged.lock();
+        staged.dir = Some(dir.to_owned());
+        staged.inbox = Some(inbox);
+    }
+
+    pub(crate) fn attach_events(&self, events: &Arc<crate::sync::SyncEvents>) {
+        self.receiver.clipboard.lock().events = Some(events.clone());
+        self.receiver.staged.lock().events = Some(events.clone());
+    }
+
     pub(crate) fn clipboard_revision(&self) -> u64 {
         self.receiver.clipboard.try_lock().map_or(0, |inbox| inbox.revision)
     }
@@ -498,10 +537,10 @@ struct ReceiverState<'a> {
     info: LocalSendDeviceInfo,
     received: Arc<Mutex<Vec<ReceivedLocalSendTransfer>>>,
     clipboard: Arc<Mutex<ClipboardInbox>>,
+    #[cfg(feature = "experimental-extensions")]
     continuum: Arc<Mutex<ContinuumManager>>,
     staged: Arc<Mutex<StagedInbox>>,
     sessions: Mutex<HashMap<String, ServerSession>>,
-    sess_seq: AtomicU64,
     session_ttl: Duration,
 }
 
@@ -511,6 +550,7 @@ impl ReceiverState<'_> {
         let method = req.method.to_ascii_uppercase();
         let (path, query_str) = url.split_once('?').unwrap_or((&url, ""));
         // Exact paths only. LocalSend tokens and clipboard keys never authorize these routes.
+        #[cfg(feature = "experimental-extensions")]
         if matches!(path, CONTINUUM_PATH | DRAFT_PATH) {
             if method != "POST" || !query_str.is_empty() {
                 let _ = req.empty(405);
@@ -609,6 +649,11 @@ impl ReceiverState<'_> {
                     return;
                 };
                 let sender = parsed.info.get("fingerprint").and_then(|s| s.as_str()).unwrap_or_default().to_owned();
+                if parsed.files.values().any(|file| file.transfer_id.as_deref()
+                    .is_some_and(|id| id.len() > 128 || !is_safe_query_token(id))) {
+                    let _ = req.empty(400);
+                    return;
+                }
                 if parsed.files.is_empty() {
                     let _ = req.empty(204);
                     return;
@@ -622,7 +667,12 @@ impl ReceiverState<'_> {
                     let _ = req.empty(503);
                     return;
                 }
-                let sid = format!("ls-sess-{}", self.sess_seq.fetch_add(1, Ordering::Relaxed));
+                // Legacy senders have no transferId. Their session IDs must
+                // not collide with receipts from an earlier listener process.
+                let Ok(sid) = random_id("ls-sess") else {
+                    let _ = req.empty(500);
+                    return;
+                };
                 let mut tokens = HashMap::new();
                 for fid in parsed.files.keys() {
                     tokens.insert(fid.clone(), format!("tok-{sid}-{fid}"));
@@ -710,23 +760,43 @@ impl ReceiverState<'_> {
                 } else {
                     meta.file_name.clone()
                 };
-                let (dir, full, required) = {
+                let (dir, inbox, required) = {
                     let staged = self.staged.lock();
-                    (staged.dir.clone(), staged.files.len() >= 128, staged.required)
+                    (staged.dir.clone(), staged.inbox.clone(), staged.required)
                 };
                 if let Some(dir) = dir {
                     let sender = sess.sender.clone();
+                    let protocol_id = meta.transfer_id.clone().unwrap_or_else(|| format!("{sid}-{fid}"));
+                    let is_file = meta.is_file.unwrap_or(true);
                     sess.last_active = Instant::now();
                     drop(sess_map);
-                    let item = if full { None } else {
-                        StagedRelayFile::stage(&dir, &format!("{sid}-{fid}"), &file_name, &body, &sender, "lan").ok()
+                    let delivery = crate::relay::Delivery {
+                        protocol_id: &protocol_id, file_name: &file_name, is_file,
+                        data: &body, sha256: &actual_sha, sender: &sender, webdav_sha256: None,
                     };
-                    let Some(item) = item else {
+                    let result = if let Some(inbox) = inbox {
+                        let mut inbox = inbox.lock();
+                        inbox.receive(&dir, delivery).map(|file| {
+                            if file.is_some() { inbox.events.notify(); }
+                        })
+                    } else {
+                        let mut staged = self.staged.lock();
+                        if staged.files.len() >= 128 {
+                            Err(VitralError::Io("LAN inbox full".into()))
+                        } else {
+                            StagedRelayFile::stage(&dir, &delivery, |_| Ok(()))
+                                .map(|item| {
+                                    staged.files.push(item);
+                                    if let Some(events) = &staged.events { events.notify(); }
+                                })
+                        }
+                    };
+                    if let Err(error) = result {
+                        eprintln!("Vitral: LAN inbox: {error}");
                         if let Some(sess) = self.sessions.lock().get_mut(sid) { sess.uploaded.remove(fid); }
                         let _ = req.empty(507);
                         return;
-                    };
-                    self.staged.lock().files.push(item);
+                    }
                     let _ = req.empty(200);
                     return;
                 }
@@ -809,7 +879,9 @@ impl LocalSendTransport {
         let rec_bg = Arc::clone(&received);
         let clipboard = Arc::new(Mutex::new(ClipboardInbox::default()));
         let clipboard_bg = Arc::clone(&clipboard);
+        #[cfg(feature = "experimental-extensions")]
         let continuum = Arc::new(Mutex::new(ContinuumManager::for_receiver(&info.fingerprint, guard)));
+        #[cfg(feature = "experimental-extensions")]
         let continuum_bg = Arc::clone(&continuum);
         let staged = Arc::new(Mutex::new(StagedInbox { required: fallback_ephemeral, ..Default::default() }));
         let staged_bg = Arc::clone(&staged);
@@ -834,11 +906,11 @@ impl LocalSendTransport {
                     guard: &guard,
                     info,
                     clipboard: clipboard_bg,
+                    #[cfg(feature = "experimental-extensions")]
                     continuum: continuum_bg,
                     staged: staged_bg,
                     received: rec_bg,
                     sessions: Mutex::default(),
-                    sess_seq: AtomicU64::new(1),
                     session_ttl,
                 };
                 let _ = ready.send(Ok(addr));
@@ -868,6 +940,7 @@ impl LocalSendTransport {
                     }
                     stop_bg.store(true, Ordering::Release);
                 });
+                #[cfg(feature = "experimental-extensions")]
                 if let Some(mut manager) = state.continuum.try_lock() {
                     manager.cancel_on_focus_or_policy("LAN receiver stopped");
                 }
@@ -886,12 +959,14 @@ impl LocalSendTransport {
             stop,
             received,
             clipboard,
+            #[cfg(feature = "experimental-extensions")]
             continuum,
             staged,
             join: Some(join),
         })
     }
 
+    #[cfg(feature = "experimental-extensions")]
     pub fn send_continuum_message(
         guard: &OfflineGuard,
         base_url: &str,
@@ -904,6 +979,7 @@ impl LocalSendTransport {
         Self::post_continuum(guard, base_url, CONTINUUM_PATH, grant.seal_message(session_id, seq, payload)?)
     }
 
+    #[cfg(feature = "experimental-extensions")]
     pub fn send_draft_handoff(
         guard: &OfflineGuard,
         base_url: &str,
@@ -916,6 +992,7 @@ impl LocalSendTransport {
         Self::post_continuum(guard, base_url, DRAFT_PATH, grant.seal_draft(session_id, seq, draft)?)
     }
 
+    #[cfg(feature = "experimental-extensions")]
     fn post_continuum(guard: &OfflineGuard, base_url: &str, path: &str, body: Vec<u8>) -> Result<(), VitralError> {
         let url = format!("{}{path}", normalize_friend_url(base_url)?);
         let request = localsend_http_client()?.post(url)
@@ -1162,6 +1239,18 @@ impl LocalSendTransport {
         file_name: &str,
         payload_bytes: &[u8],
     ) -> Result<(String, String), VitralError> {
+        Self::send_v2_delivery(guard, base_url, sender_id, sender_name, file_name, payload_bytes, None)
+    }
+
+    fn send_v2_delivery(
+        guard: &OfflineGuard,
+        base_url: &str,
+        sender_id: &str,
+        sender_name: &str,
+        file_name: &str,
+        payload_bytes: &[u8],
+        delivery: Option<(&str, bool)>,
+    ) -> Result<(String, String), VitralError> {
         guard.require_online("localsend_v2_send")?;
         let clean_base = base_url.trim().trim_end_matches('/');
         if clean_base.is_empty() {
@@ -1185,7 +1274,7 @@ impl LocalSendTransport {
         let sha256_hex_val = sha256_hex(payload_bytes);
         let file_id = "f1";
         let size = payload_bytes.len();
-        let prep_body = serde_json::json!({
+        let mut prep_body = serde_json::json!({
             "info": {
                 "alias": sender_name,
                 "version": "2.1",
@@ -1204,6 +1293,10 @@ impl LocalSendTransport {
                 }
             }
         });
+        if let Some((id, is_file)) = delivery {
+            prep_body["files"][file_id]["transferId"] = id.into();
+            prep_body["files"][file_id]["isFile"] = is_file.into();
+        }
         let prep_bytes = serde_json::to_vec(&prep_body)
             .map_err(|e| VitralError::Internal(format!("prepare-upload encode failed: {e}")))?;
 
@@ -1212,6 +1305,7 @@ impl LocalSendTransport {
         let prep_text = run_localsend_http(guard, "localsend_v2_prepare_upload", async {
             let request = client
                 .post(prep_url)
+                .timeout(Duration::from_secs(3))
                 .header("Content-Type", "application/json")
                 .body(prep_bytes);
             read_http_metadata(send_localsend_request(request).await?).await
@@ -1245,6 +1339,8 @@ impl LocalSendTransport {
             send_localsend_request(upload).await?;
             Ok(())
         });
+        // Before upload a failed prepare can fall back immediately. After upload
+        // a lost acknowledgement is ambiguous, even if cancellation succeeds.
         if let Err(err) = uploaded {
             if !matches!(err, VitralError::PureOfflineViolation(_)) {
                 let cancel_url = format!(
@@ -1252,7 +1348,7 @@ impl LocalSendTransport {
                     prep_parsed.session_id
                 );
                 let _ = run_localsend_http(guard, "localsend_v2_cancel", async {
-                    send_localsend_request(client.post(cancel_url)).await?;
+                    send_localsend_request(client.post(cancel_url).timeout(Duration::from_secs(2))).await?;
                     Ok(())
                 });
             }
@@ -1319,48 +1415,45 @@ pub fn send_via_relay_with_config(
         (payload_or_path.as_bytes().to_vec(), "note.txt".to_string())
     };
 
-    let target_dev = devices.iter().find(|d| d.device_id == device_id).cloned();
-    let use_lan = target_dev
-        .as_ref()
-        .is_some_and(|d| d.effective_tier() == DeviceTier::Lan && d.localsend_url.is_some());
-
-    let result = if use_lan {
-        let dev = target_dev.as_ref().expect("checked");
-        let base_url = dev.localsend_url.as_deref().expect("checked");
-        let (session_id, sha256) = LocalSendTransport::send_v2(
-            guard,
-            base_url,
-            local_device_id,
-            local_device_name,
-            &file_name,
-            &payload_bytes,
-        )?;
-        RelaySendResult {
-            transfer_id: session_id,
-            device_id: device_id.to_string(),
-            transport: if is_file_path {
-                "localsend_v2_file".to_string()
-            } else {
-                "localsend_v2_text".to_string()
-            },
-            sha256,
-            status: "sent".to_string(),
+    use crate::TransferStatus;
+    let transfer_id = random_id("tx")?;
+    let target = devices.iter_mut().find(|d| d.device_id == device_id);
+    let mut result = None;
+    if let Some(peer) = target.filter(|d| d.effective_tier() == DeviceTier::Lan) {
+        if let Some(url) = &peer.localsend_url {
+            match LocalSendTransport::send_v2_delivery(
+                guard, url, local_device_id, local_device_name, &file_name, &payload_bytes,
+                Some((&transfer_id, is_file_path)),
+            ) {
+                Ok((_, sha256)) => {
+                    result = Some(RelaySendResult {
+                        transfer_id: transfer_id.clone(),
+                        device_id: device_id.into(),
+                        transport: if is_file_path { "localsend_v2_file" } else { "localsend_v2_text" }.into(),
+                        sha256,
+                        status: "received".into(),
+                        transfer_status: TransferStatus::Received,
+                        error: None,
+                    });
+                }
+                Err(error @ VitralError::PureOfflineViolation(_)) => return Err(error),
+                Err(error) => {
+                    peer.lan_online = Some(false);
+                    peer.wan_online = Some(dav_cfg.is_some());
+                    peer.tier = peer.effective_tier();
+                    if dav_cfg.is_none() {
+                        return Err(error);
+                    }
+                }
+            }
         }
+    }
+    let result = if let Some(result) = result {
+        result
     } else if let Some(cfg) = dav_cfg {
-        // Object names must not disclose the destination device.
-        let mut id = [0u8; 16];
-        getrandom::getrandom(&mut id)
-            .map_err(|e| VitralError::Internal(format!("relay CSPRNG: {e}")))?;
-        let transfer_id = format!("tx-{:032x}", u128::from_be_bytes(id));
+        guard.require_online("relay fallback")?;
         upload_koofr_relay(
-            guard,
-            cfg,
-            local_device_id,
-            device_id,
-            &transfer_id,
-            &file_name,
-            is_file_path,
-            &payload_bytes,
+            guard, cfg, local_device_id, device_id, &transfer_id, &file_name, is_file_path, &payload_bytes,
         )?
     } else {
         return Err(VitralError::NotFound(format!(
@@ -1387,6 +1480,7 @@ fn localsend_http_client() -> Result<&'static reqwest::Client, VitralError> {
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
+                .connect_timeout(Duration::from_millis(1500))
                 .timeout(Duration::from_secs(15))
                 .pool_idle_timeout(Duration::from_secs(30))
                 .build()
@@ -1954,6 +2048,36 @@ mod tests {
     }
 
     #[test]
+    fn lan_receipt_wakes_core_and_failed_transfer_does_not_advance_mru() {
+        let root = std::env::temp_dir().join(format!("vitral-auto-lan-{}", std::process::id()));
+        let receiver = VitralCore::init(&serde_json::json!({
+            "device_id":"receiver", "data_dir":root, "assets_dir":"/missing-assets"
+        }).to_string()).unwrap();
+        receiver.ensure_receiver(&mut receiver.sync.lock(), Some(0)).unwrap();
+        let port = receiver.lan_session.lock().as_ref().unwrap().receiver.port();
+        let sender = VitralCore::init(&serde_json::json!({
+            "device_id":"sender", "assets_dir":"/missing-assets",
+            "known_devices":[{"device_id":"receiver","device_name":"peer","tier":"lan",
+                "lan_online":true,"localsend_url":format!("http://127.0.0.1:{port}")}]
+        }).to_string()).unwrap();
+        let since = receiver.sync_event_seq();
+        let sent = sender.relay_send("receiver", "note", false).unwrap();
+        assert_eq!(sent.transfer_status, crate::TransferStatus::Received);
+        assert!(receiver.wait_sync_event(since, 50) > since);
+        let inbox = crate::commands::execute(&receiver, "relay-poll-auto", &serde_json::json!({})).unwrap();
+        assert_eq!(inbox["files"][0]["sha256"], sha256_hex(b"note"));
+        assert_eq!(inbox["files"][0]["protocol_id"], sent.transfer_id);
+        assert_eq!(inbox["files"][0]["is_file"], false);
+        assert_eq!(receiver.relay_list_staged().len(), 1);
+        receiver.stop_discovery();
+        assert!(sender.relay_send("receiver", "note", false).is_err());
+        assert!(sender.relay_send("unknown", "no route", false).is_err());
+        assert_eq!(sender.relay_devices_mru()[0].usage_count, 1);
+        drop(receiver);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn clipboard_push_reaches_known_lan_peer_without_webdav() {
         let key = "shared-clipboard-key";
         let receiver = VitralCore::init(
@@ -1967,7 +2091,9 @@ mod tests {
             &receiver.offline_guard, "receiver", "Receiver", Some(key.into()),
         ).unwrap();
         let url = format!("http://127.0.0.1:{}", session.receiver.port());
+        session.attach_events(&receiver.events);
         *receiver.lan_session.lock() = Some(session);
+        let since = receiver.sync_event_seq();
         let sender = VitralCore::init(
             &serde_json::json!({
                 "device_id": "sender", "sync_key": key,
@@ -1988,15 +2114,10 @@ mod tests {
             timestamp_ms: expected.timestamp_ms,
             ..Default::default()
         });
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while receiver.clipboard_lan_revision() == 0 {
-            assert!(
-                Instant::now() < deadline,
-                "clipboard push never reached the LAN receiver"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(receiver.quick_paste_state().current_copy, Some(expected.clone()));
+        let seq = crate::commands::execute(&receiver, "sync-wait-event",
+            &serde_json::json!({"since_seq":since, "timeout_ms":2000})).unwrap();
+        assert!(seq.as_u64().unwrap() > since);
+        assert_eq!(receiver.poll_clipboard_fast().unwrap().current_copy, Some(expected.clone()));
         assert_eq!(receiver.clipboard_state().ring,[expected]);
     }
 
@@ -2004,6 +2125,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[cfg(feature = "experimental-extensions")]
 mod continuum_tests {
     use super::*;
     use crate::continuum::{ContinuumCapability, ContinuumEvent, ContinuumSessionState, EditorBinding};

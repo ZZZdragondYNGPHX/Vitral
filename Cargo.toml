@@ -2,9 +2,11 @@
 resolver = "2"
 members = [
     "crates/vitral-tokens",
+    "crates/vitral-protocol",
     "crates/vitral-core",
     "crates/vitral-ffi",
     "crates/vitral-jni",
+    "crates/vitral-host-win",
     "crates/vitral-tsf",
     "crates/vitral-cli",
 ]

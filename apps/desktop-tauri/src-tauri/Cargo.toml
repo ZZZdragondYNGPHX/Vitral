@@ -20,7 +20,7 @@ zbus = { version = "5", default-features = false, features = ["blocking-api", "a
 gtk = "0.18"
 
 [target.'cfg(windows)'.dependencies]
-vitral-core = { path = "../../../crates/vitral-core" }
+vitral-host-win = { path = "../../../crates/vitral-host-win" }
 vitral-tokens = { path = "../../../crates/vitral-tokens" }
 windows-sys = { version = "0.61", features = ["Win32_UI_Controls_Dialogs", "Win32_Media_Multimedia"] }
 

@@ -17,6 +17,7 @@
         "rime_ice.schema.yaml",
         "double_pinyin_flypy.schema.yaml",
         "cn_dicts/base.dict.yaml",
+        "cn_dicts/tencent.dict.yaml",
         "en_dicts/en.dict.yaml"
       ]
     },

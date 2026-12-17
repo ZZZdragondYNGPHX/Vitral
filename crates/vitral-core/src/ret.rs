@@ -503,8 +503,8 @@ impl RetentionEngine {
         dictionary_weight: u64,
         leading_weight: u64,
     ) -> bool {
-        const COMMON_WEIGHT: u64 = 5_000;
-        const WEIGHT_RATIO: u64 = 32;
+        const COMMON_WEIGHT: u64 = 100;
+        const WEIGHT_RATIO: u64 = 8;
         leading_weight >= COMMON_WEIGHT
             && dictionary_weight < leading_weight / WEIGHT_RATIO
             && self.frecency.get(word).is_some_and(|&weight| weight > 0.0 && weight <= 1.0)

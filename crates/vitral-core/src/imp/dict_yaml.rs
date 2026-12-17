@@ -158,7 +158,7 @@ pub fn parse_dict_yaml(content: &str) -> Result<ParsedDictYaml, VitralError> {
         }
 
         let syllables = code_str.map(|c| {
-            c.split_whitespace()
+            c.split_whitespace().flat_map(|token| token.split('\''))
                 .map(normalize_syllable)
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()

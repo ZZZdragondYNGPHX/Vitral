@@ -1,7 +1,8 @@
 //! Prewarmed, engine-owned clipboard picker. No history crosses the TSF pipe.
-use crate::{
+use crate::windows_dib;
+use vitral_core::{
     clip::{ClipboardEntry, ClipboardKind},
-    windows_dib, VitralCore,
+    VitralCore,
 };
 use std::{
     collections::{HashSet, VecDeque},
@@ -43,7 +44,7 @@ const CHIP_PAGE: usize = 3;
 const ROW: i32 = 52;
 const CACHE_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const TRANSFORMED_COPY_PREFIX: &str = "vitral-qp:";
-const MAX_IMAGE_BYTES: usize = crate::clip_media::MAX_CLIPBOARD_IMAGE_BYTES;
+const MAX_IMAGE_BYTES: usize = vitral_core::clip_media::MAX_CLIPBOARD_IMAGE_BYTES;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -64,9 +65,8 @@ pub(super) struct ShowRequest {
 impl ShowRequest {
     fn allows_entities(&self, core: &VitralCore) -> bool {
         if self.is_sensitive { return false; }
-        let st = core.input.lock();
-        st.editor_id == self.editor_id && st.editor_epoch == self.editor_epoch
-            && st.privacy(false).can_read_context()
+        let (id, epoch, allowed) = core.editor_context_access();
+        allowed && id == self.editor_id && epoch == self.editor_epoch
     }
 }
 #[derive(Clone)]
@@ -140,10 +140,16 @@ struct PreparedImagePaste {
     data: Vec<(u32, Arc<Vec<u8>>)>,
 }
 
+#[derive(serde::Deserialize)]
+struct EntityChip {
+    label: String,
+    original: String,
+}
+
 enum Completed {
     Entities {
         id: String,
-        chips: Vec<crate::entities::ExtractedEntity>,
+        chips: Vec<EntityChip>,
         generation: u64,
     },
     Ocr {
@@ -301,7 +307,7 @@ fn worker(
                 if epoch.load(Ordering::Acquire) != generation {
                     continue;
                 }
-                let chips = crate::commands::execute(
+                let chips = vitral_core::commands::execute(
                     &core,
                     "clipboard-entities",
                     &serde_json::json!({"text":text, "editor_id":editor_id,"editor_epoch":editor_epoch}),
@@ -630,7 +636,7 @@ struct State {
     selected: usize,
     selected_ids: Vec<String>,
     entity_id: Option<String>,
-    chips: Vec<crate::entities::ExtractedEntity>,
+    chips: Vec<EntityChip>,
     chip_offset: usize,
     preview_ocr: bool,
     offset: usize,
@@ -2267,10 +2273,10 @@ mod tests {
         assert!(!request.allows_entities(&core));
         request.is_sensitive = false;
         assert!(request.allows_entities(&core));
-        core.editor_context(crate::EditorContext { editor_epoch:Some(1), ..Default::default() }).unwrap();
+        core.editor_context(vitral_core::EditorContext { editor_epoch:Some(1), ..Default::default() }).unwrap();
         assert!(!request.allows_entities(&core));
         request.editor_epoch = 1;
-        core.editor_context(crate::EditorContext {editor_id:Some("new".into()),editor_epoch:Some(1),
+        core.editor_context(vitral_core::EditorContext {editor_id:Some("new".into()),editor_epoch:Some(1),
             ..Default::default()}).unwrap();
         assert!(!request.allows_entities(&core));
     }

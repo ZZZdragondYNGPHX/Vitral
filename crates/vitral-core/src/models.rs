@@ -216,15 +216,23 @@ pub fn total_ram_mb() -> u64 {
         / 1024
 }
 #[cfg(windows)]
+struct ModelHost {
+    ram_mb: u64,
+    replace_file: fn(&Path, &Path) -> std::io::Result<()>,
+}
+
+#[cfg(windows)]
+static MODEL_HOST: std::sync::OnceLock<ModelHost> = std::sync::OnceLock::new();
+
+/// Install the process-wide model store services before initializing the engine.
+#[cfg(windows)]
+pub fn install_model_host(ram_mb: u64, replace_file: fn(&Path, &Path) -> std::io::Result<()>) {
+    MODEL_HOST.get_or_init(|| ModelHost { ram_mb, replace_file });
+}
+
+#[cfg(windows)]
 pub fn total_ram_mb() -> u64 {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
-        0
-    } else {
-        m.ullTotalPhys / 1024 / 1024
-    }
+    MODEL_HOST.get().map_or(0, |host| host.ram_mb)
 }
 #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
 pub fn total_ram_mb() -> u64 {
@@ -376,31 +384,11 @@ fn load_state(root: &Path) -> Result<State> {
     }
 }
 fn replace(from: &Path, to: &Path) -> Result<()> {
-    #[cfg(not(windows))]
-    {
-        fs::rename(from, to).map_err(io)
-    }
     #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        };
-        let a: Vec<_> = from.as_os_str().encode_wide().chain(Some(0)).collect();
-        let b: Vec<_> = to.as_os_str().encode_wide().chain(Some(0)).collect();
-        if unsafe {
-            MoveFileExW(
-                a.as_ptr(),
-                b.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        } == 0
-        {
-            Err(io(std::io::Error::last_os_error()))
-        } else {
-            Ok(())
-        }
+    if let Some(host) = MODEL_HOST.get() {
+        return (host.replace_file)(from, to).map_err(io);
     }
+    fs::rename(from, to).map_err(io)
 }
 pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
     fs::create_dir_all(path.parent().unwrap()).map_err(io)?;

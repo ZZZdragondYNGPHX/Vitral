@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 #[cfg(test)]
 use std::fs;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -47,44 +47,76 @@ fn corpus_bloom_hashes(k: u128) -> (u64, u64) {
     (h1, h2)
 }
 
-const DICTIONARIES: [(&str, u64, bool); 5] = [
-    ("8105.dict.yaml", 50, true),
-    ("41448.dict.yaml", 10, false),
-    ("base.dict.yaml", 100, true),
-    ("ext.dict.yaml", 80, true),
-    ("others.dict.yaml", 25, false),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Character,
+    Base,
+    Extended,
+    Other,
+    Coverage,
+}
+
+const DICTIONARIES: [(&str, u64, Source); 7] = [
+    ("8105.dict.yaml", 50, Source::Character),
+    ("41448.dict.yaml", 10, Source::Other),
+    ("base.dict.yaml", 100, Source::Base),
+    ("ext.dict.yaml", 80, Source::Extended),
+    ("others.dict.yaml", 25, Source::Other),
+    ("tencent.dict.yaml", 1, Source::Coverage),
+    ("supplement.dict.yaml", 1, Source::Coverage),
 ];
 
 type CorpusKey = (Option<PathBuf>, Fingerprint);
-static CORPUS_CACHE: OnceLock<Mutex<HashMap<CorpusKey, Arc<RimeDictCorpus>>>> = OnceLock::new();
+struct CachedCorpus {
+    fingerprint: Fingerprint,
+    corpus: Arc<RimeDictCorpus>,
+    bundled: bool,
+}
+static CORPUS_CACHE: OnceLock<Mutex<HashMap<CorpusKey, CachedCorpus>>> = OnceLock::new();
+
+// On Unix an inode replacement or an in-place write changes the identity,
+// even when a package installer preserves file lengths and modification times.
+// This shortcut applies only to a live Arc. Disk caches always require SHA-256.
+#[cfg(unix)]
+fn source_revision(dicts: Option<&Path>) -> Fingerprint {
+    use std::os::unix::fs::MetadataExt;
+    let mut hash = Sha256::new();
+    if let Some(dir) = dicts {
+        for (name, _, _) in DICTIONARIES {
+            match dir.join(name).metadata() {
+                Ok(m) => {
+                    hash.update([1]);
+                    hash.update(m.dev().to_le_bytes());
+                    hash.update(m.ino().to_le_bytes());
+                    hash.update(m.len().to_le_bytes());
+                    hash.update(m.ctime().to_le_bytes());
+                    hash.update(m.ctime_nsec().to_le_bytes());
+                    hash.update(m.mtime().to_le_bytes());
+                    hash.update(m.mtime_nsec().to_le_bytes());
+                }
+                Err(_) => hash.update([0]),
+            }
+        }
+    }
+    hash.finalize().into()
+}
+
+#[cfg(not(unix))]
+use source_fingerprint as source_revision;
 
 fn source_fingerprint(dicts: Option<&Path>) -> Fingerprint {
     let mut hash = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+    hash.update(compact::VERSION.to_le_bytes());
     if let Some(dir) = dicts {
         for (name, _, _) in DICTIONARIES {
-            let path = dir.join(name);
-            let encoded = path.as_os_str().as_encoded_bytes();
-            hash.update((encoded.len() as u64).to_le_bytes());
-            hash.update(encoded);
-            match File::open(&path) {
-                Ok(mut file) => {
-                    let mut len = 0u64;
+            hash.update(name.as_bytes());
+            let mut digest = Sha256::new();
+            let result =
+                File::open(dir.join(name)).and_then(|mut file| io::copy(&mut file, &mut digest));
+            match result {
+                Ok(_) => {
                     hash.update([1]);
-                    loop {
-                        match file.read(&mut buf) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                len += n as u64;
-                                hash.update(&buf[..n]);
-                            }
-                            Err(_) => {
-                                hash.update([2]);
-                                break;
-                            }
-                        }
-                    }
-                    hash.update(len.to_le_bytes());
+                    hash.update(digest.finalize());
                 }
                 Err(_) => hash.update([0]),
             }
@@ -94,6 +126,27 @@ fn source_fingerprint(dicts: Option<&Path>) -> Fingerprint {
 }
 
 impl RimeDictCorpus {
+    /// Compile once on the build host. Paths are deliberately absent from the file.
+    pub fn compile(assets: &Path, output: &Path) -> io::Result<()> {
+        let dicts = assets.join("rime/cn_dicts");
+        let revision = source_revision(Some(&dicts));
+        let fingerprint = source_fingerprint(Some(&dicts));
+        let (builder, complete) = CorpusBuilder::load(Some(&dicts));
+        if !complete || builder.base_end == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing or unreadable Rime dictionaries",
+            ));
+        }
+        let corpus = builder.finish(&fingerprint);
+        if source_revision(Some(&dicts)) != revision {
+            return Err(io::Error::other(
+                "Rime dictionaries changed during compilation",
+            ));
+        }
+        corpus.write_atomic(output)
+    }
+
     pub fn load_or_fallback(assets_dir: Option<&Path>) -> Arc<Self> {
         Self::load_or_fallback_with_cache(assets_dir, None)
     }
@@ -102,14 +155,28 @@ impl RimeDictCorpus {
         assets_dir: Option<&Path>,
         cache_dir: Option<&Path>,
     ) -> Arc<Self> {
+        Self::load_with_policy(assets_dir, cache_dir, cfg!(target_os = "android"))
+    }
+
+    fn load_with_policy(
+        assets_dir: Option<&Path>,
+        cache_dir: Option<&Path>,
+        low_memory: bool,
+    ) -> Arc<Self> {
         let assets = assets_dir.map(|path| path.canonicalize().unwrap_or_else(|_| path.to_owned()));
         let dicts = assets.as_ref().map(|dir| dir.join("rime/cn_dicts"));
+        let has_sources = dicts.as_ref().is_some_and(|dir| {
+            DICTIONARIES
+                .iter()
+                .any(|(name, _, _)| dir.join(name).try_exists().unwrap_or(true))
+        });
+        let cache_dir = cache_dir.filter(|_| has_sources && !low_memory);
         let cache = CORPUS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         let mut guard = cache.lock();
 
         loop {
-            let fingerprint = source_fingerprint(dicts.as_deref());
-            let key = (assets.clone(), fingerprint);
+            let revision = source_revision(dicts.as_deref());
+            let key = (assets.clone(), revision);
             let cache_path = cache_dir
                 .filter(|dir| !dir.as_os_str().is_empty())
                 .zip(dicts.as_ref().filter(|dir| dir.is_dir()))
@@ -117,38 +184,75 @@ impl RimeDictCorpus {
                     let path_hash = Sha256::digest(dicts.as_os_str().as_encoded_bytes());
                     dir.join(format!("rime-corpus-{path_hash:x}.bin"))
                 });
-            if let Some(corpus) = guard.get(&key) {
-                if let Some(path) = &cache_path {
+            if let Some(CachedCorpus {
+                corpus,
+                fingerprint,
+                bundled,
+            }) = guard.get_mut(&key)
+            {
+                if let Some(path) = cache_path.as_ref().filter(|_| !*bundled) {
                     if !File::open(path)
-                        .is_ok_and(|mut file| Self::file_matches_source(&mut file, &fingerprint))
+                        .is_ok_and(|mut file| Self::file_matches_source(&mut file, fingerprint))
+                        && corpus.write_atomic(path).is_ok()
                     {
-                        let _ = corpus.write_atomic(path);
+                        if let Some(mapped) = Self::open(path, Some(fingerprint)) {
+                            *corpus = Arc::new(mapped);
+                        }
                     }
                 }
                 return Arc::clone(corpus);
             }
             // Keep active readers alive through their Arcs while dropping the stale cache entry.
             guard.retain(|(dir, _), _| dir != &assets);
-            let mapped = cache_path
-                .as_ref()
-                .and_then(|path| Self::open(path, &fingerprint));
+            #[cfg(unix)]
+            let fingerprint = source_fingerprint(dicts.as_deref());
+            #[cfg(not(unix))]
+            let fingerprint = revision;
+            let precompiled = assets.as_ref().and_then(|dir| {
+                Self::open(
+                    &dir.join("rime/vitral-corpus.bin"),
+                    has_sources.then_some(&fingerprint),
+                )
+            });
+            let bundled = precompiled.is_some();
+            let mapped = precompiled.or_else(|| {
+                cache_path
+                    .as_ref()
+                    .and_then(|path| Self::open(path, Some(&fingerprint)))
+            });
             let (corpus, complete, needs_write) = match mapped {
                 Some(corpus) => (corpus, true, false),
+                None if low_memory => {
+                    let mut builder = CorpusBuilder::default();
+                    builder.seed_core_fallback();
+                    return Arc::new(builder.finish(&fingerprint));
+                }
                 None => {
                     let (builder, complete) =
                         CorpusBuilder::load(dicts.as_deref().filter(|dir| dir.is_dir()));
                     (builder.finish(&fingerprint), complete, true)
                 }
             };
-            if source_fingerprint(dicts.as_deref()) != fingerprint {
+            if source_revision(dicts.as_deref()) != revision {
                 continue;
             }
-            let corpus = Arc::new(corpus);
+            let mut corpus = Arc::new(corpus);
             if complete {
                 if let Some(path) = cache_path.filter(|_| needs_write) {
-                    let _ = corpus.write_atomic(&path);
+                    if corpus.write_atomic(&path).is_ok() {
+                        if let Some(mapped) = Self::open(&path, Some(&fingerprint)) {
+                            corpus = Arc::new(mapped);
+                        }
+                    }
                 }
-                guard.insert(key, Arc::clone(&corpus));
+                guard.insert(
+                    key,
+                    CachedCorpus {
+                        fingerprint,
+                        bundled,
+                        corpus: Arc::clone(&corpus),
+                    },
+                );
             }
             return corpus;
         }
@@ -173,7 +277,36 @@ struct CorpusBuilder {
     word_ids: HashMap<Box<str>, WordId>,
     words: Vec<WordReading>,
     word_syllables: Vec<SyllableId>,
-    homophones: HashMap<Box<str>, Vec<Weighted<WordId>>>,
+    // Flat records avoid a separate heap allocation per sparse reading.
+    homophones: Vec<(Box<str>, WordId, u64)>,
+    base_end: WordId,
+    idiom_readings: HashSet<(WordId, [SyllableId; 4])>,
+    coverage: CoverageBuilder,
+}
+
+#[derive(Default)]
+struct CoverageBuilder {
+    // Word -> index of its primary reading. No heap string per pronunciation.
+    words: HashMap<Box<str>, u32>,
+    readings: Vec<(u32, u32)>,
+    syllables: Vec<u8>,
+}
+
+impl CoverageBuilder {
+    fn add(&mut self, word: &str, ids: &[SyllableId]) {
+        if !(1..=compact::MAX_COVERAGE_SYLLABLES).contains(&ids.len()) {
+            return;
+        }
+        let primary = *self
+            .words
+            .entry(word.into())
+            .or_insert(as_u32(self.readings.len()));
+        self.readings.push((as_u32(self.syllables.len()), primary));
+        self.syllables.push(ids.len() as u8);
+        for id in ids {
+            self.syllables.extend_from_slice(&id.to_le_bytes());
+        }
+    }
 }
 
 impl CorpusBuilder {
@@ -186,11 +319,9 @@ impl CorpusBuilder {
                     DICTIONARIES
                         .iter()
                         .enumerate()
-                        .find(|&(index, &(name, weight, overrides))| {
+                        .find(|&(index, &(name, weight, source))| {
                             !excluded[index]
-                                && builder
-                                    .parse_file(&dir.join(name), weight, overrides)
-                                    .is_err()
+                                && builder.parse_file(&dir.join(name), weight, source).is_err()
                         });
                 if let Some((index, _)) = failure {
                     // Discard a partially read dictionary just as an invalid UTF-8 file is skipped.
@@ -257,19 +388,59 @@ impl CorpusBuilder {
     }
 
     fn add_homophone(&mut self, reading: &str, word: WordId, weight: u64) {
-        if let Some(list) = self.homophones.get_mut(reading) {
-            list.push((word, weight));
-        } else {
-            self.homophones.insert(reading.into(), vec![(word, weight)]);
+        self.homophones.push((reading.into(), word, weight));
+    }
+
+    // Mixed-radix enumeration starts with the most frequent pronunciation.
+    // Never allocate the Cartesian product of a long polyphonic phrase.
+    fn add_unannotated(&mut self, text: &str) {
+        const MAX_READINGS: usize = 8;
+        // The corpus also serves annotation of phrases longer than the decoder span.
+        const MAX_CHARS: usize = compact::MAX_COVERAGE_SYLLABLES;
+        let mut choices = [[0; MAX_READINGS]; MAX_CHARS];
+        let mut lengths = [0; MAX_CHARS];
+        let mut primary = [0; MAX_CHARS];
+        let mut len = 0;
+        let mut count = 1;
+        for ch in text.chars() {
+            let Some(list) = self.char_readings.get(&ch) else {
+                return;
+            };
+            if len == choices.len() {
+                return;
+            }
+            let floor = list[0].1.div_ceil(20);
+            let n = list
+                .partition_point(|&(_, weight)| weight >= floor)
+                .min(MAX_READINGS);
+            lengths[len] = n;
+            for (target, &(id, _)) in choices[len].iter_mut().zip(&list[..n]) {
+                *target = id;
+            }
+            count = (count * n).min(MAX_READINGS);
+            len += 1;
+        }
+        for mut index in 0..count {
+            for (i, list) in choices[..len].iter().enumerate() {
+                primary[i] = list[index % lengths[i]];
+                index /= lengths[i];
+            }
+            self.coverage.add(text, &primary[..len]);
         }
     }
 
-    fn parse_file(&mut self, path: &Path, default_weight: u64, overrides: bool) -> io::Result<()> {
+    fn parse_file(&mut self, path: &Path, default_weight: u64, source: Source) -> io::Result<()> {
         let file = match File::open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
         };
+        let overrides = matches!(source, Source::Character | Source::Base | Source::Extended);
+        if source == Source::Coverage {
+            for readings in self.char_readings.values_mut() {
+                readings.sort_by_key(|&(_, weight)| Reverse(weight));
+            }
+        }
         let mut reader = BufReader::new(file);
         let mut in_body = false;
         let mut line = String::new();
@@ -294,14 +465,22 @@ impl CorpusBuilder {
             let Some(code) = cols.next().filter(|_| !text.is_empty()) else {
                 continue;
             };
+            if source == Source::Coverage && code.trim().parse::<u64>().is_ok() {
+                self.add_unannotated(text);
+                continue;
+            }
             syllables.clear();
-            for raw in code.split_whitespace() {
+            for raw in code.split([' ', '\'']).filter(|s| !s.trim().is_empty()) {
                 if let Some(id) = self.syllable_id(raw)? {
                     syllables.push(id);
                 }
             }
             let char_count = text.chars().count();
             if syllables.len() != char_count {
+                continue;
+            }
+            if source == Source::Coverage {
+                self.coverage.add(text, &syllables);
                 continue;
             }
             let weight = cols
@@ -325,7 +504,17 @@ impl CorpusBuilder {
                 spaced.push_str(&self.syllables[usize::from(id)]);
             }
             let word = self.add_word(text, &syllables, weight);
+            if char_count == 4
+                && matches!(source, Source::Base | Source::Extended)
+                && is_idiom(text)
+            {
+                self.idiom_readings
+                    .insert((word, syllables.as_slice().try_into().unwrap()));
+            }
             self.add_homophone(&spaced, word, weight);
+        }
+        if source == Source::Base {
+            self.base_end = as_u32(self.words.len());
         }
         Ok(())
     }
@@ -366,7 +555,7 @@ impl CorpusBuilder {
         let mut bloom = vec![0u64; CORPUS_BLOOM_WORDS];
         let mut max_word_chars = 1;
         let mut abbreviations: HashMap<_, Vec<(WordId, &str, u64)>> = HashMap::new();
-        let mut continuations: HashMap<&str, Vec<(&str, u64)>> = HashMap::new();
+        let mut continuation_words = Vec::with_capacity(words.len() + self.coverage.words.len());
         for (word, id) in words {
             let entry = &self.words[id as usize];
             let syllables = &self.word_syllables[entry.start..entry.start + entry.len];
@@ -388,73 +577,206 @@ impl CorpusBuilder {
 
             max_word_chars = max_word_chars.max(entry.len);
             if entry.len <= 5 {
-                let mut chars = ['\0'; 5];
-                for (target, ch) in chars.iter_mut().zip(word.chars()) {
-                    *target = ch;
-                }
-                let key = pack_word_u128(&chars[..entry.len]).unwrap();
-                let (h1, h2) = corpus_bloom_hashes(key);
-                for probe in 0..4u64 {
-                    let bit = h1.wrapping_add(probe.wrapping_mul(h2)) & (CORPUS_BLOOM_BITS - 1);
-                    bloom[(bit >> 6) as usize] |= 1u64 << (bit & 63);
-                }
+                add_bloom(&mut bloom, word, entry.len);
             }
-            if (2..=6).contains(&entry.len) {
-                let initials = initials(
-                    syllables
-                        .iter()
-                        .map(|&id| self.syllables[usize::from(id)].as_ref()),
-                )
-                .unwrap();
-                insert_ranked(
-                    abbreviations.entry(initials).or_default(),
-                    16,
-                    (id, word, entry.weight),
-                    |&(_, text, weight)| (Reverse(weight), text),
-                );
-                for (i, (offset, _)) in word.char_indices().skip(1).take(3).enumerate() {
-                    let (prefix, suffix) = word.split_at(offset);
-                    // Both slices borrow the existing word, including on a new bucket.
-                    let bucket = continuations.entry(prefix).or_default();
-                    insert_ranked(
-                        bucket,
-                        if i == 0 { 24 } else { 10 },
-                        (suffix, entry.weight),
-                        |&(text, weight)| (Reverse(weight), text),
-                    );
-                }
+            if !(2..=6).contains(&entry.len) {
+                continue;
+            }
+            let initials = initials(
+                syllables
+                    .iter()
+                    .map(|&id| self.syllables[usize::from(id)].as_ref()),
+            )
+            .unwrap();
+            insert_ranked(
+                abbreviations.entry(initials).or_default(),
+                16,
+                (id, word, entry.weight),
+                |&(_, text, weight)| (Reverse(weight), text),
+            );
+            continuation_words.push((word, Some(id)));
+        }
+        drop(self.word_syllables);
+        let mut abbreviations: Vec<_> = abbreviations.into_iter().collect();
+        abbreviations.sort_unstable_by_key(|(key, _)| *key);
+        for (initials, words) in abbreviations {
+            let key = writer.string(initials_text(&initials));
+            let start = writer.section(AbbreviationValues).len() / WEIGHTED_VALUE;
+            writer.row(Abbreviations, key, start, words.len());
+            for (word, _, weight) in words {
+                writer.weighted(AbbreviationValues, word_strings[word as usize], weight);
+            }
+        }
+        self.homophones.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        let mut core_ids = HashSet::new();
+        let mut coverage_ids = vec![0; self.coverage.readings.len()];
+        let mut extra: Vec<_> = self.coverage.words.iter().collect();
+        extra.sort_unstable_by_key(|&(word, _)| word);
+        for (word, &primary) in extra {
+            let word = word.as_ref();
+            let start = self.coverage.readings[primary as usize].0;
+            let len = compact::coverage_key(&self.coverage.syllables, start).len() / 2;
+            if let Some(&id) = self.word_ids.get(word) {
+                core_ids.insert(word_strings[id as usize]);
+                coverage_ids[primary as usize] = word_strings[id as usize];
+                continue;
+            }
+            let str_id = writer.string(word);
+            coverage_ids[primary as usize] = str_id;
+            let row = writer.section(CoverageWords);
+            row.extend_from_slice(&str_id.to_le_bytes());
+            row.extend_from_slice(&start.to_le_bytes());
+            max_word_chars = max_word_chars.max(len);
+            if len <= 5 {
+                add_bloom(&mut bloom, word, len);
+            }
+            if (2..=6).contains(&len) {
+                continuation_words.push((word, None));
             }
         }
         for word in bloom {
             writer.section(Bloom).extend_from_slice(&word.to_le_bytes());
         }
 
-        let mut homophones: Vec<_> = self.homophones.iter_mut().collect();
-        homophones.sort_unstable_by_key(|&(reading, _)| reading.as_ref());
+        // Sort once, then emit each prefix when first encountered. Its entire
+        // range is contiguous, so only one bounded suffix bucket is live.
+        continuation_words.sort_unstable_by_key(|&(word, _)| word);
+        let mut suffixes = Vec::with_capacity(24);
+        for (i, &(word, _)) in continuation_words.iter().enumerate() {
+            for (depth, (offset, _)) in word.char_indices().skip(1).take(3).enumerate() {
+                let prefix = &word[..offset];
+                if i > 0
+                    && continuation_words[i - 1].0.len() > offset
+                    && continuation_words[i - 1].0.starts_with(prefix)
+                {
+                    continue;
+                }
+                let established = self.word_ids.contains_key(prefix);
+                suffixes.clear();
+                for &(full, id) in &continuation_words[i..] {
+                    let Some(suffix) = full.strip_prefix(prefix) else {
+                        break;
+                    };
+                    let weight = match id {
+                        Some(id) => self.words[id as usize].weight,
+                        None if established => 1,
+                        None => continue,
+                    };
+                    insert_ranked(
+                        &mut suffixes,
+                        if depth == 0 { 24 } else { 10 },
+                        (suffix, weight),
+                        |&(text, weight)| (Reverse(weight), text),
+                    );
+                }
+                if !suffixes.is_empty() {
+                    let key = writer.string(prefix);
+                    let start = writer.section(ContinuationValues).len() / WEIGHTED_VALUE;
+                    writer.row(Continuations, key, start, suffixes.len());
+                    for &(suffix, weight) in &suffixes {
+                        let id = self.word_ids.get(suffix).map_or_else(
+                            || writer.string(suffix),
+                            |&word| word_strings[word as usize],
+                        );
+                        writer.weighted(ContinuationValues, id, weight);
+                    }
+                }
+            }
+        }
+        drop(continuation_words);
+        // Core entries own overlapping (text, reading) pairs. Other readings
+        // of that same text still belong to the coverage layer.
+        drop(self.coverage.words);
+        let pool = &self.coverage.syllables;
+        let coverage = &mut self.coverage.readings;
+        coverage.sort_unstable_by_key(|&(start, primary)| {
+            (compact::coverage_key(pool, start), primary)
+        });
+        coverage
+            .dedup_by_key(|&mut (start, primary)| (compact::coverage_key(pool, start), primary));
+        for &(start, primary) in coverage.iter() {
+            let id = coverage_ids[primary as usize];
+            if core_ids.contains(&id) {
+                let reading = compact::coverage_key(pool, start)
+                    .chunks_exact(2)
+                    .map(|b| self.syllables[u16::from_le_bytes([b[0], b[1]]) as usize].as_ref())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let first = self
+                    .homophones
+                    .partition_point(|row| row.0.as_ref() < reading.as_str());
+                if self.homophones[first..]
+                    .iter()
+                    .take_while(|row| row.0.as_ref() == reading)
+                    .any(|row| word_strings[row.1 as usize] == id)
+                {
+                    continue;
+                }
+            }
+            let row = writer.section(CoverageReadings);
+            row.extend_from_slice(&start.to_le_bytes());
+            row.extend_from_slice(&id.to_le_bytes());
+        }
+        *writer.section(CoverageSyllables) = self.coverage.syllables;
+        drop(self.coverage.readings);
+        drop(coverage_ids);
+        drop(self.word_ids);
+        drop(self.words);
         let mut initial_readings: HashMap<_, Vec<(u32, &str, u64)>> = HashMap::new();
+        let mut idioms = Vec::new();
         let mut seen = HashSet::with_capacity(120);
-        for (reading, words) in homophones {
+        for words in self.homophones.chunk_by(|a, b| a.0 == b.0) {
+            let (reading, _, top_weight) = &words[0];
             let limit = if reading.contains(' ') { 48 } else { 120 };
-            words.sort_by_key(|&(_, weight)| Reverse(weight));
-            seen.clear();
-            words.retain(|&(word, _)| seen.len() < limit && seen.insert(word));
             let key = writer.string(reading);
             let start = writer.section(ReadingValues).len() / WEIGHTED_VALUE;
-            writer.row(Readings, key, start, words.len());
-            for &(word, weight) in words.iter() {
-                writer.weighted(ReadingValues, word_strings[word as usize], weight);
+            seen.clear();
+            for &(_, word, weight) in words {
+                if seen.insert(word) {
+                    writer.weighted(ReadingValues, word_strings[word as usize], weight);
+                    if seen.len() == limit {
+                        break;
+                    }
+                }
             }
+            writer.row(Readings, key, start, seen.len());
             if let Some(initials) = initials(reading.split(' ')) {
-                let entry = (key, reading.as_ref(), words[0].1);
+                if initials[3] != 0 && initials[4] == 0 {
+                    let mut ids = reading.split(' ').map(|s| self.syllable_ids[s]);
+                    let ids = std::array::from_fn(|_| ids.next().unwrap());
+                    for &(_, word, _) in words {
+                        if self.idiom_readings.contains(&(word, ids)) {
+                            for mask in compact::idiom_keys(ids) {
+                                idioms.push((mask, key, word_strings[word as usize]));
+                            }
+                        }
+                    }
+                }
                 insert_ranked(
                     initial_readings.entry(initials).or_default(),
                     128,
-                    entry,
+                    (key, reading.as_ref(), *top_weight),
                     |&(_, text, weight)| (Reverse(weight), text),
                 );
             }
         }
-
+        idioms.sort_unstable();
+        idioms.dedup();
+        for (mask, reading, word) in idioms {
+            writer
+                .section(Idioms)
+                .extend_from_slice(&mask.to_le_bytes());
+            writer
+                .section(Idioms)
+                .extend_from_slice(&reading.to_le_bytes());
+            writer
+                .section(Idioms)
+                .extend_from_slice(&word.to_le_bytes());
+        }
         let mut initial_readings: Vec<_> = initial_readings.into_iter().collect();
         initial_readings.sort_unstable_by_key(|(key, _)| *key);
         for (initials, readings) in initial_readings {
@@ -468,31 +790,6 @@ impl CorpusBuilder {
             }
         }
 
-        let mut abbreviations: Vec<_> = abbreviations.into_iter().collect();
-        abbreviations.sort_unstable_by_key(|(key, _)| *key);
-        for (initials, words) in abbreviations {
-            let key = writer.string(initials_text(&initials));
-            let start = writer.section(AbbreviationValues).len() / WEIGHTED_VALUE;
-            writer.row(Abbreviations, key, start, words.len());
-            for (word, _, weight) in words {
-                writer.weighted(AbbreviationValues, word_strings[word as usize], weight);
-            }
-        }
-
-        let mut continuations: Vec<_> = continuations.into_iter().collect();
-        continuations.sort_unstable_by_key(|&(prefix, _)| prefix);
-        for (prefix, suffixes) in continuations {
-            let key = writer.string(prefix);
-            let start = writer.section(ContinuationValues).len() / WEIGHTED_VALUE;
-            writer.row(Continuations, key, start, suffixes.len());
-            for (suffix, weight) in suffixes {
-                let id = self.word_ids.get(suffix).map_or_else(
-                    || writer.string(suffix),
-                    |&word| word_strings[word as usize],
-                );
-                writer.weighted(ContinuationValues, id, weight);
-            }
-        }
         (writer, max_word_chars.min(12))
     }
 
@@ -634,6 +931,34 @@ impl CorpusBuilder {
             let word = self.add_word(w, &syllables, freq);
             self.add_homophone(py, word, freq);
         }
+    }
+}
+
+fn is_idiom(word: &str) -> bool {
+    static WORDS: OnceLock<Vec<&str>> = OnceLock::new();
+    // Local supplement missing from chinese-xinhua.
+    word == "食髓知味"
+        || WORDS
+            .get_or_init(|| {
+                include_str!("idioms_4char.txt")
+                    .lines()
+                    .filter(|line| !line.starts_with('#'))
+                    .collect()
+            })
+            .binary_search(&word)
+            .is_ok()
+}
+
+fn add_bloom(bloom: &mut [u64], word: &str, len: usize) {
+    let mut chars = ['\0'; 5];
+    for (target, ch) in chars.iter_mut().zip(word.chars()) {
+        *target = ch;
+    }
+    let key = pack_word_u128(&chars[..len]).unwrap();
+    let (h1, h2) = corpus_bloom_hashes(key);
+    for probe in 0..4u64 {
+        let bit = h1.wrapping_add(probe.wrapping_mul(h2)) & (CORPUS_BLOOM_BITS - 1);
+        bloom[(bit >> 6) as usize] |= 1u64 << (bit & 63);
     }
 }
 
@@ -1227,10 +1552,8 @@ impl PolyphoneAnnotator {
             };
         }
 
-        let norm_untoned: Vec<String> = untoned_hint
-            .iter()
-            .map(|s| normalize_syllable(s))
-            .collect();
+        let norm_untoned: Vec<String> =
+            untoned_hint.iter().map(|s| normalize_syllable(s)).collect();
         let segments = vec![(0usize, chars.len(), norm_untoned.clone())];
         let toned_syls = self.resolve_tones(&chars, &segments, &norm_untoned);
         let xiaohe: String = norm_untoned.iter().map(|s| syllable_to_xiaohe(s)).collect();
@@ -1276,15 +1599,16 @@ impl PolyphoneAnnotator {
                 }
             }
             '长' => {
-                if matches!(prev, Some('成' | '生' | '家' | '校' | '部' | '院' | '市' | '局'))
-                    || matches!(next, Some('大' | '辈'))
+                if matches!(
+                    prev,
+                    Some('成' | '生' | '家' | '校' | '部' | '院' | '市' | '局')
+                ) || matches!(next, Some('大' | '辈'))
                 {
                     return "zhang".to_string();
                 }
             }
-            '乐'
-                if matches!(prev, Some('音' | '奏' | '管' | '民' | '交'))
-                    || matches!(next, Some('器' | '队' | '章' | '曲' | '团')) =>
+            '乐' if matches!(prev, Some('音' | '奏' | '管' | '民' | '交'))
+                || matches!(next, Some('器' | '队' | '章' | '曲' | '团')) =>
             {
                 return "yue".to_string();
             }
@@ -1370,20 +1694,99 @@ impl PolyphoneAnnotator {
             let is_de_complement = prev.is_some()
                 && !matches!(
                     prev,
-                    Some('获' | '取' | '赢' | '博' | '求' | '拾' | '测' | '夺' | '争' | '心' | '自' | '可' | '难')
+                    Some(
+                        '获' | '取'
+                            | '赢'
+                            | '博'
+                            | '求'
+                            | '拾'
+                            | '测'
+                            | '夺'
+                            | '争'
+                            | '心'
+                            | '自'
+                            | '可'
+                            | '难'
+                    )
                 )
                 && matches!(
                     next,
                     Some(
-                        '很' | '太' | '真' | '好' | '坏' | '快' | '慢' | '高' | '低' | '大'
-                            | '小' | '多' | '少' | '早' | '晚' | '远' | '近' | '清' | '明'
-                            | '起' | '住' | '下' | '出' | '来' | '去' | '开' | '稳' | '准'
-                            | '香' | '甜' | '苦' | '累' | '惨' | '棒' | '对' | '错' | '行'
-                            | '着' | '够' | '更' | '越' | '最' | '挺' | '蛮' | '极' | '十'
-                            | '像' | '似' | '不' | '要' | '死' | '完' | '懂' | '见' | '到'
-                            | '了' | '上' | '过' | '掉' | '成' | '漂' | '干' | '整' | '响'
-                            | '亮' | '久' | '深' | '浅' | '重' | '轻' | '紧' | '松' | '痛'
-                            | '顺' | '热' | '冷'
+                        '很' | '太'
+                            | '真'
+                            | '好'
+                            | '坏'
+                            | '快'
+                            | '慢'
+                            | '高'
+                            | '低'
+                            | '大'
+                            | '小'
+                            | '多'
+                            | '少'
+                            | '早'
+                            | '晚'
+                            | '远'
+                            | '近'
+                            | '清'
+                            | '明'
+                            | '起'
+                            | '住'
+                            | '下'
+                            | '出'
+                            | '来'
+                            | '去'
+                            | '开'
+                            | '稳'
+                            | '准'
+                            | '香'
+                            | '甜'
+                            | '苦'
+                            | '累'
+                            | '惨'
+                            | '棒'
+                            | '对'
+                            | '错'
+                            | '行'
+                            | '着'
+                            | '够'
+                            | '更'
+                            | '越'
+                            | '最'
+                            | '挺'
+                            | '蛮'
+                            | '极'
+                            | '十'
+                            | '像'
+                            | '似'
+                            | '不'
+                            | '要'
+                            | '死'
+                            | '完'
+                            | '懂'
+                            | '见'
+                            | '到'
+                            | '了'
+                            | '上'
+                            | '过'
+                            | '掉'
+                            | '成'
+                            | '漂'
+                            | '干'
+                            | '整'
+                            | '响'
+                            | '亮'
+                            | '久'
+                            | '深'
+                            | '浅'
+                            | '重'
+                            | '轻'
+                            | '紧'
+                            | '松'
+                            | '痛'
+                            | '顺'
+                            | '热'
+                            | '冷'
                     )
                 );
 
@@ -1406,10 +1809,32 @@ impl PolyphoneAnnotator {
                     if matches!(
                         next,
                         Some(
-                            '菜' | '肉' | '果' | '瓜' | '片' | '块' | '丝' | '碎' | '开'
-                                | '断' | '除' | '割' | '换' | '线' | '磋' | '花' | '葱'
-                                | '姜' | '蒜' | '蛋' | '鱼' | '鸡' | '鸭' | '牛' | '羊'
-                                | '猪' | '豆'
+                            '菜' | '肉'
+                                | '果'
+                                | '瓜'
+                                | '片'
+                                | '块'
+                                | '丝'
+                                | '碎'
+                                | '开'
+                                | '断'
+                                | '除'
+                                | '割'
+                                | '换'
+                                | '线'
+                                | '磋'
+                                | '花'
+                                | '葱'
+                                | '姜'
+                                | '蒜'
+                                | '蛋'
+                                | '鱼'
+                                | '鸡'
+                                | '鸭'
+                                | '牛'
+                                | '羊'
+                                | '猪'
+                                | '豆'
                         )
                     ) =>
                 {
@@ -1554,7 +1979,7 @@ mod corpus_tests {
         ));
         let owned = RimeDictCorpus::load_or_fallback(Some(&f.assets));
         assert!(!owned.is_mapped());
-        assert!(Arc::ptr_eq(&f.load(), &owned));
+        assert!(f.load().is_mapped());
         f.forget_corpus();
         let mapped = f.load();
         assert!(mapped.is_mapped());
@@ -1604,10 +2029,163 @@ mod corpus_tests {
     }
 
     #[test]
+    fn coverage_readings_are_bounded_and_never_replace_core_weights() {
+        let f = Fixture::new("coverage");
+        f.dict(
+            "8105.dict.yaml",
+            "行\txing\t100\n行\thang\t5\n行\theng\t4\n",
+        );
+        f.dict("41448.dict.yaml", "家\tjia\t1\n");
+        f.dict("base.dict.yaml", "行家\thang jia\t500\n");
+        f.dict("ext.dict.yaml", "行行家\thang hang jia\t100\n");
+        f.dict(
+            "tencent.dict.yaml",
+            "行家\t99999\n行行家\t99999\n行行行行\t100\n",
+        );
+        f.dict(
+            "supplement.dict.yaml",
+            "行家\thang jia\t0\n航嘉\thang'jia\t0\n",
+        );
+        let owned = RimeDictCorpus::load_or_fallback(Some(&f.assets));
+        assert!(f.load().is_mapped());
+        f.forget_corpus();
+        let mapped = f.load();
+        assert!(mapped.is_mapped());
+        for corpus in [owned, mapped] {
+            assert_eq!(
+                corpus.spaced_pinyin_words("hang jia").collect::<Vec<_>>(),
+                [("行家", 500), ("航嘉", 1)]
+            );
+            assert_eq!(
+                corpus.spaced_pinyin_words("xing jia").next(),
+                Some(("行家", 1))
+            );
+            assert_eq!(
+                corpus.word_reading("行家").unwrap().0.collect::<Vec<_>>(),
+                ["hang", "jia"]
+            );
+            assert_eq!(
+                corpus.spaced_pinyin_words("hang hang jia").next(),
+                Some(("行行家", 100))
+            );
+            assert_eq!(corpus.spaced_pinyin_words("heng jia").len(), 0);
+            let count = (0..16)
+                .filter(|mask| {
+                    let reading = (0..4)
+                        .map(|i| if mask & (1 << i) == 0 { "xing" } else { "hang" })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    corpus
+                        .spaced_pinyin_words(&reading)
+                        .any(|(word, _)| word == "行行行行")
+                })
+                .count();
+            assert_eq!(count, 8);
+        }
+    }
+
+    #[test]
+    fn precompiled_corpus_is_portable_and_precedes_the_device_cache() {
+        let host = Fixture::new("build-host");
+        let phone = Fixture::new("phone");
+        for fixture in [&host, &phone] {
+            fixture.dict("base.dict.yaml", "阿坝\ta ba\t1\n");
+            fixture.dict("supplement.dict.yaml", "阿爸\ta ba\t0\n");
+        }
+        let bundle = phone.assets.join("rime/vitral-corpus.bin");
+        RimeDictCorpus::compile(&host.assets, &bundle).unwrap();
+        let original = fs::read(&bundle).unwrap();
+        let mapped = phone.load();
+        assert!(mapped.is_mapped());
+        assert!(Arc::ptr_eq(&mapped, &phone.load()));
+        assert!(!phone.cache.exists());
+        let entries: Vec<_> = mapped
+            .reading_entries("a ba")
+            .map(|e| (e.word, e.weight, e.coverage_only))
+            .collect();
+        assert_eq!(entries, [("阿坝", 1, false), ("阿爸", 1, true)]);
+        phone.dict("base.dict.yaml", "阿坝\ta ba\t2\n");
+        let rebuilt = phone.load();
+        assert!(rebuilt.is_mapped());
+        assert_eq!(rebuilt.word_weight("阿坝"), Some(2));
+        assert_eq!(mapped.word_weight("阿坝"), Some(1));
+        assert!(phone.cache_file().is_file());
+        assert_eq!(fs::read(&bundle).unwrap(), original);
+    }
+
+    #[test]
+    fn bundle_without_yaml_maps_directly_and_indexes_only_core_idioms() {
+        let host = Fixture::new("idiom-host");
+        let phone = Fixture::new("idiom-phone");
+        let positives = [
+            ("食髓知味", "shi sui zhi wei"),
+            ("一心一意", "yi xin yi yi"),
+            ("一举两得", "yi ju liang de"),
+            ("画龙点睛", "hua long dian jing"),
+            ("自相矛盾", "zi xiang mao dun"),
+            ("雪中送炭", "xue zhong song tan"),
+        ];
+        let negatives = [
+            ("一厅一卫", "yi ting yi wei"),
+            ("一式三份", "yi shi san fen"),
+            ("一卡多号", "yi ka duo hao"),
+            ("中国矿大", "zhong guo kuang da"),
+            ("北京大学", "bei jing da xue"),
+            ("我们一起", "wo men yi qi"),
+            ("今天晚上", "jin tian wan shang"),
+        ];
+        let rows = |entries: &[(&str, &str)], weight| {
+            entries
+                .iter()
+                .map(|(word, reading)| format!("{word}\t{reading}\t{weight}\n"))
+                .collect::<String>()
+        };
+        host.dict("base.dict.yaml", &rows(&negatives, 10000));
+        host.dict("ext.dict.yaml", &rows(&positives, 1));
+        host.dict("others.dict.yaml", "一帆风顺\tyi fan feng shun\t9999\n");
+        fs::remove_dir(&phone.dicts).unwrap();
+        RimeDictCorpus::compile(&host.assets, &phone.assets.join("rime/vitral-corpus.bin"))
+            .unwrap();
+        let corpus = phone.load();
+        assert!(corpus.is_mapped());
+        assert!(!phone.cache.exists());
+        for (word, reading) in positives
+            .into_iter()
+            .chain(negatives)
+            .chain([("一帆风顺", "yi fan feng shun")])
+        {
+            assert!(corpus.spaced_pinyin_words(reading).any(|(w, _)| w == word));
+            let mut query: [&str; 4] = reading.split(' ').collect::<Vec<_>>().try_into().unwrap();
+            query[2] = "ru";
+            let mut found = false;
+            corpus.visit_idioms(&query, |r, w, _| found |= r == reading && w == word);
+            assert_eq!(found, positives.contains(&(word, reading)), "{word}");
+        }
+    }
+
+    #[test]
+    fn low_memory_fallback_skips_source_dictionaries_and_disk_cache() {
+        let f = Fixture::new("low-memory");
+        f.dict("base.dict.yaml", "阿坝\ta ba\t500\n");
+        f.dict("tencent.dict.yaml", "阿爸\ta ba\t1\n");
+        let bundle = f.assets.join("rime/vitral-corpus.bin");
+        for corrupt in [false, true] {
+            if corrupt {
+                fs::write(&bundle, b"truncated").unwrap();
+            }
+            let corpus = RimeDictCorpus::load_with_policy(Some(&f.assets), Some(&f.cache), true);
+            assert!(!corpus.is_mapped());
+            assert!(corpus.word_weight("你好").is_some());
+            assert_eq!(corpus.spaced_pinyin_words("a ba").len(), 0);
+            assert!(!f.cache.exists());
+        }
+    }
+
+    #[test]
     fn invalid_disk_cache_is_rebuilt() {
         let f = Fixture::new("invalid");
         f.dict("base.dict.yaml", "重庆\tchong qing\t40\n");
-        assert!(!f.load().is_mapped());
+        assert!(f.load().is_mapped());
         let path = f.cache_file();
         let valid = fs::read(&path).unwrap();
         let fingerprint = source_fingerprint(Some(&f.dicts));
@@ -1624,9 +2202,9 @@ mod corpus_tests {
         for bytes in invalid {
             f.forget_corpus();
             fs::write(&path, bytes).unwrap();
-            assert!(RimeDictCorpus::open(&path, &fingerprint).is_none());
+            assert!(RimeDictCorpus::open(&path, Some(&fingerprint)).is_none());
             let rebuilt = f.load();
-            assert!(!rebuilt.is_mapped());
+            assert!(rebuilt.is_mapped());
             assert_eq!(rebuilt.word_weight("重庆"), Some(40));
             assert_eq!(fs::read(&path).unwrap(), valid);
         }

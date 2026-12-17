@@ -316,6 +316,18 @@ fn read_preferences_with_hash(path: &Path) -> Result<(Value, u64), String> {
     }
 }
 
+fn launch_page(args: impl IntoIterator<Item = impl AsRef<str>>) -> &'static str {
+    let mut page = "input";
+    for arg in args {
+        match arg.as_ref() {
+            "--inbox" => return "inbox",
+            "--clipboard" => page = "library",
+            _ => {}
+        }
+    }
+    page
+}
+
 fn public_settings(mut cfg: Value, token: &str) -> Value {
     if cfg.get("shortcuts").is_none_or(Value::is_null) {
         cfg["shortcuts"] = json!(shortcuts::defaults());
@@ -411,7 +423,7 @@ fn public_settings(mut cfg: Value, token: &str) -> Value {
     }
     cfg["shortcut_defaults"] = json!(shortcuts::defaults());
     cfg["shortcut_actions"] = json!(shortcuts::ShortcutAction::ALL.map(|action| json!({"id":action,"label":action.label()})));
-    cfg["launch_page"] = json!(if std::env::args().any(|a| a == "--clipboard") { "library" } else { "input" });
+    cfg["launch_page"] = json!(launch_page(std::env::args().skip(1)));
     cfg["platform"] = json!(std::env::consts::OS);
     if let Some(fields) = cfg.as_object_mut() {
         fields.remove("linux_english_mode");
@@ -563,6 +575,21 @@ fn effective_engine_config(mut cfg: Value) -> Value {
     cfg
 }
 
+fn prediction_setting(key: &str, value: &Value) -> Result<Value, String> {
+    match key {
+        "prediction_trigger_mode" if matches!(value.as_str(), Some("manual_only" | "auto")) =>
+            Ok(value.clone()),
+        "prediction_shortcut" => {
+            let shortcut = shortcuts::normalize_key(value.as_str().unwrap_or_default())?;
+            if shortcut.is_empty() {
+                return Err("预测快捷键不能为空".into());
+            }
+            Ok(json!(shortcut))
+        }
+        _ => Err("无效的预测触发设置".into()),
+    }
+}
+
 fn configure_payload(cfg: &Value) -> Value {
     let mut payload = effective_engine_config(cfg.clone());
     let has_koofr_pw = payload
@@ -641,6 +668,10 @@ async fn save_settings(
                 continue;
             }
             match key.as_str() {
+                "prediction_trigger_mode" | "prediction_shortcut" => {
+                    fields.insert(key.clone(), prediction_setting(key, value)?);
+                    continue;
+                }
                 "shortcuts" => {
                     let mut bindings: Vec<shortcuts::ShortcutBinding> = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
                     shortcuts::normalize(&mut bindings).map_err(|e| e.to_string())?;
@@ -1451,7 +1482,7 @@ async fn stop_recording(app: tauri::AppHandle) -> Result<Value, String> {
 fn main() {
     #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--engine")) {
-        if vitral_core::windows_host::serve().is_err() {
+        if vitral_host_win::windows_host::serve().is_err() {
             std::process::exit(1);
         }
         return;
@@ -1459,7 +1490,7 @@ fn main() {
     tauri::Builder::default()
         .setup(|app| {
             #[cfg(windows)]
-            let path = vitral_core::windows_host::settings_path()?;
+            let path = vitral_host_win::windows_host::settings_path()?;
             #[cfg(target_os = "linux")]
             let path = app.path().config_dir()?.join("vitral/settings.json");
             app.manage(Microphone::default());
@@ -1505,6 +1536,30 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inbox_launch_page() {
+        assert_eq!(launch_page(["--inbox"]), "inbox");
+        assert_eq!(launch_page(["--clipboard"]), "library");
+        assert_eq!(launch_page(["--other"]), "input");
+    }
+
+    #[test]
+    fn prediction_settings_validate_and_reach_engine() {
+        for mode in ["manual_only", "auto"] {
+            let cfg = json!({
+                "prediction_trigger_mode": prediction_setting("prediction_trigger_mode", &json!(mode)).unwrap(),
+                "prediction_shortcut": prediction_setting("prediction_shortcut", &json!("ctrl + k")).unwrap(),
+            });
+            let payload = configure_payload(&cfg);
+            assert_eq!(payload["prediction_trigger_mode"], mode);
+            assert_eq!(payload["prediction_shortcut"], "Ctrl+K");
+        }
+        for invalid in [json!("manual"), json!(" "), json!(false)] {
+            assert!(prediction_setting("prediction_trigger_mode", &invalid).is_err());
+            assert!(prediction_setting("prediction_shortcut", &invalid).is_err());
+        }
+    }
 
     #[test]
     fn engine_blocks_clipboard_export_image() {

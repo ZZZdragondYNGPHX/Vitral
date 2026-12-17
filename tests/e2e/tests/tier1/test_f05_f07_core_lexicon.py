@@ -38,7 +38,7 @@ def _strip_pinyin_tones(syllable: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# F05: vitral-core Input Engine (librime + rime-ice + Wanxiang + OpenCC) (6 tests)
+# F05: vitral-core Input Engine (PureRustEngine + rime-ice + Wanxiang + OpenCC) (6 tests)
 # ---------------------------------------------------------------------------
 
 

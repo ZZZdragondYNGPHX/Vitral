@@ -31,6 +31,8 @@ pub enum PredictTrigger {
     #[default]
     Live,
     CatchUp,
+    #[serde(rename = "manual")]
+    Manual,
 }
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -44,12 +46,15 @@ pub struct PredictRequest {
     pub is_password: bool,
     #[serde(default)]
     pub no_personalized_learning: bool,
+    #[cfg(feature = "experimental-extensions")]
     #[serde(default, skip_deserializing)]
     pub scoped_terms: Vec<String>,
+    #[cfg(feature = "experimental-extensions")]
     #[serde(skip)]
     pub(crate) sources: Vec<(String, crate::memory::TermSourceRef)>,
 }
 
+#[cfg(feature = "experimental-extensions")]
 impl PredictRequest {
     pub fn with_scoped_memory(
         mut self,
@@ -120,6 +125,7 @@ impl PredictResult {
 struct CacheKey {
     app: String,
     trigger: PredictTrigger,
+    #[cfg(feature = "experimental-extensions")]
     scoped_terms: u64,
     context_before: u64,
     context_after: u64,
@@ -395,18 +401,17 @@ fn memory<'a>(
         .flatten()
         .filter(|(_, score)| score.is_finite() && **score >= 2.)
         .map(|(word, score)| (word.as_str(), 6. + score.ln_1p()));
+    #[cfg(feature = "experimental-extensions")]
     let scoped = request
         .scoped_terms
         .iter()
         .enumerate()
         .map(|(i, word)| (word.as_str(), 14. + 4. / (i + 1) as f64));
     let pinned = ret.pinned_words.iter().map(|word| (word.as_str(), 10.));
-    for (word, weight) in personal_phrases
-        .chain(pinned)
-        .chain(app_phrases)
-        .chain(app_words)
-        .chain(scoped)
-    {
+    let words = personal_phrases.chain(pinned).chain(app_phrases).chain(app_words);
+    #[cfg(feature = "experimental-extensions")]
+    let words = words.chain(scoped);
+    for (word, weight) in words {
         if ret.erased_words.contains(word) || word.len() > 4 * (48 + 16) {
             continue;
         }
@@ -578,17 +583,21 @@ impl PredictEngine {
             return None;
         }
         let mut request = std::mem::take(&mut st.request);
-        let context = context_stem(&request.context_before);
-        // Prefer the source that supplied the longest matching prefix, including word-only accepts.
-        let matched_prefix = |term: &str| {
-            term.char_indices().rev().find_map(|(i,_)| {
-                let (prefix,suffix) = term.split_at(i);
-                (context.ends_with(prefix) && (text.starts_with(suffix) || suffix.starts_with(text))).then_some(i)
-            }).or_else(|| text.contains(term).then_some(0))
-        };
-        let longest = request.sources.iter().filter_map(|(term,_)| matched_prefix(term)).max();
-        request.sources.retain(|(term,_)| longest.is_some() && matched_prefix(term) == longest);
+        #[cfg(feature = "experimental-extensions")]
+        {
+            let context = context_stem(&request.context_before);
+            // Prefer the source that supplied the longest matching prefix, including word-only accepts.
+            let matched_prefix = |term: &str| {
+                term.char_indices().rev().find_map(|(i,_)| {
+                    let (prefix,suffix) = term.split_at(i);
+                    (context.ends_with(prefix) && (text.starts_with(suffix) || suffix.starts_with(text))).then_some(i)
+                }).or_else(|| text.contains(term).then_some(0))
+            };
+            let longest = request.sources.iter().filter_map(|(term,_)| matched_prefix(term)).max();
+            request.sources.retain(|(term,_)| longest.is_some() && matched_prefix(term) == longest);
+        }
         request.context_before = safe_learning_context_tail(&request.context_before);
+        #[cfg(feature = "experimental-extensions")]
         request.scoped_terms.clear();
         let tail = st.context_tail_hash;
         st.dismissed.retain(|entry| entry.context_tail_hash != tail || entry.text != text);
@@ -687,17 +696,21 @@ impl PredictEngine {
             .dismissed
             .iter()
             .filter(|entry| {
-                entry.context_tail_hash == tail
+                request.trigger != PredictTrigger::Manual
+                    && entry.context_tail_hash == tail
                     && entry.count >= 2
                     && now.saturating_sub(entry.last_ms) < DISMISS_COOLDOWN_MS
             })
             .map(|entry| entry.text.clone())
             .collect();
+        #[cfg(feature = "experimental-extensions")]
         let mut terms_hash = DefaultHasher::new();
+        #[cfg(feature = "experimental-extensions")]
         request.scoped_terms.hash(&mut terms_hash);
         let key = CacheKey {
             app: request.app_id.clone(),
             trigger: request.trigger,
+            #[cfg(feature = "experimental-extensions")]
             scoped_terms: terms_hash.finish(),
             context_before: hash(&request.context_before),
             context_after: hash(&request.context_after),
@@ -773,6 +786,7 @@ impl PredictEngine {
         if !request.context_after.is_empty() {
             prompt["context_after"] = serde_json::json!(request.context_after);
         }
+        #[cfg(feature = "experimental-extensions")]
         if !live && !request.scoped_terms.is_empty() {
             prompt["terms"] =
                 serde_json::json!(request.scoped_terms.iter().take(12).collect::<Vec<_>>());
@@ -954,6 +968,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "experimental-extensions")]
     #[test]
     fn scoped_terms_app_phrases_and_rejections_are_isolated() {
         let mut store = crate::memory::ScopedMemoryStore::default();
@@ -1405,6 +1420,32 @@ mod tests {
             "世界"
         );
     }
+    #[test]
+    fn manual_bypasses_dismissal_cooldown_but_respects_privacy() {
+        let engine = PredictEngine::default();
+        let run = |request| engine.request(
+            request, &EngineConfig::default(), &UserProfile::default(), None,
+            &ret(), None, &LocalLlmEngine::default(), None, None,
+        );
+        for _ in 0..2 {
+            assert!(engine.dismiss(run(req()).id, None));
+        }
+        assert_eq!(run(req()).status, "skipped");
+        let manual: PredictRequest = serde_json::from_str(
+            r#"{"trigger":"manual","app_id":"editor","context_before":"你好"}"#,
+        ).unwrap();
+        assert_eq!(manual.trigger, PredictTrigger::Manual);
+        assert_eq!(run(manual.clone()).text, "世界");
+        for blocked in [
+            PredictRequest { is_password: true, ..manual.clone() },
+            PredictRequest { is_composing: true, ..manual.clone() },
+            PredictRequest { no_personalized_learning: true, ..manual.clone() },
+            PredictRequest { context_before: "password=secret".into(), ..manual },
+        ] {
+            assert_eq!(run(blocked).status, "skipped");
+        }
+    }
+
     #[test]
     fn repeated_dismissals_cool_down_only_the_selected_word_and_context() {
         let engine = PredictEngine::default();

@@ -1,5 +1,7 @@
 use crate::sync::base64_decode;
-use crate::{continuum, entities, living, memory, ret::RetentionEngine, InlineOptions, InputState};
+use crate::{InlineOptions, InputState};
+#[cfg(feature = "experimental-extensions")]
+use crate::{continuum, entities, living, memory, ret::RetentionEngine};
 use crate::{
     clip::ClipboardPayload,
     eng::{SwipeDir, MOD_LANG_TOGGLE, MOD_VOICE_HOLD},
@@ -65,18 +67,39 @@ fn voice_target(v: &Value) -> Result<crate::VoiceTarget<'_>> {
     })
 }
 
+fn extension_domain(cmd: &str) -> bool {
+    matches!(cmd, "clipboard-entities" | "voice-edit-command")
+        || matches!(cmd.split_once('-'), Some(("living" | "memory" | "continuum" | "template" | "palette" | "retroactive", _)))
+}
+
+fn command_schema(v: &Value) -> Result<u32> {
+    match v.get("schema_version") {
+        None => Ok(1),
+        Some(version) if version == 1 => Ok(1),
+        Some(version) if version == vitral_protocol::PROTOCOL_VERSION => Ok(vitral_protocol::PROTOCOL_VERSION),
+        _ => Err("unsupported schema_version".into()),
+    }
+}
+
 pub fn execute(core: &VitralCore, cmd: &str, v: &Value) -> Result<Value> {
-    if matches!(cmd, "process-text-char" | "voice-push-rms") && v.get("schema_version").is_some_and(|ver| ver != 1) {
-        return Err("unsupported schema_version".into());
+    if v["is_password"] == true || v["no_personalized_learning"] == true || v["field_kind"] == "password" {
+        match cmd {
+            "predict-request" => return Ok(to_value(core.predict_cancel())?),
+            "quick-paste-state" | "on-ime-open" | "dismiss-quick-paste" | "hide-quick-paste-for-input" =>
+                return Ok(to_value(crate::QuickPasteState::default())?),
+            "on-ime-close" => {
+                core.on_ime_close();
+                return Ok(to_value(crate::QuickPasteState::default())?);
+            }
+            "consume-quick-paste" => return Ok(to_value(crate::QuickPasteConsumeResult::default())?),
+            _ if extension_domain(cmd) || cmd.starts_with("ai-inline")
+                || cmd.starts_with("profile-") || cmd.starts_with("personalization-")
+                || cmd.starts_with("context-") || cmd.starts_with("predict-") || cmd == "commit-receipt" =>
+                return Err("当前输入框禁止读取上下文".into()),
+            _ => {}
+        }
     }
-    if matches!(cmd, "ai-inline" | "ai-inline-start" | "ai-inline-poll"
-        | "palette-query" | "palette-execute" | "clipboard-entities" | "template-render" | "memory-recall"
-        | "living-state" | "commit-receipt" | "retroactive-query" | "retroactive-apply" | "voice-edit-command"
-        | "continuum-session-ticket" | "continuum-commit-ack" | "continuum-open" | "continuum-poll" | "continuum-send" | "continuum-accept-offer"
-        | "continuum-handoff-stage" | "continuum-handoff-take")
-        && (v["is_password"] == true || v["no_personalized_learning"] == true || v["field_kind"] == "password") {
-        return Err("当前输入框禁止读取上下文".into());
-    }
+    let schema = matches!(cmd, "process-text-char" | "voice-push-rms").then(|| command_schema(v)).transpose()?;
     let mut result = match cmd {
         "context-next-hints" => json!({"hints": core.context_next_hints(
             v["context_before"].as_str().unwrap_or(""), v["prediction_text"].as_str(),
@@ -313,14 +336,23 @@ pub fn execute(core: &VitralCore, cmd: &str, v: &Value) -> Result<Value> {
         "poll-services" => to_value(core.poll_services()?)?,
         "sync-now" => to_value(core.sync_now()?)?,
         "clipboard-poll" => to_value(core.poll_clipboard()?)?,
+        "sync-event-seq" => json!(core.sync_event_seq()),
+        "sync-wake" => {
+            core.wake_sync_events();
+            json!({"ok": true})
+        }
+        "sync-wait-event" => json!(core.wait_sync_event(
+            arg(v, "since_seq")?, optional(v, "timeout_ms")?.unwrap_or(1000),
+        )),
+        "clipboard-poll-fast" => to_value(core.poll_clipboard_fast()?)?,
         "clipboard-poll-current" => to_value(core.poll_clipboard_current()?)?,
         "clipboard-lan-revision" => json!(core.clipboard_lan_revision()),
         "hide-quick-paste-for-input" => { core.hide_quick_paste_for_input(); to_value(core.quick_paste_state())? },
         "quick-paste-state" => to_value(core.quick_paste_state())?,
-        "consume-quick-paste" => to_value(core.consume_quick_paste())?,
+        "consume-quick-paste" => to_value(core.consume_quick_paste_if(optional::<String>(v, "expected_id")?.as_deref()))?,
         "on-ime-open" => to_value(core.on_ime_open())?,
         "on-ime-close" => to_value(core.on_ime_close())?,
-        "dismiss-quick-paste" => to_value(core.dismiss_quick_paste())?,
+        "dismiss-quick-paste" => to_value(core.dismiss_quick_paste_if(optional::<String>(v, "expected_id")?.as_deref()))?,
         "clipboard-pin" => {
             let code = v.get("shortcut_code").map(|code| {
                 if code.is_null() { Ok(None) } else { string(v, "shortcut_code").map(Some) }
@@ -329,6 +361,8 @@ pub fn execute(core: &VitralCore, cmd: &str, v: &Value) -> Result<Value> {
         }
         "clipboard-unpin" => to_value(core.clipboard_unpin(string(v, "id")?)?)?,
         "clipboard-clear-unpinned" => to_value(core.clipboard_clear_unpinned())?,
+        "relay-sync-devices" => to_value(core.sync_devices()?)?,
+        "relay-poll-auto" => json!({"files":core.poll_relay_inbox_auto()?}),
         "relay-discover" => to_value(core.discover_devices()?)?,
         "relay-stop-discovery" => {
             core.stop_discovery();
@@ -337,7 +371,9 @@ pub fn execute(core: &VitralCore, cmd: &str, v: &Value) -> Result<Value> {
         "relay-devices-mru" => to_value(core.relay_devices_mru())?,
         "relay-send" => {
             let data = string(v, "path_or_text")?;
-            to_value(core.relay_send(string(v, "device_id")?, data, Path::new(data).is_file())?)?
+            let is_file = v.get("is_file").and_then(Value::as_bool)
+                .unwrap_or_else(|| Path::new(data).is_file());
+            to_value(core.relay_send(string(v, "device_id")?, data, is_file)?)?
         }
         "relay-poll-inbox" => to_value(core.relay_poll_inbox()?)?,
         "relay-cleanup-orphans" => to_value(core.relay_cleanup_orphans()?)?,
@@ -406,13 +442,13 @@ pub fn execute(core: &VitralCore, cmd: &str, v: &Value) -> Result<Value> {
             result
         }
         _ => {
-            if v.get("schema_version").is_some_and(|version| version != 1) { return Err("unsupported schema_version".into()); }
+            let version = command_schema(v)?;
             let mut value = execute_v1(core, cmd, v)?;
-            if let Some(object) = value.as_object_mut() { object.insert("schema_version".into(), json!(1)); }
+            if let Some(object) = value.as_object_mut() { object.insert("schema_version".into(), json!(version)); }
             value
         },
     };
-    if matches!(cmd, "process-text-char" | "voice-push-rms") { result["schema_version"] = json!(1); }
+    if let Some(version) = schema { result["schema_version"] = json!(version); }
     enrich_clipboard_paths(core, &mut result);
     Ok(result)
 }
@@ -434,14 +470,12 @@ fn execute_v1(core: &VitralCore, cmd: &str, v: &Value) -> Result<Value> {
         }
         "apply-clue-chip" => {
             let mut st = core.input.lock();
-            let mut action = st.engine.apply_clue_chip(string(v, "clue")?);
-            st.update_living(&mut action);
+            let action = st.engine.apply_clue_chip(string(v, "clue")?);
+            #[cfg(feature = "experimental-extensions")]
+            let action = st.with_living(action);
             to_value(action)?
         }
-        "commit-receipt" | "living-state" | "retroactive-query" | "retroactive-apply" | "living-insert-hole"
-        | "living-fill-hole" | "living-lock-span" => living_command(core, cmd, v)?,
-        "palette-query" | "palette-execute" | "clipboard-entities" | "template-list" | "template-render"
-        | "template-upsert" | "template-delete" => palette_command(core, cmd, v)?,
+        "commit-receipt" => commit_receipt(core, v)?,
         "predict-accept-word" => {
             let text = string(v, "text")?;
             let unconfirmed = v["unconfirmed"] == true || v["status"] == "DispatchedUnconfirmed";
@@ -463,6 +497,27 @@ fn execute_v1(core: &VitralCore, cmd: &str, v: &Value) -> Result<Value> {
             let voice = target.get(&mut st)?;
             json!({"session_id":voice.session_id,"active":voice.active,"spans":voice.spans,"rms_level":voice.rms_level})
         }
+        "hw-disambiguate-async" => {
+            let started = v["poll"] != true && core.hw_disambiguate_async()?;
+            let st = core.input.lock();
+            st.require_context()?;
+            json!({"started":started,"running":st.hw_refining == Some(st.hw.revision),"revision":st.hw.revision,"result":st.hw.snapshot()?})
+        }
+        "relay-poll-staged" => json!({"files":core.relay_poll_staged()?}),
+        "relay-list-staged" => json!({"files":core.relay_list_staged()}),
+        "relay-discard-staged" => json!({"discarded":core.relay_discard_staged(string(v, "transfer_id")?)?}),
+        "sandbox-eval" => sandbox_eval(core, v)?,
+        _ => extension_command(core, cmd, v)?,
+    })
+}
+
+#[cfg(feature = "experimental-extensions")]
+fn extension_command(core: &VitralCore, cmd: &str, v: &Value) -> Result<Value> {
+    Ok(match cmd {
+        "living-state" | "retroactive-query" | "retroactive-apply" | "living-insert-hole"
+        | "living-fill-hole" | "living-lock-span" => living_command(core, cmd, v)?,
+        "palette-query" | "palette-execute" | "clipboard-entities" | "template-list" | "template-render"
+        | "template-upsert" | "template-delete" => palette_command(core, cmd, v)?,
         "voice-edit-command" => {
             let st = core.input.lock();
             st.require_context()?;
@@ -482,20 +537,40 @@ fn execute_v1(core: &VitralCore, cmd: &str, v: &Value) -> Result<Value> {
                 .unwrap_or_else(|| st.living.render_surface());
             json!({"edit":crate::voice_edit::parse_and_plan_voice_edit(string(v,"command")?, &draft, &locks)})
         }
-        "hw-disambiguate-async" => {
-            let started = v["poll"] != true && core.hw_disambiguate_async()?;
-            let st = core.input.lock();
-            st.require_context()?;
-            json!({"started":started,"running":st.hw_refining == Some(st.hw.revision),"revision":st.hw.revision,"result":st.hw.snapshot()?})
-        }
-        "relay-poll-staged" => json!({"files":core.relay_poll_staged()?}),
-        "relay-list-staged" => json!({"files":core.relay_list_staged()}),
-        "relay-discard-staged" => json!({"discarded":core.relay_discard_staged(string(v, "transfer_id")?)?}),
-        "sandbox-eval" => sandbox_eval(core, v)?,
         _ if cmd.starts_with("memory-") => memory_command(core, cmd, v)?,
         _ if cmd.starts_with("continuum-") => continuum_command(core, cmd, v)?,
         _ => return Err(format!("unknown command {cmd}").into()),
     })
+}
+
+#[cfg(not(feature = "experimental-extensions"))]
+fn extension_command(core: &VitralCore, cmd: &str, v: &Value) -> Result<Value> {
+    if !extension_domain(cmd) {
+        return Err(format!("unknown command {cmd}").into());
+    }
+    let st = core.input.lock();
+    if cmd != "continuum-state" {
+        check_editor(&st, v)?;
+    }
+    let mut result = match cmd {
+        "living-state" => json!({
+            "active":null, "last_committed":null, "surface":"", "composition_id":null,
+            "revision":null, "has_unfilled_holes":false, "editor_epoch":st.editor_epoch
+        }),
+        "memory-state" => json!({
+            "terms":{}, "facts":{}, "app_styles":{}, "active_project":null,
+            "app_project_bindings":{}, "revision":0
+        }),
+        "continuum-state" => json!({
+            "available":false, "device_id":"", "grants":[], "session":null,
+            "active_sessions":[], "capabilities":[]
+        }),
+        "template-list" => json!({"templates":[]}),
+        "clipboard-entities" => json!({"entities":[]}),
+        _ => return Err(crate::error::VitralError::InvalidArgument("扩展模块未启用".into()).into()),
+    };
+    result["extension_enabled"] = json!(false);
+    Ok(result)
 }
 
 fn check_editor(st: &InputState, v: &Value) -> Result<()> {
@@ -508,54 +583,61 @@ fn check_editor(st: &InputState, v: &Value) -> Result<()> {
     Ok(())
 }
 
+fn commit_receipt(core: &VitralCore, v: &Value) -> Result<Value> {
+    let mut st = core.input.lock();
+    check_editor(&st, v)?;
+    #[cfg(feature = "experimental-extensions")]
+    st.living.expire_recent(RetentionEngine::now_epoch_ms());
+    let id = optional::<u64>(v,"commit_id")?;
+    let session = optional::<u64>(v,"session_id")?;
+    let revision = optional::<u64>(v,"composition_revision")?.or(optional(v,"revision")?);
+    let partial = optional::<bool>(v,"is_partial")?;
+    let applied = v["committed"] != false && v["success"] != false && v["status"] == "Applied";
+    if id.is_none() && session.is_none() {
+        return Ok(json!({"accepted":false}));
+    }
+    let index = st.pending_commits.iter().position(|p|
+        p.editor_id == st.editor_id && p.editor_epoch == st.editor_epoch
+        && id.is_none_or(|id| id == p.stamp.commit_id)
+        && revision.is_none_or(|r| r == p.stamp.composition_revision)
+        && partial.is_none_or(|partial| partial == p.stamp.is_partial)
+        && session.is_none_or(|s| p.voice_session == Some(s))
+        && v["text"].as_str().is_none_or(|text| text == p.text)
+    ).ok_or("上屏回执已失效")?;
+    if !applied {
+        if v["committed"] == false || v["success"] == false || matches!(v["status"].as_str(),Some("Rejected"|"Stale")) {
+            let rejected = st.pending_commits.remove(index).expect("matched receipt");
+            if rejected.stamp.is_partial && index == st.pending_commits.len() {
+                st.engine.clear_pending_phrase();
+            }
+        }
+        return Ok(json!({"accepted":false}));
+    }
+    let pending = st.pending_commits.remove(index).expect("matched receipt");
+    let changes = core.apply_commit(&mut st, pending);
+    let dirty = changes.retention;
+    let background = st.engine.config.background_sync;
+    if dirty && background { core.mark_tier1_dirty(&mut core.sync.lock(),true); }
+    drop(st);
+    #[cfg(feature = "experimental-extensions")]
+    if changes.memory { core.persist_memory()?; }
+    if dirty {
+        core.schedule_semantic_context();
+        if !background { core.sync_tier1_best_effort(crate::Tier1Sync::Changed); }
+    }
+    Ok(json!({"accepted":true}))
+}
+
+#[cfg(feature = "experimental-extensions")]
 fn living_command(core: &VitralCore, cmd: &str, v: &Value) -> Result<Value> {
     let mut st = core.input.lock();
-    if cmd == "living-insert-hole" && (!st.privacy(false).can_use_personal_memory()
-        || v["is_password"] == true || v["no_personalized_learning"] == true || v["field_kind"] == "password") {
+    if cmd == "living-insert-hole" && !st.privacy(false).can_use_personal_memory() {
         return Ok(json!({"candidates":[]}));
     }
     check_editor(&st, v)?;
     st.living.expire_recent(RetentionEngine::now_epoch_ms());
     let mut extra = json!({});
     match cmd {
-        "commit-receipt" => {
-            let id = optional::<u64>(v,"commit_id")?;
-            let session = optional::<u64>(v,"session_id")?;
-            let revision = optional::<u64>(v,"composition_revision")?.or(optional(v,"revision")?);
-            let partial = optional::<bool>(v,"is_partial")?;
-            let applied = v["committed"] != false && v["success"] != false && v["status"] == "Applied";
-            if id.is_none() && session.is_none() {
-                return Ok(json!({"accepted":false}));
-            }
-            let index = st.pending_commits.iter().position(|p|
-                p.editor_id == st.editor_id && p.editor_epoch == st.editor_epoch
-                && id.is_none_or(|id| id == p.stamp.commit_id)
-                && revision.is_none_or(|r| r == p.stamp.composition_revision)
-                && partial.is_none_or(|partial| partial == p.stamp.is_partial)
-                && session.is_none_or(|s| p.voice_session == Some(s))
-                && v["text"].as_str().is_none_or(|text| text == p.text)
-            ).ok_or("上屏回执已失效")?;
-            if !applied {
-                if v["committed"] == false || v["success"] == false || matches!(v["status"].as_str(),Some("Rejected"|"Stale")) {
-                    let rejected = st.pending_commits.remove(index).expect("matched receipt");
-                    if rejected.stamp.is_partial && index == st.pending_commits.len() {
-                        st.engine.clear_pending_phrase();
-                    }
-                }
-                return Ok(json!({"accepted":false}));
-            }
-            let pending = st.pending_commits.remove(index).expect("matched receipt");
-            let (memory_changed, dirty) = core.apply_commit(&mut st,pending);
-            let background = st.engine.config.background_sync;
-            if dirty && background { core.mark_tier1_dirty(&mut core.sync.lock(),true); }
-            drop(st);
-            if memory_changed { core.persist_memory()?; }
-            if dirty {
-                core.schedule_semantic_context();
-                if !background { core.sync_tier1_best_effort(crate::Tier1Sync::Changed); }
-            }
-            return Ok(json!({"accepted":true}));
-        }
         "living-state" => {}
         "retroactive-query" => {
             let query = v["query"]
@@ -637,6 +719,7 @@ fn living_command(core: &VitralCore, cmd: &str, v: &Value) -> Result<Value> {
     Ok(extra)
 }
 
+#[cfg(feature = "experimental-extensions")]
 fn palette_command(core: &VitralCore, cmd: &str, v: &Value) -> Result<Value> {
     let mut st = core.input.lock();
     check_editor(&st, v)?;
@@ -746,6 +829,7 @@ fn palette_command(core: &VitralCore, cmd: &str, v: &Value) -> Result<Value> {
     }
 }
 
+#[cfg(feature = "experimental-extensions")]
 fn memory_command(core: &VitralCore, cmd: &str, v: &Value) -> Result<Value> {
     let mut st = core.input.lock();
     check_editor(&st, v)?;
@@ -840,6 +924,7 @@ fn sandbox_eval(core: &VitralCore, v: &Value) -> Result<Value> {
         })
         .to_string(),
     )?;
+    #[cfg(feature = "experimental-extensions")]
     if input.starts_with(['=', '/']) {
         return palette_command(
             &sandbox,
@@ -849,13 +934,15 @@ fn sandbox_eval(core: &VitralCore, v: &Value) -> Result<Value> {
     }
     let mut action = sandbox.candidate_state()?;
     if input.chars().any(crate::ret::is_cjk) && !input.contains(';') {
+        #[cfg(feature = "experimental-extensions")]
         sandbox.input.lock().snapshot_text(input, living::SpanOrigin::Pinyin);
     } else {
         for ch in input.chars() {
             action = sandbox.process_text_char(ch, 0, SwipeDir::None)?;
         }
     }
-    let mut result = if let Some(query) = v["query"].as_str() {
+    #[cfg(feature = "experimental-extensions")]
+    if let Some(query) = v["query"].as_str() {
         let mut result = living_command(&sandbox, "retroactive-query", &json!({"query":query, "clue":v["clue"]}))?;
         if let (Some(id), Some(replacement)) =
             (result["targets"][0]["span_id"].as_u64(), v["replacement"].as_str())
@@ -868,8 +955,10 @@ fn sandbox_eval(core: &VitralCore, v: &Value) -> Result<Value> {
                 }),
             )?;
         }
-        result
-    } else if v["clue"].is_string() {
+        result["segments"] = to_value(crate::eng::segmenter::segment_mixed_input(input))?;
+        return Ok(result);
+    }
+    let mut result = if v["clue"].is_string() {
         execute_v1(&sandbox, "apply-clue-chip", v)?
     } else {
         to_value(action)?
@@ -878,6 +967,7 @@ fn sandbox_eval(core: &VitralCore, v: &Value) -> Result<Value> {
     Ok(result)
 }
 
+#[cfg(feature = "experimental-extensions")]
 fn continuum_command(core: &VitralCore, cmd: &str, v: &Value) -> Result<Value> {
     use continuum::{ContinuumEvent, EditorBinding, PairedDeviceGrant};
     let sid = v["session_id"].as_str().unwrap_or_default();
@@ -1093,6 +1183,85 @@ mod integration_tests {
     }
 
     #[test]
+    fn relay_missing_explicit_file_is_not_text() {
+        let dir = std::env::temp_dir().join(format!("vitral-missing-{}", std::process::id()));
+        let error = execute(&core(), "relay-send", &json!({
+            "device_id": "peer", "path_or_text": dir.join("gone.txt"), "is_file": true
+        })).unwrap_err();
+        assert!(matches!(error.downcast_ref::<crate::VitralError>(), Some(crate::VitralError::NotFound(_))), "{error}");
+    }
+
+    #[test]
+    fn stale_quick_paste_actions_preserve_new_copy() {
+        let core = core();
+        core.on_ime_open();
+        for (id, timestamp_ms) in [("a", 10), ("b", 20)] {
+            core.clipboard_push(ClipboardPayload {
+                id: Some(id.into()), content: id.into(), timestamp_ms,
+                mime_type: "text/plain".into(), source_device: "test".into(), ..Default::default()
+            });
+        }
+        let stale = json!({"expected_id":"a"});
+        let latest = run(&core, "quick-paste-state", json!({}));
+        assert_eq!(latest["quick_paste"]["id"], "b");
+        let result = run(&core, "consume-quick-paste", stale.clone());
+        assert!(result["consumed"].is_null());
+        assert_eq!(result["state"], latest);
+        assert_eq!(run(&core, "dismiss-quick-paste", stale), latest);
+        let result = run(&core, "consume-quick-paste", json!({"expected_id":"b"}));
+        assert_eq!(result["consumed"]["id"], "b");
+        assert!(core.quick_paste_state().quick_paste.is_none());
+    }
+
+    #[test]
+    fn sync_wait_is_bounded_and_wake_interrupts_it() {
+        use std::time::Duration;
+        let core = core();
+        let seq = core.sync_event_seq();
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let waiter = &core;
+            scope.spawn(move || tx.send(waiter.wait_sync_event(seq, 10_000)).unwrap());
+            assert_eq!(rx.recv_timeout(Duration::from_secs(6)).unwrap(), seq);
+        });
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| run(&core, "sync-wait-event", json!({
+                "since_seq": seq, "timeout_ms": u64::MAX
+            })));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!waiter.is_finished());
+            let start = std::time::Instant::now();
+            run(&core, "sync-wake", json!({}));
+            assert_ne!(waiter.join().unwrap(), seq);
+            assert!(start.elapsed() < Duration::from_secs(1));
+        });
+    }
+
+    #[cfg(not(feature = "experimental-extensions"))]
+    #[test]
+    fn disabled_extension_queries_are_empty_and_writes_are_rejected() {
+        let core = core();
+        for (cmd, field, empty) in [
+            ("living-state", "active", Value::Null),
+            ("memory-state", "terms", json!({})),
+            ("continuum-state", "active_sessions", json!([])),
+            ("template-list", "templates", json!([])),
+            ("clipboard-entities", "entities", json!([])),
+        ] {
+            let state = run(&core, cmd, json!({}));
+            assert_eq!(state["extension_enabled"], false);
+            assert_eq!(state.get(field), Some(&empty));
+        }
+        for cmd in ["retroactive-query", "retroactive-apply", "living-insert-hole", "living-fill-hole",
+            "living-lock-span", "palette-query", "palette-execute", "template-render", "template-upsert",
+            "template-delete", "memory-recall", "memory-set-active-project", "continuum-open", "voice-edit-command"] {
+            let err = execute(&core, cmd, &json!({})).unwrap_err();
+            assert!(matches!(err.downcast_ref::<crate::error::VitralError>(),
+                Some(crate::error::VitralError::InvalidArgument(message)) if message == "扩展模块未启用"), "{cmd}: {err}");
+        }
+    }
+
+    #[test]
     fn public_return_learns_casing_and_unicode_never_hits_keysyms() {
         let core = core();
         for ch in "MyWidget".chars() {
@@ -1117,6 +1286,37 @@ mod integration_tests {
             json!({"idx":0,"snapshot_revision":old["snapshot_revision"],"candidate_id":old["candidate_id"]});
         run(&core, "process-key", json!({"keycode":"m"}));
         assert!(execute(&core, "select-candidate-checked", &checked).is_err());
+    }
+
+    #[test]
+    fn private_payload_precedes_dispatch_and_validation() {
+        let core = core();
+        core.clipboard_push(serde_json::from_value(json!({"content":"secret"})).unwrap());
+        for flags in [json!({"is_password":true}), json!({"no_personalized_learning":true}), json!({"field_kind":"password"})] {
+            for cmd in ["memory-record-correction", "memory-recall", "memory-clear", "template-list",
+                "template-upsert", "template-delete", "living-fill-hole", "living-insert-hole",
+                "retroactive-apply", "palette-query", "continuum-state", "clipboard-entities",
+                "voice-edit-command", "ai-inline-start", "commit-receipt", "context-next-hints",
+                "predict-accept", "profile-clear", "personalization-clear"] {
+                assert_eq!(execute(&core, cmd, &flags).unwrap_err().to_string(), "当前输入框禁止读取上下文", "{cmd}");
+            }
+            assert_eq!(run(&core, "predict-request", flags.clone())["status"], "skipped");
+            for cmd in ["quick-paste-state", "on-ime-open", "consume-quick-paste"] {
+                assert!(!run(&core, cmd, flags.clone()).to_string().contains("secret"));
+            }
+        }
+        assert_eq!(core.consume_quick_paste().consumed.unwrap().content, "secret");
+    }
+
+    #[test]
+    fn command_schema_accepts_legacy_and_current_versions() {
+        let core = core();
+        for cmd in ["editor-context", "process-text-char"] {
+            for version in [1, vitral_protocol::PROTOCOL_VERSION] {
+                assert_eq!(run(&core, cmd, json!({"schema_version":version,"keycode":"a","char":"a"}))["schema_version"], version);
+            }
+            assert!(execute(&core, cmd, &json!({"schema_version":99})).is_err());
+        }
     }
 
     #[test]
@@ -1192,6 +1392,7 @@ mod integration_tests {
             .contains_key(&crate::predict::safe_learning_context_tail(&before)));
     }
 
+    #[cfg(feature = "experimental-extensions")]
     #[test]
     fn retroactive_patch_validates_context_and_correction_reaches_all_modalities() {
         let core = core();
@@ -1227,6 +1428,7 @@ mod integration_tests {
         assert!(ai.protected.contains(&"林妍".to_owned()));
     }
 
+    #[cfg(feature = "experimental-extensions")]
     #[test]
     fn palette_and_sandbox_preserve_personal_state() {
         let core = core();
@@ -1268,6 +1470,7 @@ mod integration_tests {
         assert!(core.input.lock().living.last_committed.is_none());
     }
 
+    #[cfg(feature = "experimental-extensions")]
     #[test]
     fn ticket_is_bound_and_poll_cancel_and_ack_are_session_local() {
         let core = core();
@@ -1319,6 +1522,7 @@ mod integration_tests {
         assert!(execute(&core,"continuum-accept-offer",&offer).is_err());
     }
 
+    #[cfg(feature = "experimental-extensions")]
     #[test]
     fn focus_and_offline_revoke_outstanding_offers() {
         let core = core();
@@ -1425,6 +1629,7 @@ mod integration_tests {
         assert!(!st.retention.frecency.contains_key("你你"));
     }
 
+    #[cfg(feature = "experimental-extensions")]
     #[test]
     fn scoped_candidates_and_prediction_only_confirm_the_source() {
         for scope in [json!({"app":"mail"}),json!({"session":"draft"}),json!({"project":"work"})] {
@@ -1460,16 +1665,21 @@ mod integration_tests {
     fn restricted_or_private_holes_and_handwriting_never_recall_or_store_hints() {
         for flags in [json!({"is_password":true}),json!({"no_personalized_learning":true}),json!({})] {
             let core = core();
+            #[cfg(feature = "experimental-extensions")]
             run(&core,"memory-record-correction",json!({"wrong":"林言","correct":"林妍","reading":"lin yan"}));
             run(&core,"editor-context",flags.clone());
             {
                 let mut st = core.input.lock();
                 st.restricted = flags == json!({});
+                #[cfg(feature = "experimental-extensions")]
                 st.refresh_memory();
                 st.engine.model_paths.handwriting = Some("/missing".into());
                 st.retention.pin_word("林妍");
             }
+            #[cfg(feature = "experimental-extensions")]
             assert_eq!(run(&core,"living-insert-hole",json!({}))["candidates"],json!([]));
+            #[cfg(not(feature = "experimental-extensions"))]
+            assert!(execute(&core, "living-insert-hole", &json!({})).is_err());
             let seq = core.input.lock().retention.crdt_seq;
             core.hw_begin(HwMode::PhoneticLookup);
             core.hw_push_stroke(&[crate::StrokePoint{x:0.,y:1.,timestamp_ms:0},
@@ -1490,6 +1700,7 @@ mod integration_tests {
         }
     }
 
+    #[cfg(feature = "experimental-extensions")]
     #[test]
     fn clipboard_palette_and_ai_effects_have_explicit_origins() {
         let core = core();
@@ -1549,6 +1760,7 @@ mod integration_tests {
         assert!(core.input.lock().pending_commits.is_empty());
     }
 
+    #[cfg(feature = "experimental-extensions")]
     #[test]
     fn live_holes_hold_the_sentence_and_shortcuts_keep_preedit() {
         let core = core();
@@ -1598,13 +1810,15 @@ mod integration_tests {
         core.voice_push_pcm(&[0; 4800]).unwrap();
         core.voice_stop().unwrap();
         let mut st = core.input.lock();
+        #[cfg(feature = "experimental-extensions")]
         assert!(st.memory.app_styles().is_empty());
         let session = st.voice.session_id;
-        st.stage_commit("请明天开会", false, Some(session), None, vec![]);
+        st.stage_external_commit("请明天开会", Some(session));
         let args = json!({"source":"voice","session_id":session,"text":"请明天开会","committed":true,"status":"Applied"});
         drop(st);
         run(&core, "commit-receipt", args.clone());
         assert!(execute(&core, "commit-receipt", &args).is_err());
+        #[cfg(feature = "experimental-extensions")]
         assert_eq!(core.input.lock().memory.app_styles()["unknown"].sample_count, 1);
     }
 }

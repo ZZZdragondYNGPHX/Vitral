@@ -415,7 +415,7 @@ impl Editor {
         let state = if state["theme"].is_string() || !self.full_commands.get() {
             state
         } else {
-            saved = vitral_core::windows_host::settings_path()
+            saved = vitral_host_win::windows_host::settings_path()
                 .ok()
                 .and_then(|p| std::fs::read(p).ok())
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok())

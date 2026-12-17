@@ -55,6 +55,7 @@ const dirtyFields = new Set();
 const fieldEditSeq = new Map();
 let firstSettings = true;
 let recordingShortcut = null;
+let refreshingDevices = false;
 let clipboardEntries = [];
 let clipboardCapacity = 50;
 let clipboardLoaded = false;
@@ -320,12 +321,10 @@ function syncScopeControls(scope) {
   if (scope === "relay" || scope === "all") {
     const relayRunning = isScopePending("relay");
     const onlineBlocked = isOnlineBlocked();
-    for (const cmd of ["relay-discover", "relay-poll-staged"]) {
-      const btn = $(`[data-action="${cmd}"]`);
-      if (btn) btn.disabled = relayRunning || onlineBlocked;
+    for (const btn of all("#relay-card button")) {
+      btn.disabled = relayRunning || (onlineBlocked && btn.classList.contains("online")) ||
+        (refreshingDevices && btn.dataset.action === "relay-sync-devices");
     }
-    const refreshStaged = $("#btn-relay-refresh-staged");
-    if (refreshStaged) refreshStaged.disabled = relayRunning;
   }
   if (scope === "continuum" || scope === "all") {
     const contRunning = isScopePending("continuum");
@@ -430,16 +429,16 @@ function syncOfflineUi() {
   }
   const blocked = isOnlineBlocked();
   all(".online").forEach(el => {
+    if (el.closest("#relay-card")) return;
     const scope =
       CLOUD_ACTIONS.has(el.dataset.action)
         ? "sync"
-        : el.dataset.action === "relay-discover" || el.dataset.action === "relay-poll-staged"
-          ? "relay"
-          : el.id?.startsWith("btn-continuum-")
-            ? "continuum"
-            : null;
+        : el.id?.startsWith("btn-continuum-")
+          ? "continuum"
+          : null;
     el.disabled = blocked || (scope ? isScopePending(scope) : false);
   });
+  syncScopeControls("relay");
 }
 
 function preview() {
@@ -452,6 +451,8 @@ function preview() {
       : mode;
   document.documentElement.dataset.theme = resolved;
 
+  $("#prediction-delay-range").closest(".row").hidden =
+    $("[name=prediction_trigger_mode]").value !== "auto";
   const fontPx = Number($("[name=candidate_font_px]").value);
   document.documentElement.style.setProperty("--candidate-font", `${fontPx}px`);
   for (const input of all("input[type=range]")) updateRangeFill(input);
@@ -594,6 +595,11 @@ function apply(settings) {
     firstSettings = false;
     if (settings.launch_page === "library") {
       switchTab("library");
+    } else if (settings.launch_page === "inbox") {
+      switchTab("cloud");
+      const inbox = $("#inbox-wrap");
+      inbox.focus({ preventScroll: true });
+      inbox.scrollIntoView({ block: "center" });
     }
   }
 }
@@ -677,7 +683,8 @@ function switchTab(tabId) {
   }
   if (tabId === "cloud" && invoke) {
     api("sync-status").then(renderSyncHealth).catch(() => {});
-    loadStagedRelayFiles(true);
+    refreshRelayDevices();
+    loadStagedRelayFiles();
     loadContinuumState(true);
   }
   if (tabId === "models") {
@@ -2569,10 +2576,33 @@ function renderUsage(data) {
   }
 }
 
+async function refreshRelayDevices(manual = false) {
+  if (!invoke || refreshingDevices) return;
+  refreshingDevices = true;
+  const button = $('[data-action="relay-sync-devices"]');
+  button.disabled = true;
+  button.textContent = "刷新中…";
+  $("#devices-empty").textContent = "正在读取设备列表…";
+  try {
+    const devices = isOnlineBlocked()
+      ? await api("relay-devices-mru")
+      : await api("relay-sync-devices").catch(() => api("relay-devices-mru"));
+    renderDevices(devices);
+  } catch (error) {
+    if (manual) setNotice(`无法读取设备列表，${error}`, "error");
+    else $("#devices-empty").textContent = "无法读取设备列表，请刷新重试";
+  } finally {
+    refreshingDevices = false;
+    button.textContent = "刷新设备";
+    syncOfflineUi();
+  }
+}
+
 function renderDevices(list) {
   const container = $("#devices");
   container.replaceChildren();
   $("#devices-empty").hidden = list.length > 0;
+  $("#devices-empty").textContent = "暂无已授权设备";
   for (const d of list) {
     const li = document.createElement("li");
     li.className = "device-card";
@@ -2585,7 +2615,9 @@ function renderDevices(list) {
     name.title = name.textContent;
 
     const dot = document.createElement("span");
-    const transport = d.lan_reachable ? "lan" : d.online ? "wan" : "off";
+    const lan = d.lan_online ?? (d.tier === "lan");
+    const wan = d.wan_online ?? (d.tier === "wan");
+    const transport = lan ? "lan" : wan ? "wan" : "off";
     dot.className = `device-dot ${transport}`;
     top.append(name, dot);
 
@@ -2593,10 +2625,10 @@ function renderDevices(list) {
     sub.className = "device-sub";
     sub.textContent =
       transport === "lan"
-        ? "局域网直连 · 极速"
+        ? "同网局域网直连"
         : transport === "wan"
-          ? "跨网中转 · 阅后即焚"
-          : "离线 · 投递待收";
+          ? "云端可投递"
+          : "离线可投递";
 
     const sendBtn = document.createElement("button");
     sendBtn.type = "button";
@@ -2610,8 +2642,19 @@ function renderDevices(list) {
             setNotice("");
             return;
           }
-          const r = await api("relay-send", { device_id: d.device_id, path_or_text: path });
-          setNotice(`已通过 ${r.transport} 发送至 ${name.textContent}`, "ok");
+          try {
+            const result = await api("relay-send", { device_id: d.device_id, path_or_text: path, is_file: true });
+            if (result?.error) throw new Error(result.error);
+            if (result?.transfer_status === "received") {
+              setNotice("对方已接收（局域网直连）", "ok");
+            } else if (result?.transfer_status === "delivered") {
+              setNotice("已投递至云端收件箱，对方上线后自动接收", "ok");
+            } else {
+              throw new Error(result?.message || result?.status || "未收到有效的投递确认");
+            }
+          } catch (error) {
+            setNotice(`发送失败，${error?.message || error}`, "error");
+          }
         },
         { scope: "relay", controls: [sendBtn] }
       );
@@ -2626,8 +2669,9 @@ $("#devices").addEventListener(
   "wheel",
   e => {
     if (e.deltaY !== 0) {
+      const before = e.currentTarget.scrollLeft;
       e.currentTarget.scrollLeft += e.deltaY;
-      e.preventDefault();
+      if (e.currentTarget.scrollLeft !== before) e.preventDefault();
     }
   },
   { passive: false }
@@ -2671,6 +2715,10 @@ all("[data-action]").forEach(b => {
       b.textContent = "清空习惯记忆";
     }
 
+    if (cmd === "relay-sync-devices") {
+      refreshRelayDevices(true);
+      return;
+    }
     if (cmd === "clipboard-state") {
       loadClipboard(false);
       return;
@@ -2734,20 +2782,10 @@ all("[data-action]").forEach(b => {
           setNotice("云端连接正常，已刷新同步状态", "ok");
           return;
         }
-        if (cmd === "relay-discover") renderDevices(data || []);
-        if (cmd === "relay-poll-staged") {
-          const newFiles = Array.isArray(data?.files) ? data.files : [];
-          const listed = await api("relay-list-staged");
-          const allFiles = Array.isArray(listed?.files) ? listed.files : newFiles;
-          if (typeof renderStagedRelayFiles === "function") renderStagedRelayFiles(allFiles);
-          setNotice(
-            newFiles.length
-              ? `新收到并校验 ${newFiles.length} 个安全暂存文件（当前共 ${allFiles.length} 个）`
-              : allFiles.length
-                ? `暂无新文件，本地暂存区有 ${allFiles.length} 个待另存文件`
-                : "收件箱暂无新内容",
-            "ok"
-          );
+        if (cmd === "relay-poll-auto") {
+          await loadStagedRelayFiles(true);
+          const count = data?.files?.length || 0;
+          setNotice(count ? `收到 ${count} 个文件` : "暂无新收件", "ok");
           return;
         }
 
@@ -2783,10 +2821,6 @@ all("[data-action]").forEach(b => {
             await loadClipboardMediaStats();
           }
           setNotice("已清空未置顶剪贴板记录", "ok");
-        } else if (cmd === "relay-discover") {
-          setNotice(data.length ? `已发现 ${data.length} 台设备` : "已开启接收，尚未发现周边设备", "ok");
-        } else if (cmd === "relay-stop-discovery") {
-          setNotice("已关闭局域网接收", "ok");
         } else {
           setNotice("已完成", "ok");
         }
@@ -2799,7 +2833,6 @@ all("[data-action]").forEach(b => {
             : cmd.startsWith("clipboard-")
               ? "clipboard"
               : "settings",
-        allowConcurrent: cmd === "relay-stop-discovery",
       }
     );
   };
@@ -2889,18 +2922,23 @@ function renderSecurityLevel(level) {
   }
 }
 
+let stagedSnapshot = "";
 function renderStagedRelayFiles(files) {
-  const wrap = $("#inbox-wrap");
+  const snapshot = JSON.stringify(files);
+  if (snapshot === stagedSnapshot) return;
+  stagedSnapshot = snapshot;
   const list = $("#inbox");
   const countBadge = $("#staged-count");
-  if (!wrap || !list) return;
-  const items = Array.isArray(files) ? files : [];
+  const focused = list.contains(document.activeElement) ? document.activeElement : null;
+  const focusedId = focused?.closest("li")?.dataset.transferId;
   list.replaceChildren();
-  if (countBadge) countBadge.textContent = String(items.length);
-  wrap.hidden = items.length === 0;
-  for (const file of items) {
+  countBadge.textContent = String(files.length);
+  $("#inbox-empty").hidden = files.length > 0;
+  $("#inbox-empty").textContent = "暂无收到的文件";
+  for (const file of files) {
     const row = document.createElement("li");
     row.className = "staged-file-item";
+    row.dataset.transferId = file.transfer_id;
 
     const info = document.createElement("div");
     info.className = "staged-file-info";
@@ -2953,9 +2991,9 @@ function renderStagedRelayFiles(files) {
     discardBtn.onclick = () =>
       run(
         async () => {
-          await api("relay-discard-staged", { transfer_id: file.transfer_id });
-          const listed = await api("relay-list-staged");
-          renderStagedRelayFiles(listed?.files || []);
+          const result = await api("relay-discard-staged", { transfer_id: file.transfer_id });
+          await loadStagedRelayFiles(true);
+          if (!result?.discarded) throw new Error("文件已不在收件箱中");
           setNotice(`已清理暂存文件「${file.file_name || file.transfer_id}」`, "ok");
         },
         { scope: "relay", controls: [discardBtn], busyText: "正在清理暂存文件…" }
@@ -2964,24 +3002,37 @@ function renderStagedRelayFiles(files) {
     actions.append(saveBtn, discardBtn);
     row.append(info, actions);
     list.append(row);
+    if (focused && focusedId === file.transfer_id) {
+      const button = focused.classList.contains("is-danger") ? discardBtn : saveBtn;
+      button.focus({ preventScroll: true });
+    }
   }
 }
 
-async function loadStagedRelayFiles(silent = true) {
-  if (!invoke) return;
+let stagedRequest = 0;
+let listingStaged = false;
+async function loadStagedRelayFiles(explicit = false) {
+  if (!invoke || (!explicit && (listingStaged || isScopePending("relay")))) return;
+  const request = ++stagedRequest;
+  listingStaged = true;
   try {
     const res = await api("relay-list-staged");
-    renderStagedRelayFiles(res?.files || []);
-    if (!silent) {
-      const n = (res?.files || []).length;
-      setNotice(n ? `暂存区共有 ${n} 个已校验文件` : "暂存区为空", "ok");
-    }
+    if (request !== stagedRequest) return;
+    if (!Array.isArray(res?.files)) throw new Error("无法读取收件箱");
+    renderStagedRelayFiles(res.files);
   } catch (err) {
-    if (!silent) setNotice(String(err), "error");
+    if (explicit) throw err;
+    if (!stagedSnapshot) $("#inbox-empty").textContent = "无法读取收件箱，将自动重试";
+  } finally {
+    if (request === stagedRequest) listingStaged = false;
   }
 }
 
-$("#btn-relay-refresh-staged")?.addEventListener("click", () => loadStagedRelayFiles(false));
+if (invoke) {
+  setInterval(() => {
+    if (!document.hidden && !$("#cloud").hidden) loadStagedRelayFiles();
+  }, 2500);
+}
 
 // ================= LEXICON IMPORT =================
 async function importPaths(paths) {
@@ -3669,6 +3720,21 @@ function checkShortcutConflicts() {
   const rows = all("[data-shortcut]");
   const seen = new Map();
   const errors = [];
+  const predictionKey = $("[name=prediction_shortcut]");
+  const predictionRow = predictionKey.closest(".row");
+  predictionRow.classList.remove("has-conflict");
+  const normalizeKey = value => {
+    const parts = value.toLowerCase().split("+").map(part => part.trim());
+    const base = parts.pop().replace(/^f0([1-9])$/, "f$1");
+    const modifiers = ["ctrl", "alt", "shift"].filter(key =>
+      parts.includes(key) || (key === "ctrl" && parts.includes("control"))
+    );
+    return [...modifiers, base === "return" ? "enter" : base].join("+");
+  };
+  if ($("#prediction-toggle").checked) {
+    const key = normalizeKey(predictionKey.value);
+    seen.set(key, { row: predictionRow, label: "预测输入" });
+  }
   rows.forEach(r => r.classList.remove("has-conflict"));
 
   for (const row of rows) {
@@ -3676,13 +3742,14 @@ function checkShortcutConflicts() {
     const textVal = row.querySelector("[data-binding=text]").value.trim().toLowerCase();
     const label = row.querySelector(".shortcut-title").textContent;
     if (keyVal) {
-      if (seen.has(keyVal)) {
-        const prev = seen.get(keyVal);
+      const key = normalizeKey(keyVal);
+      if (seen.has(key)) {
+        const prev = seen.get(key);
         prev.row.classList.add("has-conflict");
         row.classList.add("has-conflict");
         errors.push(`快捷键 ${keyVal} 同时绑定了「${prev.label}」和「${label}」`);
       } else {
-        seen.set(keyVal, { row, label });
+        seen.set(key, { row, label });
       }
     }
     if (textVal && !/^[a-z]+$/.test(textVal)) {

@@ -14,8 +14,8 @@ source scripts/env.sh
 df -h .
 ./scripts/fetch-assets.sh --verify
 export CARGO_NDK_PLATFORM=29
-export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384"
-cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o apps/android/app/src/main/jniLibs build --locked --release -p vitral-jni
+RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384" \
+  cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o apps/android/app/src/main/jniLibs build --locked --release -p vitral-jni
 cd apps/android
 development_store="${ANDROID_USER_HOME:-$HOME/.android}/debug.keystore"
 tasks=(testDebugUnitTest assembleRelease)

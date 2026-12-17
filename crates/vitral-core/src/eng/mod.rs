@@ -3,17 +3,11 @@ pub(crate) mod english;
 pub mod gram;
 #[cfg(any(feature = "native-onnx", test))]
 mod neural_rerank;
-#[cfg(all(target_os = "linux", feature = "native-rime"))]
-pub mod opencc_ffi;
 pub mod pure_rust;
 pub mod quanpin;
 pub mod segmenter;
 pub mod spatial;
 pub use spatial::{SpatialAlt, TouchKeyHint};
-#[cfg(all(target_os = "linux", feature = "native-rime"))]
-mod phrase_rank;
-#[cfg(all(target_os = "linux", feature = "native-rime"))]
-pub mod rime_ffi;
 
 use crate::clip::ClipboardManager;
 use crate::error::VitralError;
@@ -21,7 +15,10 @@ use crate::hw::ids_exta::IdsIndex;
 use crate::imp::polyphone::default_assets_dir_candidates;
 use crate::imp::xiaohe;
 use crate::imp::ImportedLexiconIndex;
+pub use vitral_protocol::{CandidateKind, PredictionTriggerMode, UtilityItem, UtilityItemKind};
+#[cfg(feature = "experimental-extensions")]
 use crate::living::{CompositionSpan, SpanOrigin};
+#[cfg(feature = "experimental-extensions")]
 use crate::palette::CandidateEffect;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use crate::ret::{expand_time_macro, match_paired_punctuation, RetentionEngine};
@@ -39,9 +36,13 @@ use vitral_tokens::TOKENS;
 pub const MOD_LANG_TOGGLE: u32 = 1 << 30;
 pub const MOD_VOICE_HOLD: u32 = 1 << 29;
 
+const KEY_MINUS: u32 = '-' as u32;
+const KEY_EQUAL: u32 = '=' as u32;
 const KEY_HOME: u32 = 0xff50;
 const KEY_LEFT: u32 = 0xff51;
 const KEY_RIGHT: u32 = 0xff53;
+const KEY_PAGE_UP: u32 = 0xff55;
+const KEY_PAGE_DOWN: u32 = 0xff56;
 const KEY_END: u32 = 0xff57;
 const KEY_DELETE: u32 = 0xffff;
 const FILTER_MARKER: char = '`';
@@ -101,6 +102,14 @@ fn clamp_cursor(text: &str, cursor: usize) -> usize {
         cursor -= 1;
     }
     cursor
+}
+
+pub(super) fn is_text_key(keycode: u32) -> bool {
+    match keycode {
+        0xff1b => false, // X11 Escape shares a code point with the fullwidth semicolon.
+        0xfe00..=0xffff => char::from_u32(keycode).and_then(map_zh_punctuation).is_some(),
+        _ => char::from_u32(keycode).is_some_and(|ch| !ch.is_control()),
+    }
 }
 
 fn map_zh_punctuation(ch: char) -> Option<&'static str> {
@@ -201,6 +210,10 @@ pub(super) enum TypoCorrectionLevel {
 pub struct EngineConfig {
     #[serde(default = "default_enabled")]
     pub prediction_enabled: bool,
+    #[serde(default)]
+    pub prediction_trigger_mode: PredictionTriggerMode,
+    #[serde(default = "default_prediction_shortcut")]
+    pub prediction_shortcut: String,
     #[serde(default = "default_enabled")]
     pub prediction_skip_dev_apps: bool,
     #[serde(default = "default_prediction_delay")]
@@ -406,6 +419,7 @@ impl std::fmt::Debug for EngineConfig {
     }
 }
 
+fn default_prediction_shortcut() -> String { "Ctrl+Alt+Space".into() }
 fn default_prediction_delay() -> u64 { 380 }
 
 fn default_voice_cleanup_mode() -> String {
@@ -467,6 +481,8 @@ impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             prediction_enabled: true,
+            prediction_trigger_mode: PredictionTriggerMode::default(),
+            prediction_shortcut: default_prediction_shortcut(),
             prediction_skip_dev_apps: default_enabled(),
             prediction_delay_ms: default_prediction_delay(),
             profile_distill_enabled: true,
@@ -542,6 +558,9 @@ pub struct PreeditState {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CandidateItem {
+    #[serde(default)]
+    pub kind: CandidateKind,
+    #[cfg(feature = "experimental-extensions")]
     #[serde(skip)]
     pub(crate) scoped_sources: Vec<crate::memory::TermSourceRef>,
     pub index: usize,
@@ -550,9 +569,8 @@ pub struct CandidateItem {
     pub pinned: bool,
     pub is_clipboard_shortcut: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quick_paste_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function_action: Option<crate::shortcuts::ShortcutAction>,
+    #[cfg(feature = "experimental-extensions")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect: Option<CandidateEffect>,
     #[serde(default)]
@@ -567,15 +585,20 @@ impl CandidateItem {
     fn stamp(&mut self, revision: u64, schema: SchemaKind, code: &str, consumed: usize, canonical: &str) {
         self.snapshot_revision = revision;
         let mut hash = DefaultHasher::new();
-        (schema.as_str(), code, consumed, canonical, &self.text, &self.effect,
-            &self.function_action, &self.quick_paste_id, &self.shortcut_code).hash(&mut hash);
+        (schema.as_str(), code, consumed, canonical, &self.text, self.kind,
+            &self.function_action, &self.shortcut_code).hash(&mut hash);
+        #[cfg(feature = "experimental-extensions")]
+        self.effect.hash(&mut hash);
         // JSON clients use IEEE-754 numbers for ids.
         self.candidate_id = (hash.finish() & ((1 << 53) - 1)).max(1);
     }
 
     pub fn is_committable_text(&self) -> bool {
-        self.function_action.is_none()
-            && self.effect.as_ref().is_none_or(CandidateEffect::is_committable_text)
+        #[cfg(feature = "experimental-extensions")]
+        if self.effect.as_ref().is_some_and(|effect| !effect.is_committable_text()) {
+            return false;
+        }
+        self.function_action.is_none() && self.kind != CandidateKind::FunctionAction
     }
 }
 
@@ -615,8 +638,11 @@ pub struct InputAction {
     pub clue_chips: Vec<clues::ClueChip>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_clue: Option<String>,
+    #[cfg(feature = "experimental-extensions")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub living_spans: Vec<CompositionSpan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub utility_items: Vec<UtilityItem>,
     pub candidates: Vec<CandidateItem>,
     pub page: PageInfo,
     pub paired_punctuation: Option<String>,
@@ -655,13 +681,8 @@ enum CandidateOrigin {
         is_clipboard: bool,
         imported: bool,
     },
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
-    Rime {
-        features: [f64; 9],
-        canonical: String,
-        rime_page_idx: usize,
-    },
     PureRust {
+        #[cfg(feature = "experimental-extensions")]
         segments: Vec<String>,
         consumed_len: usize,
         lm_score: f64,
@@ -680,8 +701,6 @@ impl CandidateOrigin {
             Self::Components { features, .. }
             | Self::Overlay { features, .. }
             | Self::PureRust { features, .. } => features,
-            #[cfg(all(target_os = "linux", feature = "native-rime"))]
-            Self::Rime { features, .. } => features,
         }
     }
 
@@ -690,8 +709,6 @@ impl CandidateOrigin {
             Self::Components { features, .. }
             | Self::Overlay { features, .. }
             | Self::PureRust { features, .. } => *features = value,
-            #[cfg(all(target_os = "linux", feature = "native-rime"))]
-            Self::Rime { features, .. } => *features = value,
         }
     }
 
@@ -700,8 +717,6 @@ impl CandidateOrigin {
             CandidateOrigin::Components { canonical, .. }
             | CandidateOrigin::Overlay { canonical, .. }
             | CandidateOrigin::PureRust { canonical, .. } => canonical,
-            #[cfg(all(target_os = "linux", feature = "native-rime"))]
-            CandidateOrigin::Rime { canonical, .. } => canonical,
         }
     }
 
@@ -716,6 +731,7 @@ impl CandidateOrigin {
 impl DecodedCandidate {
     fn into_portable_pair(self) -> (CandidateItem, CandidateOrigin) {
         let origin = CandidateOrigin::PureRust {
+            #[cfg(feature = "experimental-extensions")]
             segments: self.segments,
             consumed_len: self.consumed_len,
             lm_score: self.lm_score,
@@ -730,6 +746,7 @@ impl DecodedCandidate {
     }
 }
 
+#[cfg(feature = "experimental-extensions")]
 fn decoded_spans(
     raw: &str, text: &str, syllables: Vec<String>, segments: Vec<String>,
 ) -> Vec<CompositionSpan> {
@@ -748,8 +765,6 @@ struct UndoCommit {
     text: String,
     previous_char: Option<char>,
     touch_hints: Vec<TouchKeyHint>,
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
-    native: bool,
 }
 
 struct PendingUndoRegret {
@@ -764,6 +779,7 @@ pub(crate) struct CommitLearning {
     phrase: Option<(String, String)>,
     casing: Option<String>,
     undo: Option<UndoCommit>,
+    #[cfg(feature = "experimental-extensions")]
     pub sources: Vec<crate::memory::TermSourceRef>,
 }
 
@@ -816,25 +832,18 @@ pub struct EngineState {
     pending_phrase_selections: usize,
     pub cursor_utf8: usize,
     pub current_candidates: Vec<CandidateItem>,
+    // Keep the decode order fixed across pages, even if context expires or scores arrive.
+    ranked_candidates: Vec<(CandidateItem, CandidateOrigin)>,
     snapshot_revision: u64,
     clue_chips: Vec<clues::ClueChip>,
     clue_source: Vec<(CandidateItem, CandidateOrigin)>,
+    #[cfg(feature = "experimental-extensions")]
     living_spans: Vec<CompositionSpan>,
     upgrade_suggestion: Option<CandidateItem>,
     pub current_page: PageInfo,
     pub pure_rust: PureRustEngine,
     pub(crate) lookup_hints: Vec<crate::hw::Mode1Candidate>,
     candidate_origins: Vec<CandidateOrigin>,
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
-    rime_first_page: Vec<(CandidateItem, CandidateOrigin)>,
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
-    rime_overlay_page: usize,
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
-    rime_first_has_next: bool,
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
-    rime_session_id: Option<rime_ffi::RimeSessionId>,
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
-    rime_input_start: Option<usize>,
 }
 
 impl std::fmt::Debug for EngineState {
@@ -848,31 +857,8 @@ impl std::fmt::Debug for EngineState {
     }
 }
 
-#[cfg(all(target_os = "linux", feature = "native-rime"))]
-impl Drop for EngineState {
-    fn drop(&mut self) {
-        if let Some(sid) = self.rime_session_id.take() {
-            if let Some(ref assets_dir) = self.resolved_assets_dir {
-                let _ = rime_ffi::with_runtime(
-                    assets_dir,
-                    &self.config.cache_dir,
-                    &self.config.data_dir,
-                    |rt| {
-                        rt.destroy_session(sid);
-                        Ok(())
-                    },
-                );
-            }
-        }
-    }
-}
-
 impl EngineState {
     pub fn new(mut config: EngineConfig) -> Self {
-        #[cfg(all(target_os = "linux", feature = "native-rime"))]
-        {
-            rime_ffi::probe_linked();
-        }
         if config.data_dir.trim().is_empty() {
             if let Some(ref sd) = config.state_dir {
                 if !sd.trim().is_empty() {
@@ -932,9 +918,11 @@ impl EngineState {
             pending_phrase_selections: 0,
             cursor_utf8: 0,
             current_candidates: Vec::new(),
+            ranked_candidates: Vec::new(),
             snapshot_revision: 0,
             clue_chips: Vec::new(),
             clue_source: Vec::new(),
+            #[cfg(feature = "experimental-extensions")]
             living_spans: Vec::new(),
             upgrade_suggestion: None,
             current_page: PageInfo {
@@ -946,16 +934,6 @@ impl EngineState {
             pure_rust,
             lookup_hints: Vec::new(),
             candidate_origins: Vec::new(),
-            #[cfg(all(target_os = "linux", feature = "native-rime"))]
-            rime_first_page: Vec::new(),
-            #[cfg(all(target_os = "linux", feature = "native-rime"))]
-            rime_overlay_page: 0,
-            #[cfg(all(target_os = "linux", feature = "native-rime"))]
-            rime_first_has_next: false,
-            #[cfg(all(target_os = "linux", feature = "native-rime"))]
-            rime_session_id: None,
-            #[cfg(all(target_os = "linux", feature = "native-rime"))]
-            rime_input_start: None,
         };
         engine.current_page.page_size = engine.candidate_page_size();
         engine
@@ -976,19 +954,24 @@ impl EngineState {
         if self.raw_input.is_empty() && self.composing.is_empty() {
             self.clue_chips.clear();
             self.clue_source.clear();
-            let (pairs, _) = self.build_overlay_candidates(clipboard, imported, retention, false);
-            self.set_current_candidates(pairs.into_iter().filter(|(c, _)| c.quick_paste_id.is_some()).collect());
-            return Ok(self.empty_action(None));
+            self.set_current_candidates(Vec::new());
+            let mut action = self.empty_action(None);
+            if self.config.platform == "android" && !self.is_active_privacy_app() {
+                if let Some(clip) = clipboard.visible_quick_paste() {
+                    action.utility_items.push(UtilityItem {
+                        id: clip.id.clone(),
+                        kind: UtilityItemKind::QuickPaste,
+                        label: "快捷粘贴".into(),
+                        text: clip.content.clone(),
+                        dismissible: true,
+                        action: None,
+                    });
+                }
+            }
+            return Ok(action);
         }
         if self.is_passthrough_active() {
             return Ok(self.build_passthrough_action(imported, retention));
-        }
-        #[cfg(all(target_os = "linux", feature = "native-rime"))]
-        if let (Some(sid), Some(assets), Some(_)) = (
-            self.rime_session_id, self.resolved_assets_dir.clone(), self.rime_input_start,
-        ) {
-            let snap = rime_ffi::with_runtime(&assets, &self.config.cache_dir, &self.config.data_dir, |rt| rt.snapshot(sid))?;
-            return Ok(self.apply_rime_snapshot(snap, false, false, clipboard, imported, retention));
         }
         self.process_key_pure_rust(0, clipboard, imported, retention)
     }
@@ -1002,6 +985,7 @@ impl EngineState {
         self.pure_rust.editor_after = after.chars().take(4).collect();
     }
 
+    #[cfg(feature = "experimental-extensions")]
     pub(crate) fn set_scoped_memory_boosts(&mut self, mut boosts: Vec<(String, String, f64, crate::memory::TermSourceRef)>) {
         self.invalidate_neural_rerank();
         if self.is_active_privacy_app() {
@@ -1011,6 +995,7 @@ impl EngineState {
             *reading = reading.split([' ', '\'']).map(xiaohe::normalize_syllable).collect();
             !text.is_empty() && !reading.is_empty() && boost.is_finite() && *boost > 0.0
         });
+        self.ranked_candidates.clear();
         self.pure_rust.scoped_memory = boosts;
     }
 
@@ -1272,6 +1257,7 @@ impl EngineState {
         imported: &ImportedLexiconIndex,
         retention: &mut RetentionEngine,
     ) {
+        #[cfg(feature = "experimental-extensions")]
         if let Some(learning) = &mut self.deferred {
             learning.sources.clone_from(&self.current_candidates[selected_index].scoped_sources);
         }
@@ -1378,7 +1364,8 @@ impl EngineState {
         self.neural_rerank_cache.store(&task.pool, task.missing, scores);
         if task.snapshot_revision == self.snapshot_revision {
             self.upgrade_suggestion = task.pool.upgrade_index(&self.neural_rerank_cache)
-                .and_then(|index| self.current_candidates.get(index)).cloned();
+                .and_then(|index| self.current_candidates.iter()
+                    .filter(|item| item.kind != CandidateKind::IdiomSuggestion).nth(index)).cloned();
         }
     }
 
@@ -1476,7 +1463,6 @@ impl EngineState {
             .rposition(|(item, origin)| {
                 item.pinned
                     || item.is_clipboard_shortcut
-                    || item.quick_paste_id.is_some()
                     || !item.is_committable_text()
                     || matches!(
                         origin,
@@ -1612,15 +1598,15 @@ impl EngineState {
         self.clear_pending_phrase();
         self.pure_rust.confirmed_prefix.clear();
         self.pure_rust.confirming_initials = false;
-        #[cfg(all(target_os = "linux", feature = "native-rime"))]
-        self.clear_native_composition();
         self.composing.clear();
+        self.ranked_candidates.clear();
         self.raw_input.clear();
         self.raw_touch_hints.clear();
         self.raw_cursor = 0;
         self.cursor_utf8 = 0;
         self.clue_chips.clear();
         self.clue_source.clear();
+        #[cfg(feature = "experimental-extensions")]
         self.living_spans.clear();
         self.current_candidates.clear();
         self.candidate_origins.clear();
@@ -1629,26 +1615,6 @@ impl EngineState {
         self.current_page.has_prev = false;
         self.current_page.has_next = false;
         self.pure_rust.page_index = 0;
-    }
-
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
-    fn clear_native_composition(&mut self) {
-        self.rime_first_page.clear();
-        self.rime_overlay_page = 0;
-        self.rime_first_has_next = false;
-        self.rime_input_start = None;
-        if let (Some(sid), Some(ref assets_dir)) = (self.rime_session_id, &self.resolved_assets_dir)
-        {
-            let _ = rime_ffi::with_runtime(
-                assets_dir,
-                &self.config.cache_dir,
-                &self.config.data_dir,
-                |rt| {
-                    rt.clear_composition(sid);
-                    Ok(())
-                },
-            );
-        }
     }
 
     pub(crate) fn is_active_privacy_app(&self) -> bool {
@@ -1675,9 +1641,12 @@ impl EngineState {
         let private = self.is_active_privacy_app();
         let privacy_changed = was_private != private || (private && app_changed);
         if app_changed || privacy_changed {
+            self.ranked_candidates.clear();
+            #[cfg(feature = "experimental-extensions")]
             if !self.pure_rust.scoped_memory.is_empty() {
                 self.clear_composition_state();
             }
+            #[cfg(feature = "experimental-extensions")]
             self.pure_rust.scoped_memory.clear();
             self.reset_commit_context();
             self.last_committed_char = None;
@@ -1726,63 +1695,23 @@ impl EngineState {
         self.schema = schema;
         self.undo_commit = None;
         self.clear_composition_state();
-        #[cfg(all(target_os = "linux", feature = "native-rime"))]
-        if let (Some(sid), Some(ref assets_dir)) = (self.rime_session_id, &self.resolved_assets_dir)
-        {
-            let _ = rime_ffi::with_runtime(
-                assets_dir,
-                &self.config.cache_dir,
-                &self.config.data_dir,
-                |rt| rt.select_schema(sid, schema),
-            );
-        }
     }
 
-    pub(crate) fn set_syllable_split(&mut self, enabled: bool) -> Result<(), VitralError> {
+    pub(crate) fn set_syllable_split(&mut self, enabled: bool) {
         if self.config.syllable_split == enabled {
-            return Ok(());
-        }
-        #[cfg(all(target_os = "linux", feature = "native-rime"))]
-        if self.schema == SchemaKind::RimeIce && !self.is_active_privacy_app() {
-            if let Some(assets) = self
-                .resolved_assets_dir
-                .clone()
-                .filter(|p| p.join("rime").is_dir())
-            {
-                let sid = self.ensure_rime_session(&assets)?;
-                let restore = !enabled && !self.raw_input.is_empty() && !self.is_passthrough_active()
-                    && self.candidate_filter().is_none();
-                rime_ffi::with_runtime(
-                    &assets,
-                    &self.config.cache_dir,
-                    &self.config.data_dir,
-                    |rt| {
-                        rt.clear_composition(sid);
-                        // Restore native input before switching back, without committing or learning.
-                        if restore {
-                            for ch in self.raw_input.chars() {
-                                rt.process_key(sid, ch as u32, 0)?;
-                            }
-                            rt.set_caret_pos(sid, self.raw_cursor)?;
-                        }
-                        Ok(())
-                    },
-                )?;
-                self.rime_input_start = restore.then_some(0);
-            }
-            self.rime_first_page.clear();
-            self.rime_overlay_page = 0;
+            return;
         }
         self.invalidate_neural_rerank();
         self.config.syllable_split = enabled;
+        self.ranked_candidates.clear();
         self.pure_rust.syllable_split = enabled;
         self.pure_rust.page_index = 0;
         self.current_page.page_index = 0;
-        Ok(())
     }
 
     pub fn set_opencc_mode(&mut self, mode: OpenCcMode) {
         if self.opencc_mode != mode {
+            self.ranked_candidates.clear();
             self.invalidate_neural_rerank();
         }
         self.opencc_mode = mode;
@@ -1811,15 +1740,6 @@ impl EngineState {
         #[cfg(feature = "native-onnx")]
         self.clear_neural_rerank_cache();
         self.refresh_semantic_context();
-        #[cfg(all(target_os = "linux", feature = "native-rime"))]
-        { self.rime_session_id = None; rime_ffi::clear_runtime(); }
-
-        #[cfg(all(target_os = "linux", feature = "native-rime"))]
-        if let Some(root) = self.resolved_assets_dir.clone().filter(|root| {
-            !self.is_active_privacy_app() && root.join("rime").is_dir()
-        }) {
-            let _ = self.ensure_rime_session(&root)?;
-        }
 
         Ok(ReloadReport {
             reloaded: true,
@@ -1829,36 +1749,7 @@ impl EngineState {
     }
 
     pub fn convert_opencc(&self, text: &str) -> String {
-        if self.opencc_mode == OpenCcMode::Simplified || text.is_empty() {
-            return text.to_string();
-        }
-        #[cfg(all(target_os = "linux", feature = "native-rime"))]
-        if let Some(ref assets_dir) = self.resolved_assets_dir {
-            let opencc_dir = assets_dir.join("opencc");
-            if opencc_dir.is_dir() {
-                if let Ok(converted) = opencc_ffi::convert_text(&opencc_dir, self.opencc_mode, text)
-                {
-                    return converted;
-                }
-            }
-        }
         pure_rust_opencc(self.opencc_mode, text)
-    }
-
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
-    fn ensure_rime_session(&mut self, assets_dir: &Path) -> Result<rime_ffi::RimeSessionId, VitralError> {
-        if let Some(sid) = self.rime_session_id {
-            return Ok(sid);
-        }
-        let schema = self.schema;
-        let sid = rime_ffi::with_runtime(
-            assets_dir,
-            &self.config.cache_dir,
-            &self.config.data_dir,
-            |rt| rt.create_session(schema),
-        )?;
-        self.rime_session_id = Some(sid);
-        Ok(sid)
     }
 
     /// Text from an editor or IME has Unicode scalar values, never X11 keysyms.
@@ -1917,12 +1808,29 @@ impl EngineState {
     ) -> Result<InputAction, VitralError> {
         self.invalidate_neural_rerank();
         let hint = hint.for_key(u8::try_from(keycode).unwrap_or_default().to_ascii_lowercase());
-        // Fcitx uses X11 keysyms; normalize editing keys before interpreting
-        // printable text. In particular, 0xff08 is BackSpace, not Unicode '（'.
+        if modifiers & MOD_LANG_TOGGLE != 0 {
+            self.toggle_lang_mode();
+            return Ok(self.empty_action(None));
+        }
+        // Classify X11 keysyms before any Unicode interpretation. Literal fullwidth
+        // characters arrive via process_text_char, including U+FF55 and U+FF56.
         let keycode = match keycode {
             0xff08 => 0x08,
             0xff0d => 0x0d,
             0xff1b => 0x1b,
+            KEY_HOME | KEY_LEFT | KEY_RIGHT | KEY_END | KEY_DELETE => keycode,
+            KEY_PAGE_UP | KEY_PAGE_DOWN | KEY_MINUS | KEY_EQUAL if modifiers != 0 => {
+                return Ok(self.empty_action(None));
+            }
+            KEY_PAGE_UP | KEY_PAGE_DOWN => {
+                return self.process_key_pure_rust(keycode, clipboard, imported, retention);
+            }
+            // The key API also accepts mapped punctuation in unassigned X11 slots
+            // (e.g. U+FF0C). Escape above takes precedence over U+FF1B.
+            0 | 8 | 13 | 27 => keycode,
+            _ if !is_text_key(keycode) => {
+                return Ok(self.empty_action(None));
+            }
             _ => keycode,
         };
         if modifiers == 0 && swipe_dir == SwipeDir::None && self.lang_mode == LangMode::Zh {
@@ -1934,8 +1842,6 @@ impl EngineState {
                     && self.current_candidates.iter().any(|item| item.is_committable_text()
                         && item.text.chars().all(crate::ret::is_cjk)) =>
                 {
-                    #[cfg(all(target_os = "linux", feature = "native-rime"))]
-                    self.clear_native_composition();
                     self.insert_raw_char(';', TouchKeyHint::default());
                     self.pure_rust.page_index = 0;
                     return self.process_key_pure_rust(0, clipboard, imported, retention);
@@ -1952,10 +1858,6 @@ impl EngineState {
                     }
                 }
                 0x60 if can_filter() && self.candidate_filter().is_none() => {
-                    #[cfg(all(target_os = "linux", feature = "native-rime"))]
-                    if self.rime_input_start.is_some() {
-                        self.clear_native_composition();
-                    }
                     self.append_filter_key(FILTER_MARKER);
                     return self.process_key_pure_rust(0, clipboard, imported, retention);
                 }
@@ -1989,16 +1891,6 @@ impl EngineState {
         }
         if keycode == 0x20 && self.raw_input.is_empty() && self.composing.is_empty() {
             self.last_committed_char = None;
-        }
-        if !is_cursor_key && char::from_u32(keycode).is_some_and(|c| {
-            !c.is_control() && !c.is_ascii_alphanumeric() && c != '\'' && !crate::ret::is_cjk(c)
-        }) && (keycode != 0x20 || self.raw_input.is_empty())
-        {
-            self.reset_commit_context();
-        }
-        if modifiers & MOD_LANG_TOGGLE != 0 {
-            self.toggle_lang_mode();
-            return Ok(self.empty_action(None));
         }
         if is_cursor_key && self.raw_input.is_empty() && self.composing.is_empty() {
             self.undo_commit = None;
@@ -2061,69 +1953,6 @@ impl EngineState {
             return Ok(act);
         }
 
-        if let Some(ch) = char::from_u32(keycode) {
-            if let Some(mark) = map_zh_punctuation(ch) {
-                return self.commit_punctuation(mark, false, clipboard, imported, retention);
-            }
-            if matches!(ch, '-' | '=') {
-                let paging = !self.raw_input.is_empty() && !self.current_candidates.is_empty()
-                    && if ch == '-' { self.current_page.has_prev } else { self.current_page.has_next };
-                if !paging {
-                    return self.commit_punctuation(&ch.to_string(), false, clipboard, imported, retention);
-                }
-                #[cfg(all(target_os = "linux", feature = "native-rime"))]
-                if self.rime_input_start.is_some() {
-                    if let Some(assets) = self.resolved_assets_dir.clone() {
-                        return self.process_key_native_rime(&assets, if ch == '-' { 0xff55 } else { 0xff56 },
-                            modifiers, clipboard, imported, retention);
-                    }
-                }
-            }
-        }
-
-        // Xiaohe requires an apostrophe because uu is the code for shu.
-        if self.raw_input.is_empty() && self.schema == SchemaKind::RimeIce && keycode == 'u' as u32 {
-            return self.process_key_pure_rust_with_touch(keycode, hint, clipboard, imported, retention);
-        }
-        #[cfg(all(target_os = "linux", feature = "native-rime"))]
-        if self.schema == SchemaKind::DoublePinyinFlypy && self.rime_input_start == Some(0)
-            && self.raw_input == "u" && keycode == '\'' as u32
-        {
-            self.clear_composition_state();
-            self.insert_raw_char('u', TouchKeyHint::default());
-            return self.process_key_pure_rust_with_touch(keycode, hint, clipboard, imported, retention);
-        }
-
-        if self.config.syllable_split && self.schema == SchemaKind::RimeIce {
-            return self.process_key_pure_rust_with_touch(keycode, hint, clipboard, imported, retention);
-        }
-
-        #[cfg(all(target_os = "linux", feature = "native-rime"))]
-        if !self.is_active_privacy_app() && self.pure_rust.scoped_memory.is_empty()
-            && self.pure_rust.editor_before.is_empty() && self.pure_rust.editor_after.is_empty()
-        {
-            if let Some(assets_dir) = self.resolved_assets_dir.clone() {
-                if !hint.is_empty() && self.rime_input_start.is_some() {
-                    self.clear_native_composition();
-                } else if hint.is_empty()
-                    && assets_dir.join("rime").is_dir()
-                    && (self.rime_input_start.is_some()
-                        || (self.raw_input.is_empty()
-                            && !(self.schema == SchemaKind::DoublePinyinFlypy
-                                && self.config.fuzzy_pinyin)))
-                {
-                    return self.process_key_native_rime(
-                        &assets_dir,
-                        keycode,
-                        modifiers,
-                        clipboard,
-                        imported,
-                        retention,
-                    );
-                }
-            }
-        }
-
         self.process_key_pure_rust_with_touch(keycode, hint, clipboard, imported, retention)
     }
 
@@ -2134,9 +1963,10 @@ impl EngineState {
         retention: &mut RetentionEngine,
     ) -> Option<InputAction> {
         let (index, item) = self.current_candidates.iter().enumerate().find(|(index, item)| {
-            item.is_committable_text() && item.quick_paste_id.is_none()
+            item.is_committable_text()
                 && !item.is_clipboard_shortcut && !self.is_clipboard_candidate(*index)
         })?;
+        #[cfg(feature = "experimental-extensions")]
         if let Some(learning) = &mut self.deferred {
             learning.sources.clone_from(&item.scoped_sources);
         }
@@ -2152,8 +1982,7 @@ impl EngineState {
         let displayed_text = displayed.to_string();
         let same_character = self.convert_opencc(&original) == displayed_text;
         let canonical = if same_character { original } else { displayed_text };
-        let mut committed = self.confirmed_non_ascii_prefix();
-        committed.push(displayed);
+        let committed = displayed.to_string();
         let now_ms = RetentionEngine::now_epoch_ms();
         if self.config.adaptive_learning {
             let reading = if same_character {
@@ -2243,28 +2072,6 @@ impl EngineState {
         imported: &ImportedLexiconIndex,
         retention: &mut RetentionEngine,
     ) -> Result<InputAction, VitralError> {
-        #[cfg(all(target_os = "linux", feature = "native-rime"))]
-        if undo.native && !self.is_active_privacy_app() {
-            if let (Some(sid), Some(assets)) = (self.rime_session_id, &self.resolved_assets_dir) {
-                let snapshot = rime_ffi::with_runtime(
-                    assets, &self.config.cache_dir, &self.config.data_dir, |rt| {
-                        rt.clear_composition(sid);
-                        for ch in code.chars() {
-                            rt.process_key(sid, ch as u32, 0)?;
-                        }
-                        rt.snapshot(sid)
-                    },
-                );
-                if let Ok(snapshot) = snapshot {
-                    if snapshot.commit_text.is_none() && snapshot.raw_input == code {
-                        return Ok(self.apply_rime_snapshot(
-                            snapshot, false, false, clipboard, imported, retention,
-                        ));
-                    }
-                }
-                self.clear_composition_state();
-            }
-        }
         self.set_raw_input(code);
         let len = self.raw_touch_hints.len().min(undo.touch_hints.len());
         self.raw_touch_hints[..len].copy_from_slice(&undo.touch_hints[..len]);
@@ -2272,34 +2079,10 @@ impl EngineState {
         self.process_key_pure_rust(0, clipboard, imported, retention)
     }
 
-    pub fn set_preedit_cursor(
-        &mut self,
-        cursor_utf8: usize,
-        clipboard: &ClipboardManager,
-        imported: &ImportedLexiconIndex,
-        retention: &mut RetentionEngine,
-    ) -> Result<InputAction, VitralError> {
-        let cursor = clamp_cursor(&self.composing, cursor_utf8);
-        if cursor == self.cursor_utf8 {
-            return Ok(self.empty_action(None));
-        }
-        #[cfg(all(target_os = "linux", feature = "native-rime"))]
-        if let (Some(sid), Some(assets), Some(start)) = (
-            self.rime_session_id, &self.resolved_assets_dir, self.rime_input_start,
-        ) {
-            let target = start + self.raw_cursor_for_rime_preedit(cursor);
-            let snap = rime_ffi::with_runtime(
-                assets, &self.config.cache_dir, &self.config.data_dir,
-                |rt| rt.set_caret_pos(sid, target),
-            )?;
-            return Ok(self.apply_rime_snapshot(snap, false, false, clipboard, imported, retention));
-        }
-        #[cfg(not(all(target_os = "linux", feature = "native-rime")))]
-        let _ = (clipboard, imported, retention);
-        let prefix_len = self.preedit_prefix_len();
-        self.raw_cursor = clamp_cursor(&self.raw_input, cursor.saturating_sub(prefix_len));
-        self.cursor_utf8 = prefix_len + self.raw_cursor;
-        Ok(self.empty_action(None))
+    pub fn set_preedit_cursor(&mut self, cursor_utf8: usize) -> InputAction {
+        self.raw_cursor = clamp_cursor(&self.raw_input, cursor_utf8);
+        self.cursor_utf8 = self.raw_cursor;
+        self.empty_action(None)
     }
 
     fn move_raw_cursor(&mut self, keycode: u32) -> bool {
@@ -2311,18 +2094,15 @@ impl EngineState {
             KEY_END => self.raw_input.len(),
             _ => return false,
         };
-        self.cursor_utf8 = self.preedit_prefix_len() + self.raw_cursor;
+        self.cursor_utf8 = self.raw_cursor;
         true
-    }
-
-    fn preedit_prefix_len(&self) -> usize {
-        self.composing.strip_suffix(&self.raw_input).map_or(0, str::len)
     }
 
     fn previous_raw_boundary(&self) -> usize {
         self.raw_input[..self.raw_cursor].char_indices().next_back().map_or(0, |(index, _)| index)
     }
 
+    #[cfg(feature = "experimental-extensions")]
     pub fn current_living_spans(&self) -> Vec<CompositionSpan> {
         if self.raw_input.is_empty() {
             return Vec::new();
@@ -2331,7 +2111,7 @@ impl EngineState {
             self.living_spans.clone()
         } else {
             let Some((index, item)) = self.current_candidates.iter().enumerate().find(|(_, item)| {
-                item.is_committable_text() && !item.is_clipboard_shortcut && item.quick_paste_id.is_none()
+                item.is_committable_text() && !item.is_clipboard_shortcut
             }) else { return Vec::new() };
             let code = self.candidate_code_at(index);
             let segments = match self.candidate_origins.get(index) {
@@ -2373,6 +2153,7 @@ impl EngineState {
 
     pub(crate) fn set_raw_input(&mut self, raw_input: String) {
         self.invalidate_neural_rerank();
+        self.ranked_candidates.clear();
         self.raw_input = raw_input;
         self.raw_cursor = clamp_cursor(&self.raw_input, self.raw_cursor);
         self.raw_touch_hints.clear();
@@ -2493,10 +2274,6 @@ impl EngineState {
     fn insert_token_char(
         &mut self, ch: char, imported: &ImportedLexiconIndex, retention: &RetentionEngine,
     ) -> InputAction {
-        #[cfg(all(target_os = "linux", feature = "native-rime"))]
-        if self.rime_input_start.is_some() {
-            self.clear_native_composition();
-        }
         self.insert_raw_char(ch, TouchKeyHint::default());
         self.build_passthrough_action(imported, retention)
     }
@@ -2507,18 +2284,19 @@ impl EngineState {
         self.clue_source.clear();
         self.clue_chips.clear();
         self.pure_rust.page_index = 0;
-        let (items, spans) = self.pure_rust.segmented_candidates(
+        let segmented = self.pure_rust.segmented_candidates(
             &self.raw_input, self.opencc_mode, Some(imported), Some(retention),
         );
-        let pairs = items.into_iter().map(|candidate| {
+        let pairs = segmented.items.into_iter().map(|candidate| {
             let text = candidate.item.text.clone();
             (candidate.item, CandidateOrigin::Overlay {
                 features: [0.0; 9], canonical: text.clone(), commit_text: text,
                 is_clipboard: true, imported: false,
             })
         }).collect();
-        self.living_spans = spans;
-        self.show_portable_page(pairs)
+        #[cfg(feature = "experimental-extensions")]
+        { self.living_spans = segmented.spans; }
+        self.show_candidate_page(pairs)
     }
 
     fn commit_punctuation(
@@ -2529,25 +2307,12 @@ impl EngineState {
             .position(CandidateItem::is_committable_text)).flatten();
         let clipboard_commit = selected.is_some_and(|i| self.is_clipboard_shortcut_candidate(i));
         let mut text = if let Some(index) = selected {
-            let selected = self.select_candidate_on_backend(index, clipboard, imported, retention)?;
-            // Rime holds confirmed text inside preedit until the remaining syllables
-            // are selected. Detach just that prefix before inserting punctuation.
-            #[cfg(all(target_os = "linux", feature = "native-rime"))]
-            let selected = if selected.is_none() && self.rime_input_start.is_some() {
-                let prefix = self.confirmed_non_ascii_prefix();
-                self.clear_native_composition();
-                self.composing.clear();
-                self.pure_rust.confirmed_prefix.clear();
-                self.process_key_pure_rust(0, clipboard, imported, retention)?;
-                Some(prefix)
-            } else {
-                selected
-            };
+            let selected = self.select_candidate_text(index, clipboard, imported, retention)?;
             self.clear_pending_phrase();
             self.pure_rust.confirmed_prefix.clear();
             selected.unwrap_or_default()
         } else {
-            let raw = if self.current_candidates.is_empty() { self.raw_commit_text() } else { String::new() };
+            let raw = if self.current_candidates.is_empty() { self.raw_input.clone() } else { String::new() };
             self.settle_undo_regret(None, retention);
             self.clear_composition_state();
             raw
@@ -2599,6 +2364,7 @@ impl EngineState {
                     return Ok(Some(self.empty_action(None)));
                 }
                 if !self.is_passthrough_active() {
+                    #[cfg(feature = "experimental-extensions")]
                     self.living_spans.clear();
                     return self.process_key_pure_rust(0, clipboard, imported, retention).map(Some);
                 }
@@ -2658,668 +2424,6 @@ impl EngineState {
         Ok(None)
     }
 
-    fn confirmed_non_ascii_prefix(&self) -> String {
-        self.composing
-            .chars()
-            .take_while(|c| !c.is_ascii())
-            .collect()
-    }
-
-    pub(crate) fn raw_commit_text(&self) -> String {
-        let mut text = if self.is_passthrough_active() {
-            String::new()
-        } else {
-            self.confirmed_non_ascii_prefix()
-        };
-        text.push_str(&self.raw_input);
-        text
-    }
-
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
-    fn rime_cursor_in_raw_prefix(&self, raw: &str, mut display: &str, target: usize) -> usize {
-        // Work back from Rime's caret. Spaces may be added for display and
-        // each expanded Xiaohe syllable may correspond to just two raw bytes.
-        let mut end = raw.len();
-        while target < display.len() {
-            let remaining = &raw[..end];
-            if display.ends_with([' ', '\'']) {
-                if remaining.ends_with([' ', '\'']) {
-                    end -= 1;
-                }
-                display = &display[..display.len() - 1];
-                continue;
-            }
-
-            let start = display.rfind([' ', '\'']).map_or(0, |index| index + 1);
-            let syllable = &display[start..];
-            let mut width = syllable.len();
-            if self.schema == SchemaKind::DoublePinyinFlypy {
-                let code = crate::imp::xiaohe::syllable_to_xiaohe(syllable);
-                if !code.is_empty() && remaining.ends_with(&code) {
-                    width = code.len();
-                }
-            }
-            let raw_start = clamp_cursor(raw, end.saturating_sub(width));
-            if target >= start {
-                return clamp_cursor(raw, raw_start + (target - start).min((end - raw_start).saturating_sub(1)));
-            }
-            end = raw_start;
-            display = &display[..start];
-        }
-        end
-    }
-
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
-    fn raw_cursor_for_rime_preedit(&self, cursor: usize) -> usize {
-        let prefix_end = self.composing.find(|c: char| c.is_ascii()).unwrap_or(self.composing.len());
-        if cursor <= prefix_end {
-            return 0;
-        }
-        if cursor >= self.cursor_utf8 {
-            // librime appends the untranslated raw suffix after the caret.
-            return clamp_cursor(&self.raw_input, self.raw_cursor + cursor - self.cursor_utf8);
-        }
-        self.rime_cursor_in_raw_prefix(
-            &self.raw_input[..self.raw_cursor], &self.composing[prefix_end..self.cursor_utf8],
-            cursor - prefix_end,
-        )
-    }
-
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
-    fn sync_rime_preedit(&mut self, snap: &rime_ffi::RimeSnapshot) {
-        let (preedit, cursor) = if snap.preedit.is_empty() {
-            (&snap.raw_input, snap.raw_cursor)
-        } else {
-            (&snap.preedit, snap.cursor_utf8)
-        };
-        let cursor = clamp_cursor(preedit, cursor);
-        let caret = clamp_cursor(&snap.raw_input, snap.raw_cursor);
-        let prefix_end = preedit.find(|c: char| c.is_ascii()).unwrap_or(preedit.len());
-        let (prefix, tail) = preedit.split_at(prefix_end);
-        let start = if prefix.is_empty() {
-            0
-        } else {
-            self.rime_cursor_in_raw_prefix(&snap.raw_input[..caret], &tail[..cursor.saturating_sub(prefix_end)], 0)
-        };
-        self.rime_input_start = Some(start);
-        self.set_raw_input(snap.raw_input[start..].to_owned());
-        self.raw_cursor = caret - start;
-        self.pure_rust.confirming_initials = false;
-        self.pure_rust.confirmed_prefix = prefix.to_owned();
-
-        let converted = self.convert_opencc(prefix);
-        self.cursor_utf8 = if cursor < prefix_end {
-            let chars = prefix[..cursor].chars().count();
-            converted.char_indices().nth(chars).map_or(converted.len(), |(index, _)| index)
-        } else {
-            converted.len() + cursor - prefix_end
-        };
-        self.composing = converted + tail;
-    }
-
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
-    fn apply_rime_snapshot(
-        &mut self,
-        snap: rime_ffi::RimeSnapshot,
-        is_return: bool,
-        is_escape: bool,
-        clipboard: &ClipboardManager,
-        imported: &ImportedLexiconIndex,
-        retention: &RetentionEngine,
-    ) -> InputAction {
-        if let Some(committed) = snap.commit_text {
-            self.clear_composition_state();
-            let converted = if is_return {
-                committed
-            } else {
-                self.convert_opencc(&committed)
-            };
-            return self.empty_action(Some(converted));
-        }
-
-        if is_escape
-            || (snap.preedit.is_empty() && snap.candidates.is_empty() && snap.raw_input.is_empty())
-        {
-            self.clear_composition_state();
-            return self.empty_action(None);
-        }
-
-        self.sync_rime_preedit(&snap);
-        self.clue_source.clear();
-        self.clue_chips.clear();
-        if snap.page_index == 0 {
-            let code = self.base_code();
-            let single = match self.schema {
-                SchemaKind::RimeIce => xiaohe::canonical_syllable_set().contains(code),
-                SchemaKind::DoublePinyinFlypy => code.len() == 2 && xiaohe::xiaohe_reverse_map().contains_key(code),
-            };
-            if single {
-                let readings = if self.schema == SchemaKind::RimeIce {
-                    std::slice::from_ref(&code)
-                } else {
-                    xiaohe::xiaohe_reverse_map()[code].as_slice()
-                };
-                let mut pairs = Vec::new();
-                for &reading in readings {
-                    for (word, _) in self.pure_rust.get_corpus().spaced_pinyin_words(reading) {
-                        if imported.matches_reading(word, code, self.schema == SchemaKind::DoublePinyinFlypy) {
-                            if let Some(c) = DecodedCandidate::language(word, self.convert_opencc(word),
-                                reading, code.len(), Some(retention)) {
-                                pairs.push(c.into_portable_pair());
-                            }
-                        }
-                    }
-                }
-                self.prepare_clues(&mut pairs, retention);
-            }
-        }
-
-        let page_size = TOKENS.ergonomics.desktop_candidate_page_size as usize;
-        let now_ms = RetentionEngine::now_epoch_ms();
-        let mut base_pairs: Vec<(CandidateItem, CandidateOrigin, usize)> = snap
-            .candidates
-            .into_iter()
-            .enumerate()
-            .filter(|(_, c)| !retention.erased_words.contains(&c.text) && imported.matches_reading(&c.text, &self.raw_input, self.schema == SchemaKind::DoublePinyinFlypy))
-            .map(|(rime_idx, c)| {
-                let converted = self.convert_opencc(&c.text);
-                let frec = self.contextual_score(retention, &c.text, now_ms);
-                let pinned = retention.pinned_words.contains(&c.text);
-                let item = CandidateItem {
-                    index: 0,
-                    text: converted.clone(),
-                    comment: c.comment,
-                    pinned,
-                    is_clipboard_shortcut: false,
-                    quick_paste_id: None,
-                    function_action: None,
-                    shortcut_code: None,
-                    frecency_score: frec,
-                    ..CandidateItem::default()
-                };
-                let origin = CandidateOrigin::Rime {
-                    features: [0.0; 9],
-                    canonical: c.text,
-                    rime_page_idx: rime_idx,
-                };
-                (item, origin, rime_idx * 2)
-            })
-            .collect();
-
-        for (item, origin, rank) in &mut base_pairs {
-            self.score_pair(item, origin, retention, now_ms, *rank / 2);
-        }
-        if snap.page_index == 0 {
-            let context = self.prefix_prediction_context(now_ms);
-            let decoded = std::cell::OnceCell::new();
-            let simplified = std::cell::OnceCell::new();
-            let converted = std::cell::OnceCell::new();
-            let candidates = |mode| {
-                // Deduplication uses display text, so each OpenCC mode keeps its own ranking.
-                let ranked = if mode == OpenCcMode::Simplified { &simplified } else { &converted };
-                ranked.get_or_init(|| {
-                    let decoded = decoded.get_or_init(|| self.pure_rust.decode_candidates(
-                        &self.raw_input, self.schema, Some(imported), Some(retention), None,
-                    ));
-                    self.pure_rust.rank_candidates(
-                        decoded, &self.raw_input, self.schema, mode, Some(imported),
-                        Some(retention), context.as_deref(), self.active_app_id.as_deref(),
-                        self.config.adaptive_learning, None,
-                    )
-                })
-            };
-            let (mut priority_overlay, mut seen) =
-                self.build_overlay_candidates(clipboard, imported, retention, true);
-            // Learned full readings share Frecency ranking with native alternatives.
-            // Automatically registered dictionary words must not become permanent
-            // priority overlays merely because they were selected twice.
-            priority_overlay.retain(|(item, origin)| {
-                if matches!(item.comment.as_str(), "习惯" | "剪贴板")
-                    && !matches!(origin, CandidateOrigin::Overlay { imported: true, .. })
-                {
-                    seen.remove(&item.text);
-                    let rank = base_pairs.len() * 2;
-                    base_pairs.push((item.clone(), origin.clone(), rank));
-                    false
-                } else {
-                    true
-                }
-            });
-            // Inject retention-boosted / pinned PureRust matches on page 0 so Mode-2 HW
-            // confirmations (e.g. "手写中文") participate in shared Frecency ranking, and
-            // ensure at least one full-span alternative exists if Rime only surfaced one.
-            let max_rime_len = base_pairs
-                .iter()
-                .map(|(it, _, _)| it.text.chars().count())
-                .max()
-                .unwrap_or(0);
-            let full_span_rime_count = base_pairs
-                .iter()
-                .filter(|(it, _, _)| it.text.chars().count() == max_rime_len)
-                .count();
-            let need_full_span_alt = full_span_rime_count == 1 && max_rime_len >= 2;
-
-            if !retention.frecency.is_empty()
-                || !retention.pinned_words.is_empty()
-                || need_full_span_alt
-            {
-                let mut seen_base: HashSet<String> =
-                    base_pairs.iter().map(|(it, _, _)| it.text.clone()).collect();
-                let (pr, _) = candidates(OpenCcMode::Simplified);
-                let mut added_full_alt = 0usize;
-                for (
-                    offset,
-                    DecodedCandidate {
-                        item: pr_item,
-                        canonical,
-                        consumed_len,
-                        lm_score,
-                        ..
-                    },
-                ) in pr.iter().enumerate()
-                {
-                    if *consumed_len != self.raw_input.len()
-                        || retention.erased_words.contains(canonical)
-                    {
-                        continue;
-                    }
-                    let frec = self.contextual_score(retention, canonical, now_ms);
-                    let pinned = retention.pinned_words.contains(canonical);
-                    let is_full_alt =
-                        need_full_span_alt && added_full_alt == 0 && canonical.chars().count() >= max_rime_len
-                            && (self.schema == SchemaKind::DoublePinyinFlypy
-                                || pr_item.comment.split_whitespace().collect::<String>() == self.raw_input.replace(['\'', ' '], ""));
-                    if frec <= 0.0 && !pinned && !is_full_alt {
-                        continue;
-                    }
-                    let converted = if self.opencc_mode == OpenCcMode::Simplified {
-                        pr_item.text.clone()
-                    } else {
-                        self.convert_opencc(canonical)
-                    };
-                    if seen.contains(&converted) || !seen_base.insert(converted.clone()) {
-                        continue;
-                    }
-                    let item = CandidateItem {
-                        index: 0,
-                        text: converted.clone(),
-                        comment: pr_item.comment.clone(),
-                        pinned,
-                        is_clipboard_shortcut: false,
-                        quick_paste_id: None,
-                        function_action: None,
-                        shortcut_code: None,
-                        frecency_score: frec,
-                        ..CandidateItem::default()
-                    };
-                    let origin = CandidateOrigin::PureRust {
-                        segments: Vec::new(),
-                        consumed_len: *consumed_len,
-                        lm_score: *lm_score,
-                        #[cfg(any(feature = "native-onnx", test))]
-                        rank_score: 0.0,
-                        spatial_guarded: false,
-                        features: [0.0; 9],
-                        canonical: canonical.clone(),
-                        commit_text: converted,
-                    };
-                    if is_full_alt && frec <= 0.0 && !pinned {
-                        // Insert right after Rime's full-span candidate #0 (rank 1) without
-                        // perturbing unboosted rank 0.
-                        let insert_pos = base_pairs.len().min(1);
-                        base_pairs.insert(insert_pos, (item, origin, 1));
-                        added_full_alt += 1;
-                    } else {
-                        base_pairs.push((item, origin, (base_pairs.len() + offset + 1) * 2));
-                    }
-                }
-            }
-
-            let mut full_span = HashSet::new();
-            if self.schema == SchemaKind::RimeIce && self.raw_input.len() >= 4 {
-                let corpus = imported.corpus();
-                let mut scores = HashMap::new();
-                let mut extra = None;
-                let mut native_reading = String::new();
-                for (idx, (_, origin, _)) in base_pairs.iter().enumerate() {
-                    let word = origin.canonical();
-                    if let Some((score, reading, alternative)) =
-                        phrase_rank::evaluate(word, &self.raw_input, corpus, idx == 0)
-                    {
-                        if idx == 0 {
-                            native_reading = reading.clone();
-                        }
-                        scores.insert(word.to_string(), (reading == native_reading, score));
-                        extra = extra.or(alternative);
-                    }
-                }
-                if let Some(word) = extra.filter(|w| {
-                    !scores.contains_key(w)
-                        && !retention.erased_words.contains(w)
-                        && imported.matches_reading(w, &self.raw_input, false)
-                }) {
-                    if let Some((score, reading, _)) =
-                        phrase_rank::evaluate(&word, &self.raw_input, corpus, false)
-                    {
-                        let text = self.convert_opencc(&word);
-                        scores.insert(word.clone(), (reading == native_reading, score));
-                        base_pairs.push((
-                            CandidateItem {
-                                index: 0,
-                                text: text.clone(),
-                                comment: String::new(),
-                                pinned: retention.pinned_words.contains(&word),
-                                is_clipboard_shortcut: false,
-                                quick_paste_id: None,
-                                function_action: None,
-                                shortcut_code: None,
-                                frecency_score: self.contextual_score(retention, &word, now_ms),
-                                ..CandidateItem::default()
-                            },
-                            CandidateOrigin::PureRust {
-                                segments: Vec::new(),
-                                consumed_len: self.raw_input.len(),
-                                lm_score: score,
-                                #[cfg(any(feature = "native-onnx", test))]
-                                rank_score: 0.0,
-                                spatial_guarded: false,
-                                features: [0.0; 9],
-                                canonical: word,
-                                commit_text: text,
-                            },
-                            usize::MAX,
-                        ));
-                    }
-                }
-                if base_pairs
-                    .first()
-                    .is_some_and(|p| scores.contains_key(p.1.canonical()))
-                {
-                    let lexical_best = base_pairs
-                        .iter()
-                        .filter_map(|(_, candidate, _)| {
-                            scores
-                                .get(candidate.canonical())
-                                .map(|&(same_reading, value)| (candidate, same_reading, value))
-                        })
-                        .max_by(|a, b| a.2.total_cmp(&b.2));
-                    let prefer_native = lexical_best.is_some_and(|(best, same_reading, _)| {
-                        !same_reading
-                            && phrase_rank::context_favors_native(
-                                base_pairs[0].1.canonical(),
-                                best.canonical(),
-                                self.pure_rust.get_gram(),
-                            )
-                    });
-                    base_pairs.sort_by(|a, b| {
-                        let score = |p: &(CandidateItem, CandidateOrigin, usize)| {
-                            scores
-                                .get(p.1.canonical())
-                                .copied()
-                                .unwrap_or((false, f64::NEG_INFINITY))
-                        };
-                        let (ma, sa) = score(a);
-                        let (mb, sb) = score(b);
-                        (prefer_native && mb)
-                            .cmp(&(prefer_native && ma))
-                            .then_with(|| sb.total_cmp(&sa))
-                            .then_with(|| a.2.cmp(&b.2))
-                    });
-                    for (n, p) in base_pairs.iter_mut().enumerate() {
-                        p.2 = n;
-                    }
-                    full_span.extend(scores.into_keys());
-                    // The learned overlay already matched the whole input code.
-                    // Its recorded reading can differ from the dictionary annotation.
-                    full_span.extend(
-                        base_pairs.iter()
-                            .filter(|(item, _, _)| item.comment == "习惯")
-                            .map(|(_, origin, _)| origin.canonical().to_owned()),
-                    );
-                }
-            }
-
-            for (item, origin, rank) in &mut base_pairs {
-                if *origin.features() == [0.0; 9] {
-                    self.score_pair(item, origin, retention, now_ms, *rank);
-                }
-            }
-            let corpus = self.pure_rust.get_corpus();
-            let leading_weight = base_pairs.iter()
-                .filter_map(|(_, origin, _)| corpus.word_weight(origin.canonical()))
-                .max()
-                .unwrap_or(0);
-            for (item, origin, _) in &mut base_pairs {
-                let word = origin.canonical();
-                if origin.features()[5] <= 0.0 {
-                    item.frecency_score = retention.protect_dictionary_rank(
-                        word, item.frecency_score, corpus.word_weight(word).unwrap_or(0), leading_weight,
-                    );
-                }
-            }
-            // Exact imports and sentences containing imports share the native
-            // candidate list so pins and established habits can outrank them.
-            base_pairs.retain(|(item, _, _)| !seen.contains(&item.text));
-            let compare_full_span = !full_span.is_empty();
-            priority_overlay.retain(|(item, origin)| {
-                if matches!(origin, CandidateOrigin::Overlay { imported: true, .. }) {
-                    seen.remove(&item.text);
-                    if compare_full_span {
-                        full_span.insert(origin.canonical().to_owned());
-                    }
-                    let rank = base_pairs.len() * 2;
-                    base_pairs.push((item.clone(), origin.clone(), rank));
-                    false
-                } else {
-                    true
-                }
-            });
-            base_pairs.sort_by(|a, b| {
-                full_span
-                    .contains(b.1.canonical())
-                    .cmp(&full_span.contains(a.1.canonical()))
-                    .then_with(|| b.0.pinned.cmp(&a.0.pinned))
-                    .then_with(|| {
-                        b.0.frecency_score
-                            .max(0.0)
-                            .total_cmp(&a.0.frecency_score.max(0.0))
-                    })
-                    .then_with(|| a.2.cmp(&b.2))
-            });
-
-            let (abbreviations, mut merged): (Vec<_>, Vec<_>) = priority_overlay
-                .into_iter()
-                .partition(|(item, _)| item.comment == "简拼");
-            for (c, orig, _) in base_pairs {
-                if seen.insert(c.text.clone()) {
-                    merged.push((c, orig));
-                }
-            }
-            let abbreviation_at = merged.iter().take_while(|(item, origin)| {
-                item.pinned || item.frecency_score > 0.0
-                    || matches!(origin, CandidateOrigin::Overlay { .. })
-            }).count();
-            merged.splice(abbreviation_at..abbreviation_at, abbreviations);
-            let mut priority_overlay = merged;
-            if (self.config.fuzzy_pinyin && self.schema == SchemaKind::RimeIce)
-                || english::lookup_core_english(&self.raw_input, Some(retention)).is_some()
-            {
-                let (decoded, _) = candidates(self.opencc_mode);
-                let decoded_pinned = decoded.iter().take_while(|c| c.item.pinned).count();
-                let english_at = decoded.iter().position(|c| c.item.comment == "英文");
-                let priority_count = priority_overlay
-                    .iter()
-                    .take_while(|(c, _)| {
-                        c.quick_paste_id.is_some()
-                            || c.function_action.is_some()
-                            || c.is_clipboard_shortcut
-                    })
-                    .count();
-                let mut fuzzy_added = 0;
-                for (rank, candidate) in decoded.iter().enumerate() {
-                    let english = candidate.item.comment == "英文";
-                    let fuzzy = self.config.fuzzy_pinyin
-                        && self.schema == SchemaKind::RimeIce
-                        && candidate.canonical.chars().all(crate::ret::is_cjk)
-                        && candidate.consumed_len == self.raw_input.len()
-                        && candidate.item.comment.replace(' ', "") != self.raw_input
-                        && fuzzy_added < 3;
-                    if !(english || fuzzy) {
-                        continue;
-                    }
-                    if english {
-                        priority_overlay
-                            .retain(|(_, origin)| origin.canonical() != candidate.canonical);
-                        seen.remove(&candidate.item.text);
-                    }
-                    if !seen.insert(candidate.item.text.clone()) {
-                        continue;
-                    }
-                    let origin = CandidateOrigin::PureRust {
-                        segments: candidate.segments.clone(),
-                        consumed_len: candidate.consumed_len,
-                        lm_score: candidate.lm_score,
-                        #[cfg(any(feature = "native-onnx", test))]
-                        rank_score: 0.0,
-                        spatial_guarded: false,
-                        features: [0.0; 9],
-                        canonical: candidate.canonical.clone(),
-                        commit_text: candidate.item.text.clone(),
-                    };
-                    let mut item = candidate.item.clone();
-                    let mut origin = origin;
-                    self.score_pair(&mut item, &mut origin, retention, now_ms, rank);
-                    let insert_at = if english {
-                        let pinned_end = priority_overlay
-                            .iter()
-                            .rposition(|(c, _)| {
-                                c.quick_paste_id.is_some()
-                                    || c.function_action.is_some()
-                                    || c.is_clipboard_shortcut
-                                    || c.pinned
-                            })
-                            .map_or(0, |index| index + 1);
-                        if item.pinned {
-                            pinned_end
-                        } else {
-                            pinned_end + english_at.unwrap_or(0).saturating_sub(decoded_pinned)
-                        }
-                    } else {
-                        priority_count + fuzzy_added + 1
-                    };
-                    priority_overlay.insert(
-                        insert_at.min(priority_overlay.len()),
-                        (item, origin),
-                    );
-                    if fuzzy {
-                        fuzzy_added += 1;
-                    }
-                }
-            }
-            let empty_spatial = HashSet::new();
-            self.insert_corrections(&mut priority_overlay, imported, retention, now_ms, 0, &empty_spatial);
-            if let Some(context) = context.as_deref() {
-                let active = if self.opencc_mode == OpenCcMode::Simplified { &simplified } else { &converted };
-                // If no other branch decoded, first check for a prefix worth ranking.
-                let prediction = active.get().or_else(|| self.pure_rust.contextual_prefix_candidate(
-                    &self.raw_input,
-                    self.schema,
-                    Some(imported),
-                    Some(retention),
-                    context,
-                    self.config.adaptive_learning,
-                ).map(|_| candidates(self.opencc_mode)));
-                if let Some((decoded, Some((word, prediction_score)))) = prediction {
-                    // The portable ranking already guarded against explicitly typed longer sentences.
-                    if let Some(candidate) = decoded.first() {
-                        let mut item = candidate.item.clone();
-                        let mut origin = CandidateOrigin::PureRust {
-                            segments: candidate.segments.clone(),
-                            consumed_len: candidate.consumed_len,
-                            lm_score: candidate.lm_score,
-                            #[cfg(any(feature = "native-onnx", test))]
-                            rank_score: 0.0,
-                            spatial_guarded: false,
-                            features: [0.0; 9],
-                            canonical: candidate.canonical.clone(),
-                            commit_text: item.text.clone(),
-                        };
-                        self.score_pair(&mut item, &mut origin, retention, now_ms, 0);
-                        priority_overlay.retain(|(_, other)| other.canonical() != word);
-                        priority_overlay.push((item, origin));
-                        self.promote_prefix_prediction(
-                            &mut priority_overlay,
-                            word,
-                            *prediction_score,
-                            retention,
-                            now_ms,
-                        );
-                    }
-                }
-            }
-
-            // Keep words displaced by the added first-page candidates available for paging.
-            let extra = priority_overlay.iter().filter(|(item, _)| {
-                item.quick_paste_id.is_some() || item.function_action.is_some()
-                    || matches!(item.comment.as_str(), "简拼" | "纠错")
-            }).count();
-            priority_overlay.truncate(page_size + extra);
-            self.rime_first_page = priority_overlay;
-            self.rime_overlay_page = 0;
-            self.rime_first_has_next = snap.has_next;
-            self.set_current_candidates(self.rime_first_page.iter().take(page_size).cloned().collect());
-        } else {
-            let mut pinned_base = Vec::new();
-            let mut normal_base = Vec::new();
-            for (c, orig, idx) in base_pairs.drain(..) {
-                if c.pinned {
-                    pinned_base.push((c, orig, idx));
-                } else {
-                    normal_base.push((c, orig, idx));
-                }
-            }
-            pinned_base.sort_by(|a, b| {
-                b.0.frecency_score
-                    .max(0.0)
-                    .total_cmp(&a.0.frecency_score.max(0.0))
-                    .then_with(|| a.2.cmp(&b.2))
-            });
-            normal_base.sort_by(|a, b| {
-                b.0.frecency_score
-                    .max(0.0)
-                    .total_cmp(&a.0.frecency_score.max(0.0))
-                    .then_with(|| a.2.cmp(&b.2))
-            });
-            let ordered: Vec<(CandidateItem, CandidateOrigin)> = pinned_base
-                .into_iter()
-                .chain(normal_base)
-                .map(|(c, orig, _)| (c, orig))
-                .take(page_size.max(5))
-                .collect();
-            self.set_current_candidates(ordered);
-        }
-
-        self.current_page = PageInfo {
-            page_index: snap.page_index,
-            page_size,
-            has_prev: snap.has_prev,
-            has_next: snap.has_next || (snap.page_index == 0 && self.rime_first_page.len() > page_size),
-        };
-
-        self.empty_action(None)
-    }
-
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
-    fn show_rime_overlay_page(&mut self) -> InputAction {
-        let size = self.current_page.page_size;
-        let start = self.rime_overlay_page * size;
-        self.set_current_candidates(self.rime_first_page.iter().skip(start).take(size).cloned().collect());
-        self.current_page.page_index = self.rime_overlay_page;
-        self.current_page.has_prev = start > 0;
-        self.current_page.has_next = start + size < self.rime_first_page.len() || self.rime_first_has_next;
-        self.empty_action(None)
-    }
-
     fn set_current_candidates(&mut self, pairs: Vec<(CandidateItem, CandidateOrigin)>) {
         self.invalidate_neural_rerank();
         self.current_candidates.clear();
@@ -3337,99 +2441,6 @@ impl EngineState {
             self.current_candidates.push(item);
             self.candidate_origins.push(orig);
         }
-    }
-
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
-    fn process_key_native_rime(
-        &mut self,
-        assets_dir: &Path,
-        keycode: u32,
-        modifiers: u32,
-        clipboard: &ClipboardManager,
-        imported: &ImportedLexiconIndex,
-        retention: &mut RetentionEngine,
-    ) -> Result<InputAction, VitralError> {
-        if self.rime_session_id.is_none() && self.schema == SchemaKind::RimeIce {
-            imported.corpus();
-        }
-        let sid = self.ensure_rime_session(assets_dir)?;
-
-        // Overlay candidates share the first backend page. Page through its
-        // overflow before advancing Rime so no displaced word disappears.
-        let page_size = self.current_page.page_size;
-        let last_overlay = self.rime_first_page.len().saturating_sub(1) / page_size;
-        let backward = keycode == 0xff55;
-        let forward = keycode == 0xff56;
-        if self.current_page.page_index <= last_overlay && (backward || forward) {
-            if backward && self.rime_overlay_page > 0 {
-                self.rime_overlay_page -= 1;
-                return Ok(self.show_rime_overlay_page());
-            }
-            if forward && self.rime_overlay_page < last_overlay {
-                self.rime_overlay_page += 1;
-                return Ok(self.show_rime_overlay_page());
-            }
-        }
-        let returning_to_first = backward && self.current_page.page_index == last_overlay + 1;
-        let is_escape = keycode == 0x1B || keycode == 0xFF1B;
-        let is_space = keycode == 0x20;
-        let is_return = keycode == 0x0D || keycode == 0xFF0D;
-
-        // All selection entry points share partial-selection bookkeeping.
-        let selection = if is_space && !self.raw_input.is_empty() {
-            Some(0)
-        } else if !self.raw_input.is_empty() {
-            char::from_u32(keycode)
-                .and_then(|ch| ch.to_digit(10))
-                .filter(|digit| (1..=self.current_page.page_size as u32).contains(digit))
-                .map(|digit| digit as usize - 1)
-        } else {
-            None
-        };
-        if let Some(index) = selection.filter(|i| *i < self.candidate_origins.len()) {
-            return self.select_candidate_action(index, clipboard, imported, retention);
-        }
-
-        if self.raw_input.is_empty() && self.composing.is_empty() {
-            if let Some(ch) = char::from_u32(keycode).filter(|ch| {
-                !ch.is_control() && !ch.is_ascii_alphabetic() && *ch != '\''
-            }) {
-                let snap = rime_ffi::with_runtime(
-                    assets_dir,
-                    &self.config.cache_dir,
-                    &self.config.data_dir,
-                    |rt| rt.process_key(sid, keycode, modifiers),
-                )?;
-                if let Some(committed) = snap.commit_text {
-                    let converted = self.convert_opencc(&committed);
-                    return Ok(self.empty_action(Some(converted)));
-                }
-                return Ok(self.empty_action(Some(ch.to_string())));
-            }
-        }
-
-        let snap = rime_ffi::with_runtime(
-            assets_dir,
-            &self.config.cache_dir,
-            &self.config.data_dir,
-            |rt| rt.process_key(sid, keycode, modifiers),
-        )?;
-
-        let backend_page = snap.page_index;
-        if let Some(committed) = snap.commit_text.as_deref() {
-            self.settle_undo_regret(Some(committed), retention);
-        }
-        let mut action = self.apply_rime_snapshot(
-            snap, is_return, is_escape, clipboard, imported, retention,
-        );
-        if returning_to_first && backend_page == 0 {
-            self.rime_overlay_page = self.rime_first_page.len().saturating_sub(1) / page_size;
-            action = self.show_rime_overlay_page();
-        } else if backend_page > 0 {
-            self.current_page.page_index = backend_page + last_overlay;
-            action.page = self.current_page.clone();
-        }
-        Ok(action)
     }
 
     fn process_key_pure_rust(
@@ -3479,7 +2490,7 @@ impl EngineState {
                 if !self.candidate_origins.is_empty() {
                     return self.select_candidate_action(0, clipboard, imported, retention);
                 }
-                let committed = self.raw_commit_text();
+                let committed = self.raw_input.clone();
                 self.settle_undo_regret(None, retention);
                 self.clear_composition_state();
                 return Ok(self.empty_action(Some(committed)));
@@ -3490,20 +2501,29 @@ impl EngineState {
                 None
             } else {
                 self.settle_undo_regret(None, retention);
-                Some(self.raw_commit_text())
+                Some(self.raw_input.clone())
             };
             self.clear_composition_state();
             return Ok(self.empty_action(committed));
-        } else if keycode == 0xFF55 || (keycode == '-' as u32 && !self.raw_input.is_empty()
-            && !self.current_candidates.is_empty() && self.current_page.has_prev) {
-            if !self.raw_input.is_empty() && self.pure_rust.page_index > 0 {
-                self.pure_rust.page_index -= 1;
+        } else if matches!(keycode, KEY_PAGE_UP | KEY_PAGE_DOWN | KEY_MINUS | KEY_EQUAL) {
+            let next = matches!(keycode, KEY_PAGE_DOWN | KEY_EQUAL);
+            let available = if next { self.current_page.has_next } else { self.current_page.has_prev };
+            if self.raw_input.is_empty() || self.current_candidates.is_empty() || !available {
+                return match keycode {
+                    KEY_MINUS => self.commit_punctuation("-", false, clipboard, imported, retention),
+                    KEY_EQUAL => self.commit_punctuation("=", false, clipboard, imported, retention),
+                    _ => Ok(self.empty_action(None)),
+                };
             }
-        } else if keycode == 0xFF56 || (keycode == '=' as u32 && !self.raw_input.is_empty()
-            && !self.current_candidates.is_empty() && self.current_page.has_next) {
-            if !self.raw_input.is_empty() && self.current_page.has_next {
-                self.pure_rust.page_index += 1;
+            self.pure_rust.page_index = if next {
+                self.current_page.page_index + 1
+            } else {
+                self.current_page.page_index.saturating_sub(1)
+            };
+            if !self.ranked_candidates.is_empty() {
+                return Ok(self.display_ranked_page());
             }
+            // A pin, removal or settings change invalidated the previous ranking.
         } else if let Some(ch) = char::from_u32(keycode) {
             if ch.is_ascii_lowercase() && self.candidate_filter().is_some() {
                 if self.candidate_filter().is_some_and(|filter| filter.len() < MAX_FILTER_LEN) {
@@ -3528,8 +2548,6 @@ impl EngineState {
                 }
             } else if let Some(punctuation) = map_zh_punctuation(ch) {
                 return self.commit_punctuation(punctuation, false, clipboard, imported, retention);
-            } else if matches!(ch, '-' | '=') {
-                return self.commit_punctuation(&ch.to_string(), false, clipboard, imported, retention);
             } else if !ch.is_control() && self.raw_input.is_empty() {
                 let text = ch.to_string();
                 return Ok(self.empty_action(Some(text)));
@@ -3557,12 +2575,12 @@ impl EngineState {
                 let comment = imported.char_phonetics(ch).into_iter().next()
                     .map_or_else(String::new, |(pinyin, xiaohe)| format!("{pinyin} · {xiaohe}"));
                 let item = CandidateItem {
+                    kind: CandidateKind::RadicalLookup,
                     index: 0,
                     text: text.clone(),
                     comment,
                     pinned: retention.pinned_words.contains(&canonical),
                     is_clipboard_shortcut: false,
-                    quick_paste_id: None,
                     function_action: None,
                     shortcut_code: None,
                     frecency_score: 0.0,
@@ -3583,14 +2601,14 @@ impl EngineState {
                     Vec::new()
                 };
                 let english = exact.into_iter()
-                    .map(|word| (word, word.to_owned(), "英文"));
+                    .map(|word| (word, word.to_owned(), "英文", CandidateKind::English));
                 let mixed = dictionary.lookup_cn_en(raw, self.schema, retained)
-                    .map(|word| (word, self.convert_opencc(word), "中英"));
+                    .map(|word| (word, self.convert_opencc(word), "中英", CandidateKind::Typing));
                 let completions = completions.into_iter()
-                    .map(|word| (word, word.to_owned(), "英文"));
+                    .map(|word| (word, word.to_owned(), "英文", CandidateKind::English));
                 let mut language: Vec<_> = english.chain(mixed).chain(completions)
-                    .filter_map(|(word, text, comment)| {
-                        DecodedCandidate::language(word, text, comment, raw.len(), retained)
+                    .filter_map(|(word, text, comment, kind)| {
+                        DecodedCandidate::language(word, text, comment, kind, raw.len(), retained)
                     })
                     .filter(|candidate| seen.insert(candidate.item.text.clone()))
                     .map(DecodedCandidate::into_portable_pair)
@@ -3604,7 +2622,7 @@ impl EngineState {
             }
             self.clue_source.clear();
             self.clue_chips.clear();
-            return Ok(self.show_portable_page(pairs));
+            return Ok(self.show_candidate_page(pairs));
         }
 
         let code = self.raw_input.split([FILTER_MARKER, ';']).next().unwrap_or_default();
@@ -3614,7 +2632,7 @@ impl EngineState {
         let touch_hints = (self.raw_touch_hints.iter().any(|hint| !hint.is_empty())
             && !self.is_passthrough_active())
             .then(|| &self.raw_touch_hints[..code.len()]);
-        let (base_pairs, contextual_prediction) = self.pure_rust.query_candidates_with_prediction(
+        let (mut base_pairs, contextual_prediction) = self.pure_rust.query_candidates_with_prediction(
             code,
             self.schema,
             self.opencc_mode,
@@ -3631,6 +2649,8 @@ impl EngineState {
         let xiaohe_fuzzy = flypy && self.pure_rust.fuzzy_pinyin;
         // The decoder owns sentence/prefix diversity. Preserve that layout when
         // merging personal overlays instead of applying a second fixed head.
+        let idiom = base_pairs.iter().position(|c| c.item.kind == CandidateKind::IdiomSuggestion)
+            .map(|index| base_pairs.remove(index).into_portable_pair());
         let prefix_layout = base_pairs.iter()
             .filter(|c| !matches!(c.item.comment.as_str(), "英文" | "中英"));
         let sentence_head = prefix_layout.clone().take_while(|c| c.consumed_len == code.len()).count();
@@ -3644,7 +2664,7 @@ impl EngineState {
             .max()
             .unwrap_or(0);
         let (overlays, mut seen) =
-            self.build_overlay_candidates(clipboard, imported, retention, false);
+            self.build_overlay_candidates(clipboard, imported, retention);
         // Overlay-only exact matches start at the best regular full reading.
         // An exact import gets its explicit boost once, in the overlay.
         let best_lm = base_pairs.iter()
@@ -3814,7 +2834,8 @@ impl EngineState {
                 let partials = merged.split_off(partial_at);
                 let (prefixes, remaining): (Vec<_>, Vec<_>) = partials.into_iter()
                     .partition(|(_, origin)| selectable_prefixes.contains(origin.canonical()));
-                let head_count = (priority_count + priority_words.max(sentence_head)).min(partial_at);
+                let head = sentence_head.max(1);
+                let head_count = (priority_count + priority_words.max(head)).min(partial_at);
                 let rest_full = merged.split_off(head_count);
                 merged.extend(prefixes);
                 merged.extend(rest_full);
@@ -3902,7 +2923,7 @@ impl EngineState {
                 && filter.is_none() && !self.raw_input.contains(';')
                 && !self.is_passthrough_active()
             {
-                self.neural_rerank_pool(&merged, code, retention, now_ms)
+                self.neural_rerank_pool(&merged, code, imported, retention, now_ms)
                     .and_then(|pool| {
                         let missing = pool
                             .apply_cached(&self.neural_rerank_cache, |a, b| merged.swap(a, b))
@@ -3913,8 +2934,20 @@ impl EngineState {
                 None
             }
         };
+        if let Some(pair) = idiom.filter(|pair| {
+            filter.is_none_or(str::is_empty)
+                && !merged.iter().any(|(item, _)| item.text == pair.0.text && item.comment != "纠错")
+        }) {
+            merged.retain(|(item, _)| item.text != pair.0.text || item.comment != "纠错");
+            let at = merged.iter().take_while(|(item, origin)| {
+                candidate_group(origin) == 0 || item.pinned
+            }).count().max(1);
+            if at <= merged.len() && at < self.candidate_page_size() {
+                merged.insert(at, pair);
+            }
+        }
         self.prepare_clues(&mut merged, retention);
-        let action = self.show_portable_page(merged);
+        let action = self.show_candidate_page(merged);
         #[cfg(feature = "native-onnx")]
         if let Some((cache_generation, pool, missing)) = pending {
             self.pending_neural_rerank = Some(neural_rerank::Pending {
@@ -3933,6 +2966,7 @@ impl EngineState {
         &self,
         merged: &[(CandidateItem, CandidateOrigin)],
         code: &str,
+        imported: &ImportedLexiconIndex,
         retention: &RetentionEngine,
         now_ms: u64,
     ) -> Option<neural_rerank::Pool> {
@@ -3955,16 +2989,27 @@ impl EngineState {
             } = origin else {
                 return None;
             };
+            #[cfg(feature = "experimental-extensions")]
+            if self.pure_rust.scoped_memory.iter().any(|(term, _, _, _)| canonical.contains(term)) {
+                return None;
+            }
             if *consumed_len != code.len()
                 || *spatial_guarded
                 || item.pinned
                 || item.is_clipboard_shortcut
                 || !item.is_committable_text()
-                || self.pure_rust.scoped_memory.iter().any(|(term, _, _, _)| canonical.contains(term))
-                || item.quick_paste_id.is_some()
                 || item.shortcut_code.is_some()
                 || matches!(item.comment.as_str(), "英文" | "中英" | "纠错" | "续写" | "简拼")
                 || origin.has_personal_priority(retention, self.config.adaptive_learning)
+            {
+                return None;
+            }
+            // Optional neural scores must obey the same per-reading boundary as .gram.
+            if self.pure_rust.get_corpus().reading_entries(&item.comment)
+                .any(|entry| entry.coverage_only && entry.word == canonical)
+                || imported.quanpin_entries(&item.comment.replace(' ', "")).iter().any(|entry| {
+                    entry.coverage_only && entry.text == *canonical && entry.pinyin == item.comment
+                })
             {
                 return None;
             }
@@ -3991,7 +3036,7 @@ impl EngineState {
         let inline = self.raw_input.split_once(';').map(|(_, s)| s);
         let flypy = self.schema == SchemaKind::DoublePinyinFlypy;
         let exact = |(item, origin): &&(CandidateItem, CandidateOrigin)| {
-            if !item.is_committable_text() || item.is_clipboard_shortcut || item.quick_paste_id.is_some()
+            if !item.is_committable_text() || item.is_clipboard_shortcut
                 || matches!(origin, CandidateOrigin::Overlay { is_clipboard: true, .. })
                 || !item.text.chars().all(crate::ret::is_cjk)
                 || matches!(origin, CandidateOrigin::PureRust { consumed_len, .. } if *consumed_len != code.len())
@@ -4028,7 +3073,7 @@ impl EngineState {
                 if retention.erased_words.contains(word) || source.iter().any(|(c, _)| c.text == text) {
                     continue;
                 }
-                if let Some(c) = DecodedCandidate::language(&text, text.clone(), reading, code.len(), Some(retention)) {
+                if let Some(c) = DecodedCandidate::language(&text, text.clone(), reading, CandidateKind::Typing, code.len(), Some(retention)) {
                     source.push(c.into_portable_pair());
                 }
             }
@@ -4066,13 +3111,11 @@ impl EngineState {
         let pairs = self.clue_source.iter().filter(|(item, _)| filtered.contains(&item.text))
             .cloned().collect();
         let raw = format!("{};{clue}", self.base_code());
-        #[cfg(all(target_os = "linux", feature = "native-rime"))]
-        self.clear_native_composition();
         self.set_raw_input(raw);
         self.raw_cursor = self.raw_input.len();
         self.clue_chips.clear();
         self.pure_rust.page_index = 0;
-        self.show_portable_page(pairs)
+        self.show_candidate_page(pairs)
     }
 
     fn filter_candidate_pairs(
@@ -4168,20 +3211,27 @@ impl EngineState {
             .filter(|code| code.len() >= 2 && code.bytes().all(|byte| byte.is_ascii_lowercase()))
     }
 
-    fn show_portable_page(&mut self, merged: Vec<(CandidateItem, CandidateOrigin)>) -> InputAction {
+    fn show_candidate_page(&mut self, merged: Vec<(CandidateItem, CandidateOrigin)>) -> InputAction {
+        self.ranked_candidates = merged;
+        self.display_ranked_page()
+    }
+
+    fn display_ranked_page(&mut self) -> InputAction {
         let page_size = self.candidate_page_size();
-        let total_pages = merged.len().div_ceil(page_size).max(1);
+        let total_pages = self.ranked_candidates.len().div_ceil(page_size).max(1);
         if self.pure_rust.page_index >= total_pages {
             self.pure_rust.page_index = 0;
         }
         let start = self.pure_rust.page_index * page_size;
-        let end = (start + page_size).min(merged.len());
-        let page_pairs: Vec<(CandidateItem, CandidateOrigin)> =
-            merged.into_iter().skip(start).take(end - start).collect();
+        let end = (start + page_size).min(self.ranked_candidates.len());
+        let page_pairs = if total_pages == 1 {
+            std::mem::take(&mut self.ranked_candidates)
+        } else {
+            self.ranked_candidates[start..end].to_vec()
+        };
 
-        let prefix = self.confirmed_non_ascii_prefix();
-        self.cursor_utf8 = prefix.len() + self.raw_cursor;
-        self.composing = prefix + &self.raw_input;
+        self.cursor_utf8 = self.raw_cursor;
+        self.composing.clone_from(&self.raw_input);
         self.set_current_candidates(page_pairs);
         self.current_page = PageInfo {
             page_index: self.pure_rust.page_index,
@@ -4248,6 +3298,7 @@ impl EngineState {
             Some((
                 item,
                 CandidateOrigin::PureRust {
+                    #[cfg(feature = "experimental-extensions")]
                     segments: Vec::new(),
                     consumed_len: input.len(),
                     lm_score: score,
@@ -4327,37 +3378,9 @@ impl EngineState {
         clipboard: &ClipboardManager,
         imported: &ImportedLexiconIndex,
         retention: &RetentionEngine,
-        include_embedded_sentence: bool,
     ) -> (Vec<(CandidateItem, CandidateOrigin)>, HashSet<String>) {
         let mut overlay: Vec<(CandidateItem, CandidateOrigin)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-
-        let quick_paste = (self.config.platform == "android" && self.raw_input.is_empty())
-            .then(|| clipboard.visible_quick_paste())
-            .flatten();
-        if let Some(clip) = quick_paste {
-            overlay.push((
-                CandidateItem {
-                    index: 0,
-                    text: clip.content.clone(),
-                    comment: "快捷粘贴".into(),
-                    pinned: false,
-                    is_clipboard_shortcut: false,
-                    quick_paste_id: Some(clip.id.clone()),
-                    function_action: None,
-                    shortcut_code: None,
-                    frecency_score: 0.0,
-                    ..CandidateItem::default()
-                },
-                CandidateOrigin::Overlay {
-                    features: [0.0; 9],
-                    canonical: clip.content.clone(),
-                    commit_text: clip.content.clone(),
-                    is_clipboard: true,
-                    imported: false,
-                },
-            ));
-        }
 
         let code = self.base_code();
         let shortcut_code = self.candidate_filter().is_none_or(str::is_empty).then_some(code);
@@ -4366,13 +3389,14 @@ impl EngineState {
                 let label = binding.action.label().to_string();
                 overlay.push((
                     CandidateItem {
+                        kind: CandidateKind::FunctionAction,
                         index: 0,
                         text: label.clone(),
                         comment: "功能".into(),
                         pinned: false,
                         is_clipboard_shortcut: false,
-                        quick_paste_id: None,
                         function_action: Some(binding.action),
+                        #[cfg(feature = "experimental-extensions")]
                         effect: Some(CandidateEffect::RunShortcut { action: binding.action }),
                         shortcut_code: None,
                         frecency_score: 0.0,
@@ -4392,12 +3416,12 @@ impl EngineState {
         if let Some(clip) = shortcut_code.and_then(|code| clipboard.find_shortcut(code)) {
             if seen.insert(clip.content.clone()) {
                 let item = CandidateItem {
+                    kind: CandidateKind::ClipboardShortcut,
                     index: 0,
                     text: clip.content.clone(),
                     comment: format!("📌 {code}"),
                     pinned: true,
                     is_clipboard_shortcut: true,
-                    quick_paste_id: None,
                     function_action: None,
                     shortcut_code: clip.shortcut_code.clone(),
                     frecency_score: 1000.0,
@@ -4423,7 +3447,6 @@ impl EngineState {
                         comment: format!("🕒 {label}"),
                         pinned: false,
                         is_clipboard_shortcut: false,
-                        quick_paste_id: None,
                         function_action: None,
                         shortcut_code: None,
                         frecency_score: 500.0 - (idx as f64),
@@ -4528,7 +3551,6 @@ impl EngineState {
                             frecency_score: score,
                             is_clipboard_shortcut: false,
                             shortcut_code: None,
-                            quick_paste_id: None,
                             function_action: None,
                             ..CandidateItem::default()
                         },
@@ -4544,7 +3566,7 @@ impl EngineState {
             }
         }
 
-        if (include_embedded_sentence || flypy) && allow_abbreviation && (2..=4).contains(&compact.len()) {
+        if flypy && allow_abbreviation && (2..=4).contains(&compact.len()) {
             for (word, score) in quanpin::ranked_abbreviations(
                 &compact, imported.corpus(), self.pure_rust.get_gram(), Some(retention),
             ) {
@@ -4559,11 +3581,11 @@ impl EngineState {
                             frecency_score: self.contextual_score(retention, word, now_ms),
                             is_clipboard_shortcut: false,
                             shortcut_code: None,
-                            quick_paste_id: None,
                             function_action: None,
                             ..CandidateItem::default()
                         },
                         CandidateOrigin::PureRust {
+                            #[cfg(feature = "experimental-extensions")]
                             segments: Vec::new(),
                             consumed_len: code.len(),
                             lm_score: score,
@@ -4588,6 +3610,7 @@ impl EngineState {
                 if seen.insert(text.clone()) {
                     overlay.push((
                         CandidateItem {
+                            kind: CandidateKind::RadicalLookup,
                             index: 0,
                             text: text.clone(),
                             comment: hint.toned_pinyin.clone(),
@@ -4599,7 +3622,6 @@ impl EngineState {
                             ),
                             is_clipboard_shortcut: false,
                             shortcut_code: None,
-                            quick_paste_id: None,
                             function_action: None,
                             ..CandidateItem::default()
                         },
@@ -4624,6 +3646,8 @@ impl EngineState {
                 SchemaKind::DoublePinyinFlypy => imported.query_xiaohe(&compact),
             };
             for imp in imp_matches {
+                // Coverage-only imports participate in the normal word lattice.
+                if imp.coverage_only { continue; }
                 if self.config.syllable_split && self.schema == SchemaKind::RimeIce
                     && imp.pinyin.split_whitespace().any(quanpin::can_zero_initial_split)
                 { continue; }
@@ -4641,7 +3665,6 @@ impl EngineState {
                         } else { imp.toned_pinyin.clone() },
                         pinned: retention.pinned_words.contains(&imp.text),
                         is_clipboard_shortcut: false,
-                        quick_paste_id: None,
                         function_action: None,
                         shortcut_code: None,
                         frecency_score: import_score
@@ -4674,62 +3697,6 @@ impl EngineState {
                     }
                 }
             }
-
-            // On native-rime, also inject sentence-embedded imported hotwords via pure-Rust DAG
-            if include_embedded_sentence
-                && imported.has_embedded_hotword_key(
-                    &compact,
-                    self.schema == SchemaKind::DoublePinyinFlypy,
-                )
-            {
-                let decoded = self.pure_rust.query_all_candidates_contextual(
-                    code,
-                    self.schema,
-                    OpenCcMode::Simplified,
-                    Some(imported),
-                    Some(retention),
-                    self.prefix_prediction_context(RetentionEngine::now_epoch_ms())
-                        .as_deref(),
-                    self.active_app_id.as_deref(),
-                    self.config.adaptive_learning,
-                );
-                for DecodedCandidate {
-                    item, canonical, ..
-                } in decoded
-                    .into_iter()
-                    .filter(|c| {
-                        c.consumed_len == code.len()
-                            && imported.contains_hotword(&c.canonical)
-                            && !retention.erased_words.contains(&c.canonical)
-                    })
-                    .take(3)
-                {
-                    let converted = self.convert_opencc(&canonical);
-                    if seen.insert(converted.clone()) {
-                        let ov_item = CandidateItem {
-                            index: 0,
-                            text: converted.clone(),
-                            comment: item.comment,
-                            pinned: retention.pinned_words.contains(&canonical),
-                            is_clipboard_shortcut: false,
-                            quick_paste_id: None,
-                            function_action: None,
-                            shortcut_code: None,
-                            frecency_score: self.contextual_score(retention, &canonical, now_ms)
-                                + 2.0,
-                            ..CandidateItem::default()
-                        };
-                        let origin = CandidateOrigin::Overlay {
-                            features: [0.0; 9],
-                            canonical,
-                            commit_text: converted,
-                            is_clipboard: false,
-                            imported: true,
-                        };
-                        overlay.push((ov_item, origin));
-                    }
-                }
-            }
         }
 
         let now_ms = RetentionEngine::now_epoch_ms();
@@ -4739,48 +3706,7 @@ impl EngineState {
         (overlay, seen)
     }
 
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
-    fn apply_rime_selection(
-        &mut self,
-        snapshot: rime_ffi::RimeSnapshot,
-        canonical: &str,
-        index: usize,
-        clipboard: &ClipboardManager,
-        imported: &ImportedLexiconIndex,
-        retention: &mut RetentionEngine,
-    ) -> Option<String> {
-        let before = self.raw_input.clone();
-        if let Some(committed) = snapshot.commit_text {
-            let code = format!("{}{before}", self.pending_phrase_code.replace(' ', ""));
-            let feedback = (self.pending_phrase_selections == 0 && canonical == committed)
-                .then(|| self.selection_feedback(index))
-                .flatten();
-            self.record_candidate_commit(
-                &committed, &code, feedback, imported, retention, RetentionEngine::now_epoch_ms(),
-            );
-            self.track_phrase_selection(canonical, &before, true, imported, retention);
-            self.clear_composition_state();
-            return Some(self.convert_opencc(&committed));
-        }
-        if !snapshot.preedit.is_empty() || !snapshot.candidates.is_empty() {
-            let confirmed = self.pure_rust.confirmed_prefix.len();
-            self.apply_rime_snapshot(snapshot, false, false, clipboard, imported, retention);
-            if self.pure_rust.confirmed_prefix.len() > confirmed {
-                self.settle_undo_regret(Some(canonical), retention);
-                let compact = |code: &str| code.replace(['\'', ' '], "");
-                let before = compact(&before);
-                let tail = compact(&self.raw_input);
-                if let Some(consumed) = before.strip_suffix(&tail).filter(|s| !s.is_empty()) {
-                    self.track_phrase_selection(canonical, consumed, false, imported, retention);
-                }
-            }
-        } else {
-            self.clear_composition_state();
-        }
-        None
-    }
-
-    /// Validate the displayed choice before dispatching its effect or selecting on the backend.
+    /// Validate the displayed choice before dispatching its effect or committing its text.
     pub fn select_candidate_checked(
         &mut self, idx: usize, expected_revision: Option<u64>, expected_id: Option<u64>,
     ) -> Result<CandidateItem, VitralError> {
@@ -4804,10 +3730,11 @@ impl EngineState {
         let item = self.select_candidate_checked(index, None, None)?;
         if !item.is_committable_text() {
             let mut action = self.empty_action(None);
-            action.function_action = item.function_action.or(match item.effect {
-                Some(CandidateEffect::RunShortcut { action }) => Some(action),
-                _ => None,
-            });
+            action.function_action = item.function_action;
+            #[cfg(feature = "experimental-extensions")]
+            if let Some(CandidateEffect::RunShortcut { action: shortcut }) = item.effect {
+                action.function_action.get_or_insert(shortcut);
+            }
             return Ok(action);
         }
         let clipboard_commit = self.is_clipboard_shortcut_candidate(index);
@@ -4816,7 +3743,7 @@ impl EngineState {
             && self.raw_input.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'\'')
             && self.current_candidates.get(index).is_some_and(|item| {
                 !item.text.is_empty() && item.text.chars().all(crate::ret::is_cjk)
-                    && item.is_committable_text() && item.quick_paste_id.is_none()
+                    && item.is_committable_text()
             });
         let previous_char = self.last_committed_char;
         let touch_hints = if eligible && self.raw_touch_hints.iter().any(|hint| !hint.is_empty()) {
@@ -4824,9 +3751,7 @@ impl EngineState {
         } else {
             Vec::new()
         };
-        #[cfg(all(target_os = "linux", feature = "native-rime"))]
-        let native = self.rime_input_start.is_some();
-        let committed = self.select_candidate_on_backend(index, clipboard, imported, retention)?;
+        let committed = self.select_candidate_text(index, clipboard, imported, retention)?;
         let mut action = self.commit_action(committed, allow_micro_space);
         action.clipboard_commit = clipboard_commit;
         if eligible && (self.deferred.as_ref().is_some_and(|d| d.candidate.is_some())
@@ -4835,8 +3760,6 @@ impl EngineState {
                 text,
                 previous_char,
                 touch_hints,
-                #[cfg(all(target_os = "linux", feature = "native-rime"))]
-                native,
             });
             if let Some(learning) = &mut self.deferred { learning.undo = undo; }
             else { self.undo_commit = undo; }
@@ -4844,7 +3767,7 @@ impl EngineState {
         Ok(action)
     }
 
-    pub(crate) fn select_candidate_on_backend(
+    fn select_candidate_text(
         &mut self,
         index: usize,
         clipboard: &ClipboardManager,
@@ -4871,12 +3794,6 @@ impl EngineState {
                 canonical,
                 ..
             } => {
-                let prefix = self.confirmed_non_ascii_prefix();
-                let final_commit = if !is_clipboard && !prefix.is_empty() {
-                    format!("{}{}", self.convert_opencc(&prefix), commit_text)
-                } else {
-                    commit_text
-                };
                 if !is_clipboard {
                     self.learn_current_candidate(&canonical, index, imported, retention);
                     let code = self.base_code().to_owned();
@@ -4890,30 +3807,7 @@ impl EngineState {
                     self.reset_commit_context();
                 }
                 self.clear_composition_state();
-                Ok(Some(final_commit))
-            }
-            #[cfg(all(target_os = "linux", feature = "native-rime"))]
-            CandidateOrigin::Rime {
-                rime_page_idx,
-                canonical,
-                ..
-            } => {
-                if self.is_active_privacy_app() {
-                    self.clear_composition_state();
-                    return Ok(None);
-                }
-                let (Some(sid), Some(assets_dir)) =
-                    (self.rime_session_id, &self.resolved_assets_dir)
-                else {
-                    return Ok(None);
-                };
-                let snapshot = rime_ffi::with_runtime(
-                    assets_dir,
-                    &self.config.cache_dir,
-                    &self.config.data_dir,
-                    |rt| rt.select_candidate_on_current_page(sid, rime_page_idx),
-                )?;
-                Ok(self.apply_rime_selection(snapshot, &canonical, index, clipboard, imported, retention))
+                Ok(Some(commit_text))
             }
             CandidateOrigin::PureRust {
                 commit_text,
@@ -4922,12 +3816,6 @@ impl EngineState {
                 ..
             } => {
                 self.learn_current_candidate(&canonical, index, imported, retention);
-                let prefix = self.confirmed_non_ascii_prefix();
-                let final_commit = if !prefix.is_empty() {
-                    format!("{}{}", self.convert_opencc(&prefix), commit_text)
-                } else {
-                    commit_text
-                };
                 let base_code = self.base_code();
                 let base_len = base_code.len();
                 let remaining = base_code[consumed_len..].trim_start_matches(['\'', ' ']);
@@ -4966,7 +3854,7 @@ impl EngineState {
                     self.raw_cursor = self.raw_input.len();
                     self.process_key_pure_rust(0, clipboard, imported, retention)?;
                 }
-                Ok(Some(final_commit))
+                Ok(Some(commit_text))
             }
         }
     }
@@ -4988,29 +3876,16 @@ impl EngineState {
             .map(str::to_string)
             .unwrap_or_else(|| self.current_candidates[index].text.clone());
         self.invalidate_neural_rerank();
+        self.ranked_candidates.clear();
         retention.pin_word(&canonical);
-        #[cfg(all(target_os = "linux", feature = "native-rime"))]
-        if !self.rime_first_page.is_empty()
-            && self.current_page.page_index <= self.rime_first_page.len().saturating_sub(1) / self.current_page.page_size
-        {
-            if let Some(pos) = self.rime_first_page.iter().position(|(item, origin)| item.quick_paste_id.is_none() && origin.canonical() == canonical) {
-                let mut pair = self.rime_first_page.remove(pos);
-                pair.0.pinned = true;
-                let first_word = usize::from(self.rime_first_page.first().is_some_and(|(c, _)| c.quick_paste_id.is_some()));
-                self.rime_first_page.insert(first_word, pair);
-                self.show_rime_overlay_page();
-                return Ok(());
-            }
-        }
         let mut item = self.current_candidates.remove(index);
         item.pinned = true;
-        let first_word = usize::from(self.current_candidates.first().is_some_and(|c| c.quick_paste_id.is_some()));
-        self.current_candidates.insert(first_word, item);
+        self.current_candidates.insert(0, item);
         if index < self.candidate_origins.len() {
             let orig = self.candidate_origins.remove(index);
-            self.candidate_origins.insert(first_word, orig);
+            self.candidate_origins.insert(0, orig);
             let features = self.candidate_features.remove(index);
-            self.candidate_features.insert(first_word, features);
+            self.candidate_features.insert(0, features);
         }
         self.snapshot_revision = self.snapshot_revision.wrapping_add(1).max(1);
         for (i, c) in self.current_candidates.iter_mut().enumerate() {
@@ -5039,16 +3914,8 @@ impl EngineState {
         self.invalidate_neural_rerank();
         self.clue_source.retain(|(_, origin)| origin.canonical() != canonical);
         self.clue_chips.clear();
+        self.ranked_candidates.clear();
         retention.erase_word(&canonical);
-        #[cfg(all(target_os = "linux", feature = "native-rime"))]
-        if !self.rime_first_page.is_empty()
-            && self.current_page.page_index <= self.rime_first_page.len().saturating_sub(1) / self.current_page.page_size
-        {
-            self.rime_first_page.retain(|(item, origin)| item.quick_paste_id.is_some() || origin.canonical() != canonical);
-            self.rime_overlay_page = self.rime_overlay_page.min(self.rime_first_page.len().saturating_sub(1) / self.current_page.page_size);
-            self.show_rime_overlay_page();
-            return Ok(());
-        }
         self.current_candidates.remove(index);
         if index < self.candidate_origins.len() {
             self.candidate_origins.remove(index);
@@ -5116,7 +3983,9 @@ impl EngineState {
             active_clue: self.raw_input.split_once(';')
                 .filter(|(_, clue)| !clue.is_empty() && !self.is_passthrough_active())
                 .map(|(_, clue)| clue.to_owned()),
+            #[cfg(feature = "experimental-extensions")]
             living_spans: self.current_living_spans(),
+            utility_items: Vec::new(),
             candidates: page_items,
             page: self.current_page.clone(),
             paired_punctuation: None,
@@ -5170,14 +4039,17 @@ mod personalization_tests {
             let (mut e, clip, imp, mut r) = fixture();
             type_code(&mut e, "setting", &clip, &imp, &mut r);
             let item = e.current_candidates[0].clone();
+            assert_eq!(item.kind, CandidateKind::FunctionAction);
+            #[cfg(feature = "experimental-extensions")]
             assert!(matches!(item.effect, Some(CandidateEffect::RunShortcut { .. })));
             assert_ne!(item.candidate_id, 0);
             assert!(e.select_candidate_checked(0, Some(item.snapshot_revision), Some(item.candidate_id)).is_ok());
             assert!(e.select_candidate_checked(0, None, Some(item.candidate_id + 1)).is_err());
-            assert!(e.select_candidate_on_backend(0, &clip, &imp, &mut r).unwrap().is_none());
+            assert!(e.select_candidate_text(0, &clip, &imp, &mut r).unwrap().is_none());
             e.refresh_candidates(&clip, &imp, &mut r).unwrap();
             assert!(e.select_candidate_checked(0, Some(item.snapshot_revision), None).is_err());
             assert_eq!(e.current_candidates[0].candidate_id, item.candidate_id);
+            #[cfg(feature = "experimental-extensions")]
             if key == ',' {
                 e.current_candidates[0].function_action = None;
             } else {
@@ -5239,16 +4111,20 @@ mod personalization_tests {
             assert_eq!(e.raw_input(), raw);
             assert_eq!(e.current_candidates[0].text, expected, "{raw}");
             assert_eq!(e.current_candidates.last().unwrap().text, raw);
-            let spans = e.current_living_spans();
-            assert_eq!(spans.iter().map(|s| s.surface.as_str()).collect::<String>(), expected);
-            assert_eq!(spans.iter().map(|s| s.raw_code.as_str()).collect::<String>(), raw);
-            assert!(spans.iter().any(|s| s.lock == crate::living::SpanLock::Verbatim));
+            #[cfg(feature = "experimental-extensions")]
+            {
+                let spans = e.current_living_spans();
+                assert_eq!(spans.iter().map(|s| s.surface.as_str()).collect::<String>(), expected);
+                assert_eq!(spans.iter().map(|s| s.raw_code.as_str()).collect::<String>(), raw);
+                assert!(spans.iter().any(|s| s.lock == crate::living::SpanLock::Verbatim));
+            }
             let committed = e.process_key(32, 0, SwipeDir::None, &clip, &imp, &mut r).unwrap();
             assert_eq!(committed.commit_text.as_deref(), Some(expected));
         }
         type_code(&mut e, "nihaoX", &clip, &imp, &mut r);
         let back = e.process_key(8, 0, SwipeDir::None, &clip, &imp, &mut r).unwrap();
         assert_eq!(back.candidates[0].text, "你好");
+        #[cfg(feature = "experimental-extensions")]
         assert_eq!(back.living_spans[0].syllables, ["ni", "hao"]);
         assert!(!e.is_passthrough_active());
     }
@@ -5322,6 +4198,7 @@ mod personalization_tests {
         let narrowed = e.apply_clue_chip("女");
         assert_eq!(narrowed.candidates.len(), 3);
         assert_eq!(narrowed.active_clue.as_deref(), Some("女"));
+        #[cfg(feature = "experimental-extensions")]
         assert_eq!(narrowed.living_spans[0].raw_code, "yan");
         for code in ["nv", "lv", "yan;nv"] {
             e.clear_composition_state();
@@ -5332,6 +4209,7 @@ mod personalization_tests {
         }
     }
 
+    #[cfg(feature = "experimental-extensions")]
     #[test]
     fn living_scoped_terms_enter_word_graph_and_clear_on_focus() {
         let (mut e, clip, imp, mut r) = fixture();
@@ -5541,28 +4419,23 @@ mod personalization_tests {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
     #[test]
-    fn precision_keys_leave_native_rime_composition_cleanly() {
+    fn precision_keys_finish_composition_cleanly() {
         let (mut e, clip, imp, mut r) = fixture();
         e.resolved_assets_dir = resolve_assets_dir("");
         for (schema, code) in [(SchemaKind::RimeIce, "yisheng"), (SchemaKind::DoublePinyinFlypy, "yiug")] {
             e.set_schema(schema);
             for (key, expected) in [('[', "医"), (']', "生")] {
                 type_code(&mut e, code, &clip, &imp, &mut r);
-                assert!(e.rime_input_start.is_some());
                 assert_eq!(e.canonical_at(0), Some("医生"));
                 let action = e.process_key(key as u32, 0, SwipeDir::None, &clip, &imp, &mut r).unwrap();
                 assert_eq!(action.commit_text.as_deref(), Some(expected));
-                assert!(e.rime_input_start.is_none());
                 assert!(e.raw_input.is_empty());
             }
             type_code(&mut e, "ma", &clip, &imp, &mut r);
-            assert!(e.rime_input_start.is_some());
             e.process_key(KEY_LEFT, 0, SwipeDir::None, &clip, &imp, &mut r).unwrap();
             let cursor = e.raw_cursor;
             type_code(&mut e, "`", &clip, &imp, &mut r);
-            assert!(e.rime_input_start.is_none());
             assert_eq!((e.raw_input.as_str(), e.raw_cursor), ("ma`", cursor));
             type_code(&mut e, "1", &clip, &imp, &mut r);
             assert_eq!(e.canonical_at(0), Some("妈"));
@@ -5571,37 +4444,32 @@ mod personalization_tests {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
     #[test]
-    fn space_with_empty_filter_retains_native_confirmed_preedit() {
+    fn space_with_empty_filter_commits_only_the_remaining_preedit() {
         for (mode, reading, prefix, displayed) in [
             (OpenCcMode::Simplified, "ni", "你", "你"),
             (OpenCcMode::Traditional, "ma", "妈", "媽"),
         ] {
             let (mut e, clip, imp, mut r) = fixture();
             e.set_opencc_mode(mode);
-            let preedit = format!("{prefix}hao");
-            let raw_input = format!("{reading}hao");
-            e.sync_rime_preedit(&rime_ffi::RimeSnapshot {
-                commit_text: None,
-                cursor_utf8: preedit.len(),
-                preedit,
-                raw_cursor: raw_input.len(),
-                raw_input,
-                page_index: 0,
-                page_size: 5,
-                has_prev: false,
-                has_next: false,
-                candidates: Vec::new(),
-            });
+            type_code(&mut e, &format!("{reading}hao"), &clip, &imp, &mut r);
+            let idx = loop {
+                if let Some(i) = e.current_candidates.iter().position(|c| c.text == displayed) {
+                    break i;
+                }
+                assert!(e.current_page.has_next, "missing {displayed} for {reading}hao");
+                e.process_key(0xff56, 0, SwipeDir::None, &clip, &imp, &mut r).unwrap();
+            };
+            let partial = e.select_candidate_action(idx, &clip, &imp, &mut r).unwrap();
+            assert_eq!(partial.commit_text.as_deref(), Some(displayed));
             assert_eq!(e.pure_rust.confirmed_prefix, prefix);
             assert_eq!(e.raw_input, "hao");
 
             type_code(&mut e, "`zzzz", &clip, &imp, &mut r);
             assert!(e.current_candidates.is_empty());
-            assert_eq!(e.composing, format!("{displayed}hao`zzzz"));
+            assert_eq!(e.composing, "hao`zzzz");
             let action = e.process_key(0x20, 0, SwipeDir::None, &clip, &imp, &mut r).unwrap();
-            assert_eq!(action.commit_text, Some(format!("{displayed}hao`zzzz")));
+            assert_eq!(action.commit_text, Some("hao`zzzz".to_owned()));
             assert!(action.preedit.text.is_empty());
         }
     }
@@ -5830,10 +4698,10 @@ mod personalization_tests {
     fn passthrough_cursor_and_edits_stay_on_utf8_boundaries() {
         let (mut e, clip, imp, mut ret) = fixture();
         type_code(&mut e, "A猫B", &clip, &imp, &mut ret);
-        let action = e.set_preedit_cursor(2, &clip, &imp, &mut ret).unwrap();
+        let action = e.set_preedit_cursor(2);
         assert_eq!(action.preedit.cursor_utf8, 1);
         assert_eq!(action.candidates[0].comment, "En/Token");
-        assert_eq!(e.set_preedit_cursor(usize::MAX, &clip, &imp, &mut ret).unwrap().preedit.cursor_utf8, 5);
+        assert_eq!(e.set_preedit_cursor(usize::MAX).preedit.cursor_utf8, 5);
 
         let mut key = |key| e.process_key(key, 0, SwipeDir::None, &clip, &imp, &mut ret).unwrap();
         assert_eq!(key(KEY_LEFT).preedit.cursor_utf8, 4);
@@ -5854,13 +4722,11 @@ mod personalization_tests {
         assert!(empty.preedit.text.is_empty() && empty.candidates.is_empty());
     }
 
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
     #[test]
-    fn native_rime_cursor_edits_raw_input_and_matches_preedit() {
+    fn cursor_edits_raw_input_and_matches_preedit() {
         let (mut e, clip, imp, mut ret) = fixture();
         e.resolved_assets_dir = Some(resolve_assets_dir("").unwrap());
         type_code(&mut e, "nixao", &clip, &imp, &mut ret);
-        assert!(e.rime_input_start.is_some());
         let key = |e: &mut EngineState, key, ret: &mut RetentionEngine| {
             e.process_key(key, 0, SwipeDir::None, &clip, &imp, ret).unwrap()
         };
@@ -5871,7 +4737,7 @@ mod personalization_tests {
         assert_eq!(e.cursor_utf8, 0);
         assert_eq!(key(&mut e, KEY_END, &mut ret).preedit.cursor_utf8, e.composing.len());
 
-        let jumped = e.set_preedit_cursor(2, &clip, &imp, &mut ret).unwrap();
+        let jumped = e.set_preedit_cursor(2);
         assert_eq!(e.raw_cursor, 2);
         assert_eq!(&jumped.preedit.text[jumped.preedit.cursor_utf8..], "xao");
         key(&mut e, KEY_RIGHT, &mut ret);
@@ -5890,8 +4756,8 @@ mod personalization_tests {
 
         e.set_schema(SchemaKind::DoublePinyinFlypy);
         type_code(&mut e, "nihc", &clip, &imp, &mut ret);
-        let display = e.composing.find("hao").unwrap() + 1;
-        let jumped = e.set_preedit_cursor(display, &clip, &imp, &mut ret).unwrap();
+        let display = e.composing.find("hc").unwrap() + 1;
+        let jumped = e.set_preedit_cursor(display);
         assert_eq!((e.raw_input.as_str(), e.raw_cursor), ("nihc", 3));
         assert_eq!(&jumped.preedit.text[jumped.preedit.cursor_utf8..], "c");
     }
@@ -5905,13 +4771,13 @@ mod personalization_tests {
                 comment: String::new(),
                 pinned: false,
                 is_clipboard_shortcut: false,
-                quick_paste_id: None,
                 function_action: None,
                 shortcut_code: None,
                 frecency_score: 0.0,
                 ..CandidateItem::default()
             },
             CandidateOrigin::PureRust {
+                #[cfg(feature = "experimental-extensions")]
                 segments: Vec::new(),
                 consumed_len: code.len(),
                 lm_score: 0.0,
@@ -5938,7 +4804,7 @@ mod personalization_tests {
                     .unwrap()
                     .commit_text
             } else {
-                e.select_candidate_on_backend(0, &clip, &imp, &mut r)
+                e.select_candidate_text(0, &clip, &imp, &mut r)
                     .unwrap()
             };
             assert_eq!(first.as_deref(), Some("云"));
@@ -5949,7 +4815,7 @@ mod personalization_tests {
                 e.process_key(32, 0, SwipeDir::None, &clip, &imp, &mut r)
                     .unwrap();
             } else {
-                e.select_candidate_on_backend(0, &clip, &imp, &mut r)
+                e.select_candidate_text(0, &clip, &imp, &mut r)
                     .unwrap();
             }
             assert_eq!(e.speech_context_before(), "云璃");
@@ -5963,10 +4829,10 @@ mod personalization_tests {
             if let CandidateOrigin::PureRust { consumed_len, .. } = &mut e.candidate_origins[0] {
                 *consumed_len = 3;
             }
-            e.select_candidate_on_backend(0, &clip, &imp, &mut r)
+            e.select_candidate_text(0, &clip, &imp, &mut r)
                 .unwrap();
             offer(&mut e, "璃", "li");
-            e.select_candidate_on_backend(0, &clip, &imp, &mut r)
+            e.select_candidate_text(0, &clip, &imp, &mut r)
                 .unwrap();
             assert_eq!(r.user_phrases["云璃"].count, 2);
         }
@@ -5976,7 +4842,7 @@ mod personalization_tests {
         if let CandidateOrigin::PureRust { consumed_len, .. } = &mut e.candidate_origins[0] {
             *consumed_len = 5;
         }
-        e.select_candidate_on_backend(0, &clip, &imp, &mut r)
+        e.select_candidate_text(0, &clip, &imp, &mut r)
             .unwrap();
         assert_eq!(e.raw_input, "quchifan");
         assert_eq!(e.pure_rust.confirmed_prefix, "我要");
@@ -5985,48 +4851,18 @@ mod personalization_tests {
         assert_eq!(e.pure_rust.confirmed_prefix, "我要");
     }
 
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
-    #[test]
-    fn native_confirmed_prefix_retracts_when_preedit_returns_to_pinyin() {
-        let (mut e, _, _, _) = fixture();
-        let mut snap = rime_ffi::RimeSnapshot {
-            commit_text: None,
-            preedit: "我要qu chi fan".into(),
-            cursor_utf8: "我要qu chi fan".len(),
-            raw_input: "woyaoquchifan".into(),
-            raw_cursor: "woyaoquchifan".len(),
-            page_index: 0,
-            page_size: 5,
-            has_prev: false,
-            has_next: false,
-            candidates: Vec::new(),
-        };
-        e.sync_rime_preedit(&snap);
-        assert_eq!(e.pure_rust.confirmed_prefix, "我要");
-        assert_eq!(e.raw_input, "quchifan");
-        assert_eq!(e.raw_cursor, 8);
-        assert_eq!(e.raw_cursor_for_rime_preedit("我要qu ".len()), 2);
-        snap.preedit = "woyaoquchifan".into();
-        snap.cursor_utf8 = 2;
-        snap.raw_cursor = 2;
-        e.sync_rime_preedit(&snap);
-        assert!(e.pure_rust.confirmed_prefix.is_empty());
-        assert_eq!(e.raw_input, "woyaoquchifan");
-        assert_eq!(e.raw_cursor, 2);
-    }
-
     #[test]
     fn multi_character_regret_requires_exact_deletion_and_restores_context() {
         for deleted in [1, 2, 3] {
             let (mut e, clip, imp, mut r) = fixture();
             for (word, code) in [("请", "qing"), ("指导", "zhidao")] {
                 offer(&mut e, word, code);
-                e.select_candidate_on_backend(0, &clip, &imp, &mut r)
+                e.select_candidate_text(0, &clip, &imp, &mut r)
                     .unwrap();
             }
             e.notify_deleted_chars(deleted);
             offer(&mut e, "知道", "zhidao");
-            e.select_candidate_on_backend(0, &clip, &imp, &mut r)
+            e.select_candidate_text(0, &clip, &imp, &mut r)
                 .unwrap();
             if deleted == 2 {
                 assert_eq!(e.speech_context_before(), "请知道");
@@ -6108,7 +4944,7 @@ mod personalization_tests {
             let action = engine.process_key_pure_rust(0, &clipboard, &imported, &mut ret).unwrap();
             let index = action.candidates.iter().position(|c| c.text == "方案").unwrap();
             assert_eq!(
-                engine.select_candidate_on_backend(index, &clipboard, &imported, &mut ret).unwrap().as_deref(),
+                engine.select_candidate_text(index, &clipboard, &imported, &mut ret).unwrap().as_deref(),
                 Some("方案"),
             );
             engine.reset_commit_context();
@@ -6120,46 +4956,29 @@ mod personalization_tests {
         assert!(action.candidates.iter().all(|c| c.text != "方案"));
     }
 
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
     #[test]
-    fn native_selection_learns_only_after_commit_and_tracks_the_consumed_prefix() {
-        let (mut engine, clipboard, imported, mut ret) = fixture();
-        let snapshot = |preedit: &str, commit_text: Option<&str>| rime_ffi::RimeSnapshot {
-            commit_text: commit_text.map(str::to_owned),
-            preedit: preedit.into(),
-            cursor_utf8: preedit.len(),
-            raw_input: "ni'hao".into(),
-            raw_cursor: "ni'hao".len(),
-            page_index: 0,
-            page_size: 5,
-            has_prev: false,
-            has_next: false,
-            candidates: Vec::new(),
-        };
-        for commit in [false, true] {
-            engine.set_raw_input("ni'hao".into());
-            assert_eq!(
-                engine.apply_rime_selection(snapshot("你hao", None), "你", 0, &clipboard, &imported, &mut ret),
-                None,
-            );
+    fn partial_selection_tracks_only_consumed_code_and_learns_completed_phrases() {
+        for complete in [false, true] {
+            let (mut engine, clipboard, imported, mut ret) = fixture();
+            type_code(&mut engine, "ni'hao", &clipboard, &imported, &mut ret);
+            let index = engine.current_candidates.iter().position(|c| c.text == "你").unwrap();
+            let first = engine.select_candidate_action(index, &clipboard, &imported, &mut ret).unwrap();
+            assert_eq!(first.commit_text.as_deref(), Some("你"));
             assert_eq!(engine.raw_input, "hao");
             assert_eq!(engine.pending_phrase_code, "ni");
-            assert!(engine.speech_context_before().is_empty());
-            assert!(ret.code_preferences.is_empty());
-            if commit {
-                assert_eq!(
-                    engine.apply_rime_selection(snapshot("", Some("你好")), "好", 0, &clipboard, &imported, &mut ret).as_deref(),
-                    Some("你好"),
-                );
+            assert!(!ret.user_phrases.contains_key("你好"));
+            if complete {
+                let index = engine.current_candidates.iter().position(|c| c.text == "好").unwrap();
+                let last = engine.select_candidate_action(index, &clipboard, &imported, &mut ret).unwrap();
+                assert_eq!(last.commit_text.as_deref(), Some("好"));
+                assert_eq!(engine.speech_context_before(), "你好");
+                assert!(ret.user_phrases.contains_key("你好"));
             } else {
                 engine.process_key(27, 0, SwipeDir::None, &clipboard, &imported, &mut ret).unwrap();
                 assert!(engine.pending_phrase_code.is_empty());
-                assert!(ret.frecency.is_empty());
+                assert!(!ret.user_phrases.contains_key("你好"));
             }
         }
-        assert_eq!(engine.speech_context_before(), "你好");
-        assert!(ret.code_preferences["nihao"].contains_key("你好"));
-        assert!(!ret.code_preferences.contains_key("hao"));
     }
 
     #[test]
@@ -6322,6 +5141,7 @@ mod personalization_tests {
                 if candidate.text == "so" {
                     assert!(candidate.pinned);
                     assert_eq!(candidate.comment, "英文");
+                    assert_eq!(candidate.kind, CandidateKind::English);
                     return;
                 }
                 assert!(quanpin::matches_xiaohe_reading(&candidate.comment, "so"), "{candidate:?}");
@@ -6364,30 +5184,10 @@ mod personalization_tests {
         let (mut e, clip, mut imp, mut r) = fixture();
         e.set_raw_input("nihao".into());
         let run = |e: &mut EngineState, imp: &ImportedLexiconIndex, r: &mut RetentionEngine| {
-            let portable = e.process_key_pure_rust(0, &clip, imp, r).unwrap().candidates;
-            #[cfg(all(target_os = "linux", feature = "native-rime"))]
-            {
-                let snapshot = rime_ffi::RimeSnapshot {
-                    commit_text: None,
-                    preedit: "nihao".into(),
-                    cursor_utf8: 5,
-                    raw_input: "nihao".into(),
-                    raw_cursor: 5,
-                    page_index: 0,
-                    page_size: 5,
-                    has_prev: false,
-                    has_next: false,
-                    candidates: vec![rime_ffi::RimeRawCandidate {
-                        text: "你好".into(),
-                        comment: String::new(),
-                    }],
-                };
-                let native = e.apply_rime_snapshot(snapshot, false, false, &clip, imp, r);
-                assert_eq!(native.candidates[0].text, portable[0].text, "{:?}", native.candidates);
-            }
-            portable
+            e.refresh_candidates(&clip, imp, r).unwrap().candidates
         };
         let entry = |text: &str, weight| crate::imp::ImportedLexiconEntry {
+            coverage_only: false,
             text: text.into(),
             pinyin: "ni hao".into(),
             toned_pinyin: "nǐ hǎo".into(),
@@ -6448,21 +5248,13 @@ mod personalization_tests {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
     #[test]
-    fn native_merge_keeps_personal_prefixes_behind_full_readings() {
+    fn pinned_prefixes_stay_behind_full_readings() {
         let assets = crate::imp::polyphone::default_assets_dir_candidates().unwrap();
         let imp = ImportedLexiconIndex::new(Some(&assets));
-        for (schema, code, prefix, prefix_code, full, native_prefix) in [
-            (SchemaKind::RimeIce, "dibu", "地", "di", "底部", Some("地")),
-            (
-                SchemaKind::DoublePinyinFlypy,
-                "woycquka",
-                "我要",
-                "woyc",
-                "我要去卡",
-                None,
-            ),
+        for (schema, code, prefix, prefix_code, full) in [
+            (SchemaKind::RimeIce, "dibu", "地", "di", "底部"),
+            (SchemaKind::DoublePinyinFlypy, "woycquka", "我要", "woyc", "我要去卡"),
         ] {
             let (mut e, clip, _, mut r) = fixture();
             e.schema = schema;
@@ -6471,42 +5263,16 @@ mod personalization_tests {
             let now = RetentionEngine::now_epoch_ms();
             r.record_contextual_selection(prefix, prefix_code, None, None, now, 100.0, true);
             r.pin_word(prefix);
-            let mut candidates = vec![rime_ffi::RimeRawCandidate {
-                text: full.into(),
-                comment: String::new(),
-            }];
-            if let Some(word) = native_prefix {
-                candidates.push(rime_ffi::RimeRawCandidate {
-                    text: word.into(),
-                    comment: String::new(),
-                });
-            }
-            let snapshot = rime_ffi::RimeSnapshot {
-                commit_text: None,
-                preedit: code.into(),
-                cursor_utf8: code.len(),
-                raw_input: code.into(),
-                raw_cursor: code.len(),
-                page_index: 0,
-                page_size: 5,
-                has_prev: false,
-                has_next: false,
-                candidates,
-            };
-            let action = e.apply_rime_snapshot(snapshot, false, false, &clip, &imp, &r);
+            let action = e.refresh_candidates(&clip, &imp, &mut r).unwrap();
             assert_eq!(
                 action.candidates[0].text, full,
                 "{code}: {:?}",
                 action.candidates
             );
-            assert!(!e.candidate_origins.iter().any(|origin| matches!(origin, CandidateOrigin::PureRust { consumed_len, .. } if *consumed_len < code.len())));
-            if native_prefix.is_none() {
-                assert!(!action.candidates.iter().any(|c| c.text == prefix));
-            } else {
-                assert!(action
-                    .candidates
-                    .iter()
-                    .any(|c| c.text == prefix && c.pinned));
+            let mut page = action;
+            while !page.candidates.iter().any(|c| c.text == prefix && c.pinned) {
+                assert!(page.page.has_next, "missing pinned {prefix}");
+                page = e.process_key(0xff56, 0, SwipeDir::None, &clip, &imp, &mut r).unwrap();
             }
         }
     }
@@ -6574,6 +5340,7 @@ mod personalization_tests {
         // Fix the winning homophone so this tests boundaries rather than corpus ranking.
         let mut imported = ImportedLexiconIndex::new(None);
         imported.inject_hotwords(&[crate::imp::ImportedLexiconEntry {
+            coverage_only: false,
             text: "我几".into(),
             pinyin: "wo ji".into(),
             toned_pinyin: "wo ji".into(),
@@ -6762,7 +5529,7 @@ mod personalization_tests {
                     .map(|c| (&c.text, &c.comment, c.index))));
             let expected = first.candidates[10].text.clone();
             assert_eq!(
-                e.select_candidate_on_backend(10, &clip, &imp, &mut r)
+                e.select_candidate_text(10, &clip, &imp, &mut r)
                     .unwrap(),
                 Some(expected)
             );
@@ -6931,7 +5698,7 @@ mod personalization_tests {
             .any(|c| c.text == "项目管理" && c.comment == "简拼"));
         e.clear_composition_state();
         e.config.adaptive_learning = false;
-        let (overlay, _) = e.build_overlay_candidates(&clip, &imp, &r, false);
+        let (overlay, _) = e.build_overlay_candidates(&clip, &imp, &r);
         assert!(!overlay.iter().any(|(c, _)| c.comment == "简拼"));
     }
 
@@ -6955,39 +5722,6 @@ mod personalization_tests {
             e.current_candidates
         );
         e.clear_composition_state();
-
-        #[cfg(all(target_os = "linux", feature = "native-rime"))]
-        {
-            // Exercise the native overlay merge with a synthetic Rime snapshot.
-            e.set_raw_input(acronym.into());
-            let snapshot = rime_ffi::RimeSnapshot {
-                commit_text: None,
-                preedit: acronym.into(),
-                cursor_utf8: acronym.len(),
-                raw_input: acronym.into(),
-                raw_cursor: acronym.len(),
-                page_index: 0,
-                page_size: 5,
-                has_prev: false,
-                has_next: false,
-                candidates: vec![rime_ffi::RimeRawCandidate {
-                    text: "词".into(),
-                    comment: String::new(),
-                }],
-            };
-            let action = e.apply_rime_snapshot(snapshot, false, false, clip, imp, r);
-            assert!(
-                action
-                    .candidates
-                    .iter()
-                    .take(3)
-                    .any(|c| c.text == word && c.comment == "简拼"),
-                "native overlay {:?}: {acronym} -> {:?}",
-                e.schema,
-                action.candidates
-            );
-            e.clear_composition_state();
-        }
     }
 
     #[test]
@@ -7096,6 +5830,87 @@ mod personalization_tests {
                 assert!(r.context_bigrams[context].contains_key(expected));
             }
         }
+    }
+
+    #[test]
+    fn modified_paging_keys_preserve_composition() {
+        let (mut e, clip, imp, mut r) = fixture();
+        type_code(&mut e, "q", &clip, &imp, &mut r);
+        for modifiers in [4, 8, 12] {
+            for key in [KEY_PAGE_DOWN, KEY_EQUAL, KEY_PAGE_UP, KEY_MINUS] {
+                let action = e.process_key(key, modifiers, SwipeDir::None, &clip, &imp, &mut r).unwrap();
+                assert!(action.commit_text.is_none());
+                assert_eq!(action.page.page_index, 0);
+                assert_eq!(e.raw_input(), "q");
+            }
+        }
+    }
+
+    #[test]
+    fn paging_preserves_context_and_the_ranked_composition() {
+        for schema in [SchemaKind::RimeIce, SchemaKind::DoublePinyinFlypy] {
+            for (next, prev) in [(0xff56, 0xff55), ('=' as u32, '-' as u32)] {
+                let (mut e, clip, imp, mut r) = fixture();
+                e.set_schema(schema);
+                type_code(&mut e, "q", &clip, &imp, &mut r);
+                e.clear_composition_state();
+                offer(&mut e, "正", "zheng");
+                let mut key = |e: &mut EngineState, k| {
+                    e.process_key(k, 0, SwipeDir::None, &clip, &imp, &mut r).unwrap()
+                };
+                assert_eq!(key(&mut e, 32).commit_text.as_deref(), Some("正"));
+                let first = key(&mut e, 'q' as u32);
+                assert!(first.page.has_next);
+                assert_eq!(first.candidates[0].text, "确");
+                let second = key(&mut e, next);
+                assert_eq!(second.page.page_index, 1);
+                assert_eq!(e.speech_context_before(), "正");
+                // Expiring the prediction window must only affect the next decode.
+                e.last_committed_ms = RetentionEngine::now_epoch_ms().saturating_sub(7000);
+                let back = key(&mut e, prev);
+                assert_eq!(back.page.page_index, 0);
+                assert_eq!(e.speech_context_before(), "正");
+                assert!(back.candidates.iter().map(|c| (&c.text, &c.comment, c.candidate_id))
+                    .eq(first.candidates.iter().map(|c| (&c.text, &c.comment, c.candidate_id))));
+                assert_eq!(key(&mut e, 32).commit_text.as_deref(), Some("确"));
+            }
+        }
+    }
+
+    #[test]
+    fn navigation_and_edit_controls_do_not_become_text() {
+        let (mut e, clip, imp, mut r) = fixture();
+        offer(&mut e, "正", "zheng");
+        let mut key = |e: &mut EngineState, k| {
+            e.process_key(k, 0, SwipeDir::None, &clip, &imp, &mut r).unwrap()
+        };
+        key(&mut e, 32);
+        for code in ["", "q", "Ab"] {
+            e.clear_composition_state();
+            for ch in code.chars() {
+                key(&mut e, ch as u32);
+            }
+            let revision = e.snapshot_revision;
+            for k in [0xff52, 0xff54, 0xff09, 0xffbe, 0xffe1, 0xff55, KEY_LEFT, KEY_RIGHT, KEY_HOME, 8, KEY_END, KEY_DELETE] {
+                if code.is_empty() && k == 8 { continue; }
+                let action = key(&mut e, k);
+                assert_eq!(action.commit_text, None);
+                assert_eq!(e.raw_input(), code);
+                assert_eq!(e.speech_context_before(), "正");
+                assert_eq!(e.snapshot_revision, revision);
+            }
+        }
+        key(&mut e, 0xff08);
+        assert_eq!(e.raw_input(), "A");
+        key(&mut e, KEY_HOME);
+        key(&mut e, KEY_DELETE);
+        assert!(e.raw_input().is_empty());
+        assert_eq!(e.speech_context_before(), "正");
+        e.toggle_lang_mode();
+        assert_eq!(key(&mut e, 0xff56).commit_text, None);
+        assert_eq!(e.speech_context_before(), "正");
+        let literal = e.process_text_char('ｖ', 0, SwipeDir::None, &clip, &imp, &mut r).unwrap();
+        assert_eq!(literal.commit_text.as_deref(), Some("ｖ"));
     }
 
     #[test]
@@ -7386,7 +6201,7 @@ mod personalization_tests {
                         assert!(e.current_page.has_next, "grammar={with_grammar} {}: missing {part}", e.raw_input);
                         e.process_key_pure_rust('=' as u32, &clip, &imp, &mut ret).unwrap();
                     };
-                    let selection = e.select_candidate_on_backend(index, &clip, &imp, &mut ret).unwrap();
+                    let selection = e.select_candidate_text(index, &clip, &imp, &mut ret).unwrap();
                     committed.push_str(selection.as_deref().unwrap());
                 }
                 assert_eq!(committed, word);
@@ -7436,7 +6251,7 @@ mod personalization_tests {
                 };
                 let index = selected.unwrap_or_else(|| panic!("{schema:?} {}: missing {word}; {:?}",
                     e.raw_input, e.current_candidates));
-                let commit = e.select_candidate_on_backend(index, &clip, &imp, &mut ret).unwrap();
+                let commit = e.select_candidate_text(index, &clip, &imp, &mut ret).unwrap();
                 assert_eq!(commit.as_deref(), Some(word));
             }
             let learned = &ret.user_phrases["早上好"];
@@ -7467,7 +6282,7 @@ mod personalization_tests {
                 assert!(e.current_page.has_next, "missing {word} in {:?}", e.current_candidates);
                 e.process_key_pure_rust('=' as u32, &clip, &imp, &mut ret).unwrap();
             };
-            assert_eq!(e.select_candidate_on_backend(index, &clip, &imp, &mut ret).unwrap().as_deref(), Some(word));
+            assert_eq!(e.select_candidate_text(index, &clip, &imp, &mut ret).unwrap().as_deref(), Some(word));
         }
 
         // Low #1: z'sh'h learned preference recalls on zshh as well as zsh.
@@ -7481,7 +6296,7 @@ mod personalization_tests {
                 assert!(e.current_page.has_next, "missing {word} in {:?}", e.current_candidates);
                 e.process_key_pure_rust('=' as u32, &clip, &imp, &mut ret).unwrap();
             };
-            assert_eq!(e.select_candidate_on_backend(index, &clip, &imp, &mut ret).unwrap().as_deref(), Some(word));
+            assert_eq!(e.select_candidate_text(index, &clip, &imp, &mut ret).unwrap().as_deref(), Some(word));
         }
         assert!(ret.query_acronym_phrases("zshh").iter().any(|p| p.word == "早上好"));
 
@@ -7545,9 +6360,8 @@ mod personalization_tests {
         assert_eq!(recovered.1.canonical(), "你好");
     }
 
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
     #[test]
-    fn native_page_zero_promotes_contextual_prefix_with_portable_origin() {
+    fn first_page_promotes_contextual_prefix() {
         for (schema, mode, display) in [
             (SchemaKind::RimeIce, OpenCcMode::Simplified, "确"),
             (SchemaKind::RimeIce, OpenCcMode::Traditional, "確"),
@@ -7572,24 +6386,7 @@ mod personalization_tests {
             let six_half_lives_ms = (r.half_life_sec * 6_000.0) as u64;
             r.record_selection_at("去", now - six_half_lives_ms, 3.2);
             e.set_raw_input("q".into());
-            let snapshot = rime_ffi::RimeSnapshot {
-                commit_text: None,
-                preedit: "q".into(),
-                cursor_utf8: 1,
-                raw_input: "q".into(),
-                raw_cursor: 1,
-                page_index: 0,
-                page_size: 5,
-                has_prev: false,
-                has_next: false,
-                candidates: vec![rime_ffi::RimeRawCandidate {
-                    text: "去".into(),
-                    comment: String::new(),
-                }],
-            };
-            e.pure_rust.decode_calls.set(0);
-            let action = e.apply_rime_snapshot(snapshot, false, false, &clip, &imp, &r);
-            assert_eq!(e.pure_rust.decode_calls.get(), 1);
+            let action = e.refresh_candidates(&clip, &imp, &mut r).unwrap();
             assert_eq!(action.candidates[0].text, display);
             assert!(
                 matches!(&e.candidate_origins[0], CandidateOrigin::PureRust { consumed_len: 1, canonical, .. } if canonical == "确")
@@ -7602,28 +6399,11 @@ mod personalization_tests {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
     #[test]
-    fn native_page_zero_recovers_transposition_with_portable_commit_origin() {
-        let (mut e, clip, imp, r) = fixture();
-        // Synthetic native snapshot exercises merging without creating a Rime session.
+    fn first_page_recovers_transposition_with_commit_origin() {
+        let (mut e, clip, imp, mut r) = fixture();
         e.set_raw_input("nihoa".into());
-        let snapshot = rime_ffi::RimeSnapshot {
-            commit_text: None,
-            preedit: "nihoa".into(),
-            cursor_utf8: 5,
-            raw_input: "nihoa".into(),
-            raw_cursor: 5,
-            page_index: 0,
-            page_size: 5,
-            has_prev: false,
-            has_next: false,
-            candidates: vec![rime_ffi::RimeRawCandidate {
-                text: "你".into(),
-                comment: String::new(),
-            }],
-        };
-        let action = e.apply_rime_snapshot(snapshot, false, false, &clip, &imp, &r);
+        let action = e.refresh_candidates(&clip, &imp, &mut r).unwrap();
         assert_eq!(action.candidates[0].text, "你好");
         assert_eq!(action.candidates[0].comment, "纠错");
         assert_eq!(e.candidate_features[0][8], 1.0);
@@ -7646,6 +6426,7 @@ mod personalization_tests {
             assert!(words.len() <= 3);
         }
         imp.inject_hotwords(&[crate::imp::ImportedLexiconEntry {
+            coverage_only: false,
             text: "你好".into(),
             pinyin: "ni hu".into(),
             toned_pinyin: "nǐ hǔ".into(),
@@ -7698,11 +6479,11 @@ mod personalization_tests {
         });
         e.set_raw_input("d".into());
         let continuation = measure(&mut || {
-            std::hint::black_box(e.build_overlay_candidates(&clip, &imp, &r, false));
+            std::hint::black_box(e.build_overlay_candidates(&clip, &imp, &r));
         });
         e.set_raw_input("xmgl".into());
         let acronym = measure(&mut || {
-            std::hint::black_box(e.build_overlay_candidates(&clip, &imp, &r, false));
+            std::hint::black_box(e.build_overlay_candidates(&clip, &imp, &r));
         });
         eprintln!("warm query averages: typo={typo:?}, continuation={continuation:?}, acronym={acronym:?}");
         #[cfg(not(debug_assertions))]
@@ -8089,27 +6870,23 @@ mod personalization_tests {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
     #[test]
-    fn privacy_focus_clears_native_composition_and_resumes_rime_on_exit() {
+    fn privacy_focus_clears_composition_and_isolates_learning() {
         let (mut e, clip, imp, mut retention) = fixture();
         e.resolved_assets_dir = resolve_assets_dir("");
         e.set_schema(SchemaKind::RimeIce);
         e.on_app_focus("editor").unwrap();
         type_code(&mut e, "ni", &clip, &imp, &mut retention);
-        assert!(e.rime_input_start.is_some());
+        assert_eq!(e.raw_input, "ni");
 
         for app in ["org.keepassxc.KeePassXC", "editor"] {
             let before = retention.crdt_seq;
             e.on_app_focus_with_learning_flag(app, app == "editor").unwrap();
             assert!(e.is_active_privacy_app());
-            assert!(e.rime_input_start.is_none());
             assert!(e.raw_input.is_empty());
             assert!(e.current_candidates.is_empty());
 
             type_code(&mut e, "nihao", &clip, &imp, &mut retention);
-            assert!(e.rime_input_start.is_none());
-            assert!(e.candidate_origins.iter().all(|origin| !matches!(origin, CandidateOrigin::Rime { .. })));
             let index = e.current_candidates.iter().position(|c| c.text == "你好").unwrap();
             assert_eq!(
                 e.select_candidate_action(index, &clip, &imp, &mut retention).unwrap().commit_text.as_deref(),
@@ -8121,13 +6898,12 @@ mod personalization_tests {
             e.on_app_focus("editor").unwrap();
             assert!(e.raw_input.is_empty());
             type_code(&mut e, "ni", &clip, &imp, &mut retention);
-            assert!(e.rime_input_start.is_some());
+            assert!(!e.current_candidates.is_empty());
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
     #[test]
-    fn undo_candidate_commit_replays_native_rime_input() {
+    fn undo_candidate_commit_replays_input_in_both_schemas() {
         let (mut e, clip, imp, mut r) = fixture();
         e.config.undo_commit_on_backspace = true;
         e.resolved_assets_dir = resolve_assets_dir("");
@@ -8137,7 +6913,6 @@ mod personalization_tests {
         ] {
             e.set_schema(schema);
             type_code(&mut e, code, &clip, &imp, &mut r);
-            assert!(e.rime_input_start.is_some());
             let index = e.current_candidates.iter().position(|c| c.text == "你好").unwrap();
             let commit = e.select_candidate_action(index, &clip, &imp, &mut r).unwrap();
             assert_eq!(commit.commit_text.as_deref(), Some("你好"));
@@ -8145,7 +6920,6 @@ mod personalization_tests {
             assert_eq!(undo.undo_commit_text.as_deref(), Some("你好"));
             assert_eq!(e.raw_input, code);
             assert_eq!(e.raw_cursor, code.len());
-            assert!(e.rime_input_start.is_some());
             assert!(!undo.candidates.is_empty());
         }
     }
@@ -8217,6 +6991,7 @@ mod personalization_tests {
                 let candidate = e.current_candidates.iter().find(|c| c.text == word)
                     .unwrap_or_else(|| panic!("{raw}: {:?}", e.current_candidates));
                 assert_eq!(candidate.comment, comment);
+                assert_eq!(candidate.kind, CandidateKind::RadicalLookup);
                 let seq = r.crdt_seq;
                 let commit = e.select_candidate_action(candidate.index, &clip, &imp, &mut r).unwrap();
                 assert_eq!(commit.commit_text.as_deref(), Some(word));
@@ -8391,34 +7166,15 @@ mod personalization_tests {
         assert!(!learned[1].pinned);
     }
 
-    #[cfg(all(target_os = "linux", feature = "native-rime"))]
     #[test]
-    fn native_english_candidate_respects_pinned_order() {
+    fn english_candidate_respects_pinned_order() {
         let (mut engine, clipboard, _, mut retention) = fixture();
         let assets = default_assets_dir_candidates().unwrap();
         engine.pure_rust.reload_assets(Some(&assets));
         let imported = ImportedLexiconIndex::new(Some(&assets));
         let apply = |engine: &mut EngineState, retention: &RetentionEngine| {
-            let snapshot = rime_ffi::RimeSnapshot {
-                commit_text: None,
-                preedit: "ai".into(),
-                cursor_utf8: 2,
-                raw_input: "ai".into(),
-                raw_cursor: 2,
-                page_index: 0,
-                page_size: 5,
-                has_prev: false,
-                has_next: false,
-                candidates: ["爱", "AI", "矮", "哎"]
-                    .map(|text| rime_ffi::RimeRawCandidate {
-                        text: text.into(),
-                        comment: String::new(),
-                    })
-                    .to_vec(),
-            };
-            engine
-                .apply_rime_snapshot(snapshot, false, false, &clipboard, &imported, retention)
-                .candidates
+            engine.set_raw_input("ai".into());
+            engine.process_key_pure_rust_for_test(0, &clipboard, &imported, retention).unwrap().candidates
         };
 
         retention.pin_word("AI");
@@ -8465,7 +7221,7 @@ mod personalization_tests {
     }
 
     #[test]
-    fn public_set_raw_input_syncs_touch_hints_and_native_touch_uses_spatial_lattice() {
+    fn public_set_raw_input_syncs_touch_hints_and_touch_uses_spatial_lattice() {
         let (mut e, clip, imp, mut r) = fixture();
         e.set_raw_input("ni".into());
         assert_eq!(e.raw_input(), "ni");
@@ -8475,29 +7231,29 @@ mod personalization_tests {
         assert_eq!(e.raw_input(), "i");
         e.clear_composition_state();
 
-        // Even with real bundled Rime assets present on Linux, non-empty TouchKeyHint routes to spatial lattice.
+        // Non-empty touch hints use the spatial lattice with bundled dictionaries.
         let assets = crate::imp::polyphone::default_assets_dir_candidates().unwrap();
         let cfg = EngineConfig {
             schema: SchemaKind::RimeIce,
             assets_dir: assets.to_string_lossy().into_owned(),
             ..Default::default()
         };
-        let mut native_eng = EngineState::new(cfg);
-        let native_imp = ImportedLexiconIndex::new(Some(&assets));
-        let mut native_ret = RetentionEngine::default();
+        let mut bundled_eng = EngineState::new(cfg);
+        let bundled_imp = ImportedLexiconIndex::new(Some(&assets));
+        let mut bundled_ret = RetentionEngine::default();
         for (key, alt) in [(b'b', Some(b'n')), (b'i', None), (b'h', None), (b's', Some(b'a')), (b'o', None)] {
             let hint = alt.map_or_else(TouchKeyHint::default, |ch| {
                 TouchKeyHint::new(key, [Some(SpatialAlt { ch, penalty: 1.0 }), None])
             });
-            native_eng
-                .process_touch_key(u32::from(key), 0, SwipeDir::None, hint, &clip, &native_imp, &mut native_ret)
+            bundled_eng
+                .process_touch_key(u32::from(key), 0, SwipeDir::None, hint, &clip, &bundled_imp, &mut bundled_ret)
                 .unwrap();
         }
         assert_eq!(
-            native_eng.current_candidates.first().map(|c| c.text.as_str()),
+            bundled_eng.current_candidates.first().map(|c| c.text.as_str()),
             Some("你好"),
             "{:?}",
-            native_eng.current_candidates
+            bundled_eng.current_candidates
         );
     }
 

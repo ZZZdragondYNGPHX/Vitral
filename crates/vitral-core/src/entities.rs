@@ -1,25 +1,14 @@
 //! Structured clipboard entities and parameterized snippets. All spans are half-open UTF-8 byte ranges.
 
+pub(crate) use crate::eng::segmenter::url_prefix;
+use crate::eng::segmenter::{prefix, starts_ascii};
 use crate::ret::is_cjk;
 use chrono::{Datelike, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 
-#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FieldKind {
-    #[default]
-    General,
-    Phone,
-    Email,
-    Url,
-    Number,
-    Password,
-    Search,
-    Code,
-    Address,
-}
+pub use vitral_protocol::FieldKind;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -97,47 +86,8 @@ impl EntityKind {
     }
 }
 
-fn prefix(s: &str, keep: impl Fn(char) -> bool) -> &str {
-    &s[..s.len() - s.trim_start_matches(keep).len()]
-}
-
 fn digits(s: &str) -> &str {
     prefix(s, |c| c.is_ascii_digit())
-}
-
-fn starts_ascii(s: &str, pat: &str) -> bool {
-    s.get(..pat.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(pat))
-}
-
-pub(crate) fn url_prefix(s: &str) -> Option<&str> {
-    let www = starts_ascii(s, "www.");
-    if !www
-        && !["https://", "http://", "ftp://"]
-            .iter()
-            .any(|p| starts_ascii(s, p))
-    {
-        return None;
-    }
-    let mut url = prefix(s, |c| {
-        !c.is_whitespace() && !"，。！？、；：‘’“”【】《》（）<>\"'`".contains(c)
-    })
-    .trim_end_matches(['.', ',', ';', '!', '?', ':']);
-    for (left, right) in [('(', ')'), ('[', ']'), ('{', '}')] {
-        if url.ends_with(right) && url.matches(right).count() > url.matches(left).count() {
-            url = &url[..url.len() - 1];
-        }
-    }
-    let parsed = if www {
-        reqwest::Url::parse(&format!("https://{url}"))
-    } else {
-        reqwest::Url::parse(url)
-    };
-    parsed
-        .ok()?
-        .host_str()
-        .filter(|host| !host.is_empty() && *host != "www")?;
-    Some(url)
 }
 
 fn email_len(s: &str) -> Option<usize> {

@@ -520,6 +520,7 @@ mod tests {
             text,
             text.into(),
             comment,
+            if comment == "英文" { crate::CandidateKind::English } else { crate::CandidateKind::Typing },
             consumed_len,
             None,
         )
@@ -546,7 +547,7 @@ mod tests {
                 portable("他跑德很快", reading, code.len(), 9.0),
             ];
             assert!(engine
-                .neural_rerank_pool(&entries, code, &RetentionEngine::default(), 0)
+                .neural_rerank_pool(&entries, code, &crate::imp::ImportedLexiconIndex::new(None), &RetentionEngine::default(), 0)
                 .is_none());
         }
     }
@@ -563,7 +564,7 @@ mod tests {
             portable("他跑德很快", reading, code.len(), 9.5),
         ];
         let pool = engine
-            .neural_rerank_pool(&entries, code, &RetentionEngine::default(), 0)
+            .neural_rerank_pool(&entries, code, &crate::imp::ImportedLexiconIndex::new(None), &RetentionEngine::default(), 0)
             .unwrap();
         assert!(
             pool.rerank(&mut entries, &mut Cache::default(), |_, _, chars| {
@@ -640,7 +641,7 @@ mod tests {
         for (now_ms, expected) in [(7000, "他跑的很快"), (7001, "他跑得很快")] {
             let mut entries = entries.clone();
             let pool = engine
-                .neural_rerank_pool(&entries, code, &retention, now_ms)
+                .neural_rerank_pool(&entries, code, &crate::imp::ImportedLexiconIndex::new(None), &retention, now_ms)
                 .unwrap();
             pool.rerank(&mut entries, &mut cache, |input, positions, _| {
                 let sentence = [Some('他'), Some('跑'), None, Some('很'), Some('快')];
@@ -673,7 +674,7 @@ mod tests {
                 portable("他跑得很快", reading, code.len(), 9.0),
             ];
             let pool = engine
-                .neural_rerank_pool(&entries, code, &retention, 0)
+                .neural_rerank_pool(&entries, code, &crate::imp::ImportedLexiconIndex::new(None), &retention, 0)
                 .unwrap();
             let cache_generation = engine
                 .neural_rerank_cache

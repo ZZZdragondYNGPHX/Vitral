@@ -2,9 +2,9 @@
 use crate::{
     ai::local_llm::{LocalLlmEngine, LocalLlmRequest},
     error::VitralError,
-    memory::{AppStyleFingerprint, PrivacyPolicy},
+    PrivacyPolicy,
     models::LocalLlmModel,
-    ret::RetentionEngine,
+    ret::{is_cjk, RetentionEngine},
 };
 use parking_lot::Mutex;
 use serde::{de::Error as _, Deserialize, Serialize};
@@ -13,6 +13,101 @@ use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     path::PathBuf,
 };
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AppStyleFingerprint {
+    pub sample_count: u64,
+    pub avg_char_len: f32,
+    pub cjk_punct_ratio: f32,
+    pub english_mix_ratio: f32,
+    pub newline_ratio: f32,
+    pub polite_marker_ratio: f32,
+    pub question_ratio: f32,
+    pub manual_tone_override: Option<String>,
+}
+
+impl AppStyleFingerprint {
+    #[cfg(feature = "experimental-extensions")]
+    pub(crate) fn valid(&self) -> bool {
+        self.manual_tone_override.as_deref().is_none_or(safe_text)
+            && self.avg_char_len.is_finite()
+            && self.avg_char_len >= 0.0
+            && [
+                self.cjk_punct_ratio,
+                self.english_mix_ratio,
+                self.newline_ratio,
+                self.polite_marker_ratio,
+                self.question_ratio,
+            ]
+            .into_iter()
+            .all(|n| (0.0..=1.0).contains(&n))
+    }
+
+    pub fn observe_committed_text(
+        &mut self,
+        app_id: &str,
+        text: &str,
+        policy: &PrivacyPolicy,
+    ) -> bool {
+        if !policy.can_learn() || !safe_text(app_id) || !safe_text(text) {
+            return false;
+        }
+        self.sample_count = self.sample_count.saturating_add(1);
+        let n = self.sample_count as f32;
+        self.avg_char_len += (text.chars().count() as f32 - self.avg_char_len) / n;
+        let mixed = text.chars().any(is_cjk) && text.bytes().any(|b| b.is_ascii_alphabetic());
+        let polite = ["请", "您", "谢谢", "感谢", "麻烦", "辛苦", "敬请"]
+            .iter()
+            .any(|s| text.contains(s));
+        for (mean, present) in [
+            (
+                &mut self.cjk_punct_ratio,
+                text.contains(['，', '。', '！', '？', '、', '；', '：', '“', '”']),
+            ),
+            (&mut self.english_mix_ratio, mixed),
+            (&mut self.newline_ratio, text.contains('\n')),
+            (&mut self.polite_marker_ratio, polite),
+            (
+                &mut self.question_ratio,
+                text.contains(['?', '？']) || text.ends_with(['吗', '么']),
+            ),
+        ] {
+            *mean += (u8::from(present) as f32 - *mean) / n;
+        }
+        true
+    }
+
+    pub fn derived_tone(&self) -> &str {
+        if let Some(tone) = &self.manual_tone_override {
+            return tone;
+        }
+        if self.sample_count == 0 {
+            "尚无样本"
+        } else if self.polite_marker_ratio >= 0.5 {
+            if self.avg_char_len >= 24.0 {
+                "正式礼貌长句"
+            } else {
+                "简洁礼貌短句"
+            }
+        } else if self.english_mix_ratio >= 0.4 {
+            if self.avg_char_len <= 32.0 {
+                "简洁技术中英混排"
+            } else {
+                "详细技术中英混排"
+            }
+        } else if self.newline_ratio >= 0.5 {
+            "分行分段叙述"
+        } else if self.question_ratio >= 0.5 {
+            "口语询问为主"
+        } else if self.avg_char_len <= 16.0 {
+            "口语轻量短句"
+        } else if self.cjk_punct_ratio >= 0.5 {
+            "完整中文书面表达"
+        } else {
+            "口语长句叙述"
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]

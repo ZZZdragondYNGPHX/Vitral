@@ -379,7 +379,7 @@ impl AiClient {
         Ok(AiInlineResult {
             mode: request.mode,
             source_text: request.text.into(),
-            fact_warnings: crate::voice_edit::verify_fact_preservation(
+            fact_warnings: crate::ai::speech::verify_fact_preservation(
                 request.text,
                 &output.text,
                 edit.protected_entities,
@@ -799,7 +799,7 @@ pub struct InlineUpdate {
     #[serde(default)]
     pub truncated: bool,
     #[serde(default)]
-    pub fact_warnings: Vec<crate::voice_edit::FactGuardDiff>,
+    pub fact_warnings: Vec<crate::ai::speech::FactGuardDiff>,
 }
 
 #[derive(Serialize)]
@@ -1057,7 +1057,7 @@ impl InlineTasks {
                     }
                 })
                 .map(|output| {
-                    let warnings = crate::voice_edit::verify_fact_preservation(
+                    let warnings = crate::ai::speech::verify_fact_preservation(
                         &job.source,
                         &output.text,
                         &job.protected_entities,

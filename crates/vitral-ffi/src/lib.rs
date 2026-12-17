@@ -1525,58 +1525,45 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn select_candidate_purerust_preserves_confirmed_prefix() {
+    fn select_candidate_commits_each_segment_once_across_pages() {
         unsafe {
             let cfg = CString::new(r#"{"schema":"rime_ice"}"#).unwrap();
-            let mut engine: *mut VitralEngine = std::ptr::null_mut();
+            let mut engine = std::ptr::null_mut();
             assert_eq!(
                 vitral_init(cfg.as_ptr(), &mut engine, std::ptr::null_mut()),
                 VitralStatus::Ok
             );
 
-            let mut last_cands: Vec<serde_json::Value> = Vec::new();
-            for b in b"nihaoshouxiezhongwen" {
-                let res = vitral_process_key(engine, *b as u32, 0, VitralSwipeDir::None);
-                assert_eq!(res.status, VitralStatus::Ok);
-                let json = CStr::from_ptr(res.json_utf8).to_str().unwrap();
-                let v: serde_json::Value = serde_json::from_str(json).unwrap();
-                last_cands = v["candidates"].as_array().cloned().unwrap_or_default();
-                vitral_free_result(res);
-            }
-
-            let nihao_idx = last_cands
-                .iter()
-                .position(|c| c["text"].as_str() == Some("你好"))
-                .expect("expected partial '你好' candidate");
-
-            let partial_res = vitral_select_candidate(engine, nihao_idx);
-            assert_eq!(partial_res.status, VitralStatus::Ok);
-            let partial_json = CStr::from_ptr(partial_res.json_utf8).to_str().unwrap();
-            let partial_val: serde_json::Value = serde_json::from_str(partial_json).unwrap();
-            let after_cands = partial_val["candidates"].as_array().unwrap();
-            let pr_idx = after_cands
-                .iter()
-                .position(|c| c["comment"].as_str() == Some("shou xie zhong wen"))
-                .expect("expected contextual PureRust candidate after partial '你好'");
-            let expected = format!(
-                "你好{}",
-                after_cands[pr_idx]["text"].as_str().unwrap_or_default()
-            );
-            vitral_free_result(partial_res);
-
-            let sel_res = vitral_select_candidate(engine, pr_idx);
-            assert_eq!(sel_res.status, VitralStatus::Ok);
-            let sel_json = CStr::from_ptr(sel_res.json_utf8).to_str().unwrap();
-            let sel_val: serde_json::Value = serde_json::from_str(sel_json).unwrap();
-            assert_eq!(
-                sel_val["commit_text"].as_str(),
-                Some(expected.as_str()),
-                "vitral_select_candidate on PureRust candidate must preserve prefix"
-            );
-            vitral_free_result(sel_res);
-
+            let read_action = |result: VitralStringResult| {
+                assert_eq!(result.status, VitralStatus::Ok);
+                let action = serde_json::from_slice::<vitral_core::eng::InputAction>(
+                    CStr::from_ptr(result.json_utf8).to_bytes(),
+                );
+                vitral_free_result(result);
+                action.unwrap()
+            };
+            let key = |code| read_action(vitral_process_key(engine, code, 0, VitralSwipeDir::None));
+            let mut page = "nihaoshouxiezhongwen".bytes().map(|b| key(u32::from(b))).last().unwrap();
+            let index = loop {
+                if let Some(i) = page.candidates.iter().position(|c| c.text == "你好") {
+                    break i;
+                }
+                assert!(page.page.has_next, "expected partial '你好' candidate");
+                let previous = page.page.page_index;
+                page = key(0xff56);
+                assert!(page.page.page_index > previous);
+            };
+            let partial = read_action(vitral_select_candidate(engine, index));
+            assert!(partial.is_partial);
+            assert_eq!(partial.commit_text.as_deref(), Some("你好"));
+            assert_eq!(partial.preedit.text, "shouxiezhongwen");
+            let suffix = partial.candidates.iter().find(|c| c.comment == "shou xie zhong wen")
+                .expect("expected contextual candidate after partial '你好'");
+            let last = read_action(vitral_select_candidate(engine, suffix.index));
+            assert_eq!(last.commit_text.as_deref(), Some(suffix.text.as_str()));
+            assert!(!last.is_partial);
+            assert!(last.preedit.text.is_empty());
             vitral_shutdown(engine);
         }
     }

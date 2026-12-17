@@ -14,6 +14,7 @@ use std::rc::Rc;
 
 #[derive(Debug, Clone, Default)]
 pub struct QuanpinCandidate {
+    #[cfg(feature = "experimental-extensions")]
     pub(crate) scoped_sources: Vec<crate::memory::TermSourceRef>,
     pub text: String,
     pub score: f64,
@@ -73,6 +74,7 @@ impl Reading {
 
 #[derive(Debug, Clone)]
 struct WordEdge<'a> {
+    #[cfg(feature = "experimental-extensions")]
     source: Option<&'a crate::memory::TermSourceRef>,
     start: usize,
     end: usize,
@@ -81,6 +83,9 @@ struct WordEdge<'a> {
     lex_score: f64,
     split_penalty: f64,
     zero_split_penalty: f64,
+    // Exact dictionary frequency for this reading, zero for learned or inferred paths.
+    dictionary_weight: u64,
+    coverage_only: bool,
     is_imported: bool,
     spatial_edits: u8,
 }
@@ -740,6 +745,7 @@ fn join_ascii<'a>(buffer: &'a mut [u8], left: &str, right: &str) -> &'a str {
 pub(super) struct DecodeContext<'a> {
     pub left: &'a str,
     pub right: &'a str,
+    #[cfg(feature = "experimental-extensions")]
     pub terms: &'a [(String, String, f64, crate::memory::TermSourceRef)],
 }
 
@@ -863,6 +869,7 @@ pub(super) fn decode_quanpin_with_touch(
                 continue;
             };
             candidates.push(QuanpinCandidate {
+                #[cfg(feature = "experimental-extensions")]
                 scoped_sources: vec![],
                 text: word.to_owned(),
                 score,
@@ -1026,6 +1033,7 @@ fn decode_from_syllable_dag(
     context: DecodeContext<'_>,
     incoming: &mut Vec<Vec<BeamStep>>,
 ) -> Vec<QuanpinCandidate> {
+    let correcting = matches!(target, DecodeTarget::Correction);
     let (top_k, protected_input) = match target {
         DecodeTarget::WithPrefixes(top_k, protected_input) => (top_k, protected_input),
         DecodeTarget::Correction => (3, None),
@@ -1045,7 +1053,7 @@ fn decode_from_syllable_dag(
         None
     };
     // 1. Expand syllable paths of length 1..=max_word_syls into WordEdges per start offset
-    const MAX_WORD_SYLLABLES: usize = 10;
+    const MAX_WORD_SYLLABLES: usize = 12;
     const MAX_EXACT_PATHS_PER_START: usize = 1024;
     const MAX_PATHS_PER_START: usize = 256;
     const MAX_SPATIAL_PATHS_PER_START: [usize; 3] = [0, 64, 32];
@@ -1054,10 +1062,13 @@ fn decode_from_syllable_dag(
     const MAX_EDGES_PER_START: usize = 80;
     let imported = imported.filter(|index| !index.is_empty());
     let imported_chars = imported.map_or(0, ImportedLexiconIndex::max_hotword_chars);
+    #[cfg(feature = "experimental-extensions")]
+    let imported_chars = imported_chars.max(context.terms.iter().map(|(word, _, _, _)| word.chars().count()).max().unwrap_or(0));
     let max_word_syls = imported_chars
-        .max(context.terms.iter().map(|(word, _, _, _)| word.chars().count()).max().unwrap_or(0))
         .max(retention.map_or(0, |r| r.max_user_phrase_syllables()))
+        .max(corpus.max_word_chars())
         .clamp(6, MAX_WORD_SYLLABLES);
+    let exact_suffix_reachable = exact_suffix_reachability(dag);
     let mut word_edges: Vec<Vec<WordEdge>> = vec![Vec::new(); n];
     let mut full_span_readings = Vec::new();
     let mut readings = Vec::new();
@@ -1115,6 +1126,7 @@ fn decode_from_syllable_dag(
                 };
                 let mut added_for_span = 0usize;
 
+                #[cfg(feature = "experimental-extensions")]
                 if !context.terms.is_empty() && spatial_edits == 0 && cur_pen < 1.0 {
                     compact.clear();
                     compact.extend(cur_syls.iter().copied());
@@ -1127,7 +1139,7 @@ fn decode_from_syllable_dag(
                             start, end: cur_pos, text, reading: path_reading(&mut readings),
                             lex_score: 12.0 + 6.0 * (len - 1) as f64 + boost,
                             split_penalty: cur_pen + cur_zero_pen,
-                            zero_split_penalty: cur_zero_pen, is_imported: true, spatial_edits,
+                            zero_split_penalty: cur_zero_pen, dictionary_weight: 0, coverage_only: false, is_imported: true, spatial_edits,
                         });
                         added_for_span += 1;
                     }
@@ -1151,10 +1163,18 @@ fn decode_from_syllable_dag(
                             continue;
                         }
                         let w_chars = e.text.chars().count();
-                        let lex_score = ((e.weight as f64).max(1.0)).ln() * 1.4
-                            + 10.0
-                            + ((w_chars.saturating_sub(1)) as f64) * 7.5;
+                        let lex_score = if e.coverage_only {
+                            if correcting || spatial_edits > 0
+                                || !e.pinyin.split_whitespace().eq(cur_syls.iter().copied()) {
+                                continue;
+                            }
+                            1.0_f64.ln_1p() + 6.0 * w_chars.saturating_sub(1) as f64
+                        } else {
+                            (e.weight as f64).ln() * 1.4 + 10.0
+                                + w_chars.saturating_sub(1) as f64 * 7.5
+                        };
                         edges_from_start.push(WordEdge {
+                            #[cfg(feature = "experimental-extensions")]
                             source: None,
                             start,
                             end: cur_pos,
@@ -1163,22 +1183,24 @@ fn decode_from_syllable_dag(
                             lex_score,
                             split_penalty: spatial_pen + cur_pen,
                             zero_split_penalty: 0.0,
-                            is_imported: true,
+                            dictionary_weight: 0,
+                            coverage_only: e.coverage_only,
+                            is_imported: !e.coverage_only,
                             spatial_edits,
                         });
                         added_for_span += 1;
                     }
                 }
 
-                // Corpus entries for exact spaced syllable sequence (base corpus capped at 6 syllables)
+                // Corpus entries for exact spaced syllable sequence
                 spaced.clear();
                 spaced.push_str(cur_syls[0]);
                 for syllable in &cur_syls[1..] {
                     spaced.push(' ');
                     spaced.push_str(syllable);
                 }
-                if len <= 6 {
-                    let cands = corpus.spaced_pinyin_words(&spaced);
+                if len <= corpus.max_word_chars() {
+                    let cands = corpus.reading_entries(&spaced);
                     if cands.len() != 0 {
                         if start == 0
                             && cur_pos == n
@@ -1196,7 +1218,11 @@ fn decode_from_syllable_dag(
                             (false, true) => 12,
                             (false, false) => 8,
                         };
-                        for (word, weight) in cands.take(limit) {
+                        for entry in cands.take(limit) {
+                            if entry.coverage_only && (correcting || spatial_edits > 0) {
+                                continue;
+                            }
+                            let (word, weight) = (entry.word, entry.weight);
                             let is_erased =
                                 retention.is_some_and(|r| r.erased_words.contains(word));
                             if is_erased {
@@ -1210,6 +1236,7 @@ fn decode_from_syllable_dag(
                                 raw_ln + ((w_chars - 1) as f64) * 6.0
                             };
                             edges_from_start.push(WordEdge {
+                                #[cfg(feature = "experimental-extensions")]
                                 source: None,
                                 start,
                                 end: cur_pos,
@@ -1218,6 +1245,8 @@ fn decode_from_syllable_dag(
                                 lex_score,
                                 split_penalty: spatial_pen + cur_pen + cur_zero_pen,
                                 zero_split_penalty: cur_zero_pen,
+                                dictionary_weight: weight,
+                                coverage_only: entry.coverage_only,
                                 is_imported: false,
                                 spatial_edits,
                             });
@@ -1265,7 +1294,7 @@ fn decode_from_syllable_dag(
                         }
                         let mut full = None;
                         for (word, weight) in corpus
-                            .spaced_pinyin_words(reading)
+                            .core_words(reading)
                             .take(MAX_WORDS_PER_INITIAL_READING)
                         {
                             if retention.is_some_and(|r| r.erased_words.contains(word)) {
@@ -1275,14 +1304,25 @@ fn decode_from_syllable_dag(
                                 Reading::store(&mut readings, reading.split_whitespace())
                             });
                             edges_from_start.push(WordEdge {
+                                #[cfg(feature = "experimental-extensions")]
                                 source: None,
                                 start,
                                 end: cur_pos,
                                 text: word,
                                 reading: full,
                                 lex_score: (weight as f64 + 1.0).ln() + (len - 1) as f64 * 6.0,
-                                split_penalty: spatial_pen + cur_pen + cur_zero_pen + extra,
+                                // An initial-only leading word followed by a literal
+                                // suffix is one abbreviation, not multiple typos.
+                                split_penalty: if start == 0 && dag.exact_end == 0 && cur_pos < n
+                                    && exact_suffix_reachable[cur_pos] && cur_syls.iter().all(|s| is_initial(s))
+                                {
+                                    initial_penalty * 0.5
+                                } else {
+                                    spatial_pen + cur_pen + cur_zero_pen + extra
+                                },
                                 zero_split_penalty: cur_zero_pen,
+                                dictionary_weight: weight,
+                                coverage_only: false,
                                 is_imported: false,
                                 spatial_edits,
                             });
@@ -1312,6 +1352,7 @@ fn decode_from_syllable_dag(
                             0.5_f64.powf(age_sec / retention.half_life_sec.max(1.0))
                         };
                         edges_from_start.push(WordEdge {
+                            #[cfg(feature = "experimental-extensions")]
                             source: None,
                             start,
                             end: cur_pos,
@@ -1323,6 +1364,8 @@ fn decode_from_syllable_dag(
                                 + 10.0 * decay,
                             split_penalty: spatial_pen + cur_pen + cur_zero_pen,
                             zero_split_penalty: cur_zero_pen,
+                            dictionary_weight: 0,
+                            coverage_only: false,
                             is_imported: false,
                             spatial_edits,
                         });
@@ -1334,10 +1377,11 @@ fn decode_from_syllable_dag(
                 if spatial_edits == 0 && cur_syls.len() == 1 && added_for_span == 0 {
                     let prefix = cur_syls[0];
                     if let Some((word, weight)) = corpus
-                        .spaced_pinyin_words(prefix)
+                        .core_words(prefix)
                         .find(|(w, _)| !retention.is_some_and(|r| r.erased_words.contains(*w)))
                     {
                         edges_from_start.push(WordEdge {
+                            #[cfg(feature = "experimental-extensions")]
                             source: None,
                             start,
                             end: cur_pos,
@@ -1346,6 +1390,8 @@ fn decode_from_syllable_dag(
                             lex_score: ((weight as f64) + 1.0).ln() - 4.0,
                             split_penalty: spatial_pen + cur_pen + 4.0,
                             zero_split_penalty: 0.0,
+                            dictionary_weight: 0,
+                            coverage_only: false,
                             is_imported: false,
                             spatial_edits,
                         });
@@ -1353,6 +1399,7 @@ fn decode_from_syllable_dag(
                     }
                     if added_for_span == 0 {
                         edges_from_start.push(WordEdge {
+                            #[cfg(feature = "experimental-extensions")]
                             source: None,
                             start,
                             end: cur_pos,
@@ -1361,6 +1408,8 @@ fn decode_from_syllable_dag(
                             lex_score: 0.5,
                             split_penalty: spatial_pen + cur_pen + 12.0,
                             zero_split_penalty: 0.0,
+                            dictionary_weight: 0,
+                            coverage_only: false,
                             is_imported: false,
                             spatial_edits,
                         });
@@ -1676,8 +1725,24 @@ fn decode_from_syllable_dag(
                 } else {
                     0.0
                 };
+                // A coverage entry is already selectable by its spelling. Optional
+                // model evidence must not turn it into a high-frequency homophone.
+                let language_bonus = if edge.coverage_only {
+                    gram_score.min(0.0)
+                } else {
+                    gram_score + right_bonus + contextual_split_bonus
+                };
+                // Recover at most one segmentation penalty on a complete literal
+                // word. Leave prefixes and strong grammar collocations competitive.
+                let whole_word = if !correcting && pos == 0 && edge.end == n && edge.reading.len >= 4
+                    && edge.spatial_edits == 0 && !edge.coverage_only
+                    && edge.split_penalty <= if use_barriers { 0.0 } else { 0.5 }
+                    && edge.dictionary_weight >= 100
+                {
+                    (edge.dictionary_weight as f64).ln_1p().min(GAMMA_SEG)
+                } else { 0.0 };
                 let step_score =
-                    edge.lex_score + gram_score + right_bonus + frecency_bonus + contextual_split_bonus
+                    edge.lex_score + language_bonus + frecency_bonus + whole_word
                         - GAMMA_SEG
                         - edge.split_penalty
                         - cross_zero_pen;
@@ -1690,7 +1755,7 @@ fn decode_from_syllable_dag(
                     edge: u8::try_from(edge_index).expect("retained word edge limit"),
                     spatial_edits,
                     unsupported_boundaries: st.step.map_or(0, |step| {
-                        step.unsupported_boundaries.saturating_add(u8::from(gram_score <= 0.0))
+                        step.unsupported_boundaries.saturating_add(u8::from(edge.coverage_only || gram_score <= 0.0))
                     }),
                 });
             }
@@ -1759,6 +1824,7 @@ fn decode_from_syllable_dag(
             if !seen_texts.contains(edge.text) {
                 seen_texts.insert(edge.text.to_owned());
                 out.push(QuanpinCandidate {
+                    #[cfg(feature = "experimental-extensions")]
                     scoped_sources: edge.source.cloned().into_iter().collect(),
                     text: edge.text.to_owned(),
                     score: edge.lex_score - GAMMA_SEG - edge.split_penalty,
@@ -1782,7 +1848,9 @@ fn decode_from_syllable_dag(
     for (reading, zero_split) in full_span_readings {
         let limit = if reading.len == 1 { 120 } else { 48 };
         for (word, weight) in corpus
-            .spaced_pinyin_words(&reading.syllables(&readings).join(" "))
+            .reading_entries(&reading.syllables(&readings).join(" "))
+            .filter(|entry| !correcting || !entry.coverage_only)
+            .map(|entry| (entry.word, entry.weight))
             .filter(|(word, _)| !retention.is_some_and(|r| r.erased_words.contains(*word)))
             .take(limit)
         {
@@ -1825,6 +1893,7 @@ fn decode_from_syllable_dag(
         }
         if seen_texts.insert(word.to_owned()) {
             out.push(QuanpinCandidate {
+                #[cfg(feature = "experimental-extensions")]
                 scoped_sources: vec![],
                 text: word.to_owned(),
                 score: if zero_split {
@@ -1937,7 +2006,6 @@ fn decode_from_syllable_dag(
 
     // Keep full sentences first, then one best path per prefix and first-syllable homophones.
     // Prefixes are separate selectable spans and do not compete for the full-sentence beam.
-    let exact_suffix_reachable = exact_suffix_reachability(dag);
     let exact_prefix_edge = |edge: &WordEdge<'_>| {
         if !use_barriers {
             return true;
@@ -1982,6 +2050,7 @@ fn decode_from_syllable_dag(
         {
             seen_texts.insert(edge.text.to_owned());
             out.push(QuanpinCandidate {
+                #[cfg(feature = "experimental-extensions")]
                 scoped_sources: edge.source.cloned().into_iter().collect(),
                 text: edge.text.to_owned(),
                 score: edge.lex_score - edge.split_penalty
@@ -2008,7 +2077,7 @@ fn decode_from_syllable_dag(
         {
             continue;
         }
-        let words = corpus.spaced_pinyin_words(edge.reading.syllables(&readings)[0]);
+        let words = corpus.core_words(edge.reading.syllables(&readings)[0]);
         let max_raw_ln = words
             .clone()
             .next()
@@ -2023,6 +2092,7 @@ fn decode_from_syllable_dag(
         {
             if seen_texts.insert(word.to_owned()) {
                 out.push(QuanpinCandidate {
+                    #[cfg(feature = "experimental-extensions")]
                     scoped_sources: vec![],
                     text: word.to_owned(),
                     score: floor + (weight as f64 + 1.0).ln() - max_raw_ln,
@@ -2145,6 +2215,7 @@ fn beam_candidate<'a>(
     let text = std::mem::take(text);
     seen_texts.insert(text.clone());
     Some(QuanpinCandidate {
+        #[cfg(feature = "experimental-extensions")]
         scoped_sources: reverse_edges.iter().filter_map(|e| e.source.cloned()).collect(),
         text,
         score: step.score,
@@ -2269,6 +2340,7 @@ fn visit_dag_words(
         if flypy { index.xiaohe_entries(&compact) } else { index.quanpin_entries(&compact) }
     });
     let mut add = |word: &str, reading: &str, weight, count| {
+        // A coverage-only reading supplies no evidence for spelling corrections.
         if word.chars().all(crate::ret::is_cjk)
             && !retention.is_some_and(|r| r.erased_words.contains(word))
             && imported.is_none_or(|i| i.matches_reading(word, reading, false))
@@ -2279,7 +2351,7 @@ fn visit_dag_words(
     let mut spaced = String::new();
     visit_exact_readings(dag, flypy, |syllables| {
         write_spaced_reading(&mut spaced, syllables);
-        for entry in entries.iter().filter(|entry| entry.pinyin == spaced) {
+        for entry in entries.iter().filter(|entry| !entry.coverage_only && entry.pinyin == spaced) {
             add(&entry.text, &spaced, u64::from(entry.weight), 0);
         }
         if let Some(retention) = retention {
@@ -2287,7 +2359,7 @@ fn visit_dag_words(
                 add(&phrase.word, &spaced, 0, phrase.count);
             }
         }
-        for (word, weight) in corpus.spaced_pinyin_words(&spaced).take(24) {
+        for (word, weight) in corpus.core_words(&spaced).take(24) {
             add(word, &spaced, weight, 0);
         }
     });
@@ -2495,7 +2567,7 @@ fn correction_weights(
                     continue;
                 }
                 write_spaced_reading(spaced, syllables);
-                if let Some((_, weight)) = corpus.spaced_pinyin_words(spaced).next() {
+                if let Some((_, weight)) = corpus.core_words(spaced).next() {
                     tail_weight = tail_weight.max(weight);
                 }
             }
@@ -2557,7 +2629,7 @@ pub(super) fn append_initial_choices(
         if !syllable.starts_with(initial) {
             continue;
         }
-        for (word, weight) in corpus.spaced_pinyin_words(syllable).take(12) {
+        for (word, weight) in corpus.core_words(syllable).take(12) {
             if word.chars().count() != 1
                 || !word.chars().all(crate::ret::is_cjk)
                 || retention.is_some_and(|r| r.erased_words.contains(word))
@@ -2585,6 +2657,7 @@ pub(super) fn append_initial_choices(
     }
     candidates.extend(choices.into_iter().map(|(word, (weight, syllable))| {
         QuanpinCandidate {
+            #[cfg(feature = "experimental-extensions")]
             scoped_sources: vec![],
             text: word.to_owned(),
             score: (weight as f64).ln_1p() * 0.72 - INITIAL_PENALTY,
@@ -2647,7 +2720,7 @@ pub(super) fn ranked_abbreviations<'a>(
         // The abbreviation bucket is already capped by raw frequency. Search
         // the indexed readings too so phrase association can affect the shortlist.
         for reading in corpus.initial_readings(code) {
-            for (word, weight) in corpus.spaced_pinyin_words(reading)
+            for (word, weight) in corpus.core_words(reading)
                 .take_while(|(_, weight)| *weight >= HIGH_DICTIONARY_WEIGHT)
             {
                 add(word, weight);
@@ -2846,6 +2919,67 @@ mod regression_tests {
     use super::*;
 
     #[test]
+    fn coverage_never_supplies_correction_evidence_even_in_a_tail() {
+        let root = std::env::temp_dir().join(format!("vitral-tail-{}", std::process::id()));
+        let dir = root.join("rime/cn_dicts");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("base.dict.yaml"), "---\n...\n阿坝\ta ba\t1\n").unwrap();
+        std::fs::write(dir.join("supplement.dict.yaml"), "---\n...\n阿爸\ta ba\t0\n泥蒿\tni hao\t0\n").unwrap();
+        let corpus = RimeDictCorpus::load_or_fallback(Some(&root));
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(corpus.abbreviations("ab").collect::<Vec<_>>(), [("阿坝", 1)]);
+        assert_eq!(corpus.initial_readings("ab").collect::<Vec<_>>(), ["a ba"]);
+        assert!(corpus.initial_readings("nh").next().is_none());
+        let weights = |code| correction_weights(
+            "wonihaq", code, &build_quanpin_syllable_paths(code, false), false,
+            &corpus, None, None, &mut String::new(),
+        );
+        assert_eq!(weights("nihao"), (0, 0));
+        assert_eq!(weights("wonihao"), (0, 0));
+        assert_eq!(weights("aba"), (1, 0));
+        assert_eq!(weights("woaba"), (0, 1));
+    }
+
+    #[test]
+    fn grammar_bonus_follows_source_not_weight() {
+        let assets = crate::imp::polyphone::default_assets_dir_candidates().unwrap();
+        let gram = RimeGramDb::open_cached(&assets.join("rime/wanxiang-lts-zh-hans.gram")).unwrap();
+        let root = std::env::temp_dir().join(format!("vitral-gram-source-{}", std::process::id()));
+        let dir = root.join("rime/cn_dicts");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("base.dict.yaml"), "---\n...\n今天晚上\tjin tian wan shang\t1\n").unwrap();
+        std::fs::write(dir.join("supplement.dict.yaml"), "---\n...\n我们一起\two men yi qi\t0\n").unwrap();
+        let corpus = RimeDictCorpus::load_or_fallback(Some(&root));
+        std::fs::remove_dir_all(root).unwrap();
+        let score = |code, word: &str, model| decode_quanpin_context(
+            code, &corpus, model, None, None, 10, FuzzyPairs::NONE, false, "", TypoCorrectionLevel::Off,
+        ).into_iter().find(|c| c.text == word).unwrap().score;
+        assert!(score("jintianwanshang", "今天晚上", Some(&gram)) > score("jintianwanshang", "今天晚上", None));
+        assert_eq!(score("womenyiqi", "我们一起", Some(&gram)), score("womenyiqi", "我们一起", None));
+    }
+
+    #[test]
+    fn strong_grammar_can_outscore_a_frequent_homophone_and_its_prefix() {
+        let assets = crate::imp::polyphone::default_assets_dir_candidates().unwrap();
+        let gram = RimeGramDb::open_cached(&assets.join("rime/wanxiang-lts-zh-hans.gram")).unwrap();
+        let root = std::env::temp_dir().join(format!("vitral-grammar-{}", std::process::id()));
+        let dir = root.join("rime/cn_dicts");
+        std::fs::create_dir_all(&dir).unwrap();
+        // A frequent homophone competes with the well-attested 今天 + 晚上.
+        std::fs::write(dir.join("base.dict.yaml"),
+            "---\n...\n金田晚商\tjin tian wan shang\t6000\n今天\tjin tian\t501272\n晚上\twan shang\t500491\n吃饭\tchi fan\t500000\n"
+        ).unwrap();
+        let corpus = RimeDictCorpus::load_or_fallback(Some(&root));
+        std::fs::remove_dir_all(root).unwrap();
+        let best = |code, model| decode_quanpin_context(
+            code, &corpus, model, None, None, 10, FuzzyPairs::NONE, false, "", TypoCorrectionLevel::Off,
+        )[0].text.clone();
+        assert_eq!(best("jintianwanshang", None), "金田晚商");
+        assert_eq!(best("jintianwanshang", Some(&gram)), "今天晚上");
+        assert_eq!(best("jintianwanshangchifan", Some(&gram)), "今天晚上吃饭");
+    }
+
+    #[test]
     fn exact_quanpin_prefixes_require_viable_longer_syllables() {
         for (code, end, last, expected) in [
             ("jinian", 2, "ji", true),
@@ -2870,6 +3004,7 @@ mod regression_tests {
         // Fix the winning homophone so this tests boundaries rather than corpus ranking.
         let mut imported = ImportedLexiconIndex::new(None);
         imported.inject_hotwords(&[crate::imp::ImportedLexiconEntry {
+            coverage_only: false,
             text: "我几".into(),
             pinyin: "wo ji".into(),
             toned_pinyin: "wo ji".into(),
@@ -3008,6 +3143,7 @@ mod regression_tests {
     fn score_cap_only_removes_the_bonus_that_survives() {
         for cap in [12.0_f64, 9.0, 7.0] {
             let mut candidate = QuanpinCandidate {
+                #[cfg(feature = "experimental-extensions")]
                 scoped_sources: vec![],
                 text: "泥".into(),
                 score: 11.0,

@@ -1,7 +1,8 @@
 use crate::error::VitralError;
 use crate::models::{ModelPaths, VoiceRole};
 use crate::offline_guard::OfflineGuard;
-use crate::voice_edit::{self, FactGuardDiff, IncrementalVoiceBuffer, SpeechSpan};
+pub mod speech;
+use speech::{FactGuardDiff, IncrementalVoiceBuffer, SpeechSpan};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     OnceLock,
@@ -64,8 +65,14 @@ fn heavy_memory_policy(ram_mb: u64, power_save: bool) -> HeavyMemoryPolicy {
 
 #[cfg(any(feature = "native-onnx", feature = "native-voice", test))]
 fn current_heavy_memory_policy() -> HeavyMemoryPolicy {
-    static RAM_MB: OnceLock<u64> = OnceLock::new();
-    let ram_mb = *RAM_MB.get_or_init(crate::models::total_ram_mb);
+    // Windows already caches the host registration. Before registration, zero is provisional.
+    #[cfg(windows)]
+    let ram_mb = crate::models::total_ram_mb();
+    #[cfg(not(windows))]
+    let ram_mb = {
+        static RAM_MB: OnceLock<u64> = OnceLock::new();
+        *RAM_MB.get_or_init(crate::models::total_ram_mb)
+    };
     heavy_memory_policy(ram_mb, AI_POWER_SAVE.load(Ordering::Acquire))
 }
 
@@ -354,7 +361,7 @@ impl VoiceResult {
                 .map(|s| s.text.clone()),
         );
         let verify = |a: &str, b: &str| {
-            voice_edit::verify_fact_preservation(a, b, options.protected_entities, &locks)
+            speech::verify_fact_preservation(a, b, options.protected_entities, &locks)
         };
         let source = if has_locked_span {
             &self.transcript
@@ -372,7 +379,7 @@ impl VoiceResult {
         } else if mode == "off" {
             filtered
         } else {
-            let outcome = voice_edit::clean_and_self_correct(
+            let outcome = speech::clean_and_self_correct(
                 &filtered,
                 options.aliases,
                 options.protected_entities,
@@ -958,7 +965,7 @@ fn speech_chunk_end(samples: &[i16]) -> usize {
 pub(crate) fn sanitize_asr_transcript(raw: &str) -> String {
     let text = raw.trim();
     if text.chars().any(char::is_alphanumeric) {
-        voice_edit::filter_asr_hallucination(text).0
+        speech::filter_asr_hallucination(text).0
     } else {
         String::new()
     }
@@ -1024,7 +1031,7 @@ fn recognize_with_spans(
         }
     }
     let mut result = VoiceResult::empty(samples.len());
-    result.rms_level = voice_edit::compute_rms_level(samples);
+    result.rms_level = speech::compute_rms_level(samples);
     let decoded = if chunks.iter().any(|(_, _, speech, _)| speech.is_some()) {
         // Retry the entire utterance so a failed later chunk cannot mix two
         // backends or duplicate a previously decoded prefix.

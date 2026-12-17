@@ -7,12 +7,22 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val corpusFile = layout.buildDirectory.file("generated/corpus/rime/vitral-corpus.bin")
+val compileCorpus = tasks.register<Exec>("compileCorpus") {
+    val repo = rootProject.file("../..")
+    workingDir(repo)
+    inputs.dir(repo.resolve("assets/rime/cn_dicts"))
+    inputs.files(repo.resolve("Cargo.lock"), repo.resolve("Cargo.toml"))
+    inputs.dir(repo.resolve("crates/vitral-core/src/imp"))
+    inputs.file(repo.resolve("crates/vitral-cli/src/main.rs"))
+    outputs.file(corpusFile)
+    commandLine("cargo", "run", "--release", "--locked", "-p", "vitral-cli", "--",
+        "compile-corpus", "assets", corpusFile.get().asFile.absolutePath)
+}
 val bundledModels = tasks.register<Sync>("bundleModels") {
+    from(compileCorpus) { into("rime") }
     from(rootProject.file("../../assets")) {
-        include("rime/cn_dicts/8105.dict.yaml", "rime/cn_dicts/41448.dict.yaml",
-            "rime/cn_dicts/base.dict.yaml", "rime/cn_dicts/ext.dict.yaml", "rime/cn_dicts/others.dict.yaml",
-            "rime/en_dicts/en.dict.yaml", "rime/en_dicts/en_ext.dict.yaml",
-            "rime/en_dicts/cn_en.txt", "rime/en_dicts/cn_en_flypy.txt",
+        include("rime/en_dicts/**",
             "rime/radical_pinyin.dict.yaml",
             "rime/LICENSE", "opencc/**")
         exclude("**/.*.sha256")

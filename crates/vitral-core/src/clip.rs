@@ -433,7 +433,7 @@ pub fn copy_order(entry: &ClipboardEntry) -> (u64, &str) {
 }
 
 /// UI visibility is local to this keyboard session; dismissal survives restarts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuickPasteState {
     pub current_copy: Option<ClipboardEntry>,
     pub candidate_visible: bool,
@@ -443,7 +443,7 @@ pub struct QuickPasteState {
     pub last_seen_copy_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuickPasteConsumeResult {
     pub consumed: Option<ClipboardEntry>,
     pub state: QuickPasteState,
@@ -655,8 +655,8 @@ impl ClipboardManager {
         })
     }
 
-    pub(crate) fn quick_paste_id(&self) -> Option<&str> {
-        self.quick_paste.as_ref().map(|entry| entry.id.as_str())
+    pub(crate) fn matches_quick_paste(&self, expected_id: Option<&str>) -> bool {
+        expected_id.is_none_or(|id| self.quick_paste.as_ref().is_some_and(|entry| entry.id == id))
     }
 
     pub fn consume_quick_paste(&mut self) -> QuickPasteConsumeResult {

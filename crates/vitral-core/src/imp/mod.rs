@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use xiaohe::{normalize_syllable, pinyin_phrase_to_xiaohe, syllable_to_xiaohe};
+use xiaohe::{normalize_syllable, pinyin_phrase_to_xiaohe};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,6 +34,14 @@ pub struct ImportedLexiconEntry {
     pub toned_pinyin: String,
     pub xiaohe: String,
     pub weight: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub coverage_only: bool,
+}
+
+impl ImportedLexiconEntry {
+    fn priority(&self) -> (bool, u32) {
+        (!self.coverage_only, self.weight)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -249,6 +257,7 @@ pub struct ImportedLexiconIndex {
     by_quanpin: HashMap<String, Vec<ImportedLexiconEntry>>,
     by_xiaohe: HashMap<String, Vec<ImportedLexiconEntry>>,
     word_weights: HashMap<String, u32>,
+    max_chars: usize,
     unigram_counts: HashMap<u64, f32>,
     skipgram_counts: HashMap<u128, [f32; 6]>,
     total_skipgram_mass: f32,
@@ -271,6 +280,7 @@ impl ImportedLexiconIndex {
             by_quanpin: HashMap::new(),
             by_xiaohe: HashMap::new(),
             word_weights: HashMap::new(),
+            max_chars: 0,
             unigram_counts: HashMap::new(),
             skipgram_counts: HashMap::new(),
             total_skipgram_mass: 0.0,
@@ -309,56 +319,68 @@ impl ImportedLexiconIndex {
         if new_entries.is_empty() {
             return;
         }
+        // A Fcitx file can contain hundreds of thousands of entries.
+        let mut positions: HashMap<_, _> = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| ((e.text.clone(), e.pinyin.clone()), i))
+            .collect();
         for entry in new_entries {
-            let mut is_new_entry = true;
-            if let Some(existing) = self
-                .entries
-                .iter_mut()
-                .find(|e| e.text == entry.text && e.pinyin == entry.pinyin)
-            {
-                is_new_entry = false;
-                if entry.weight > existing.weight {
-                    *existing = entry.clone();
-                }
-            } else {
+            let pos = *positions
+                .entry((entry.text.clone(), entry.pinyin.clone()))
+                .or_insert(self.entries.len());
+            let is_new_entry = pos == self.entries.len();
+            let first_weighted = is_new_entry || self.entries[pos].coverage_only;
+            if is_new_entry {
                 self.entries.push(entry.clone());
+                self.max_chars = self.max_chars.max(entry.text.chars().count());
+            } else if entry.priority() > self.entries[pos].priority() {
+                self.entries[pos] = entry.clone();
+            } else {
+                continue;
             }
 
-            let compact_py: String = entry
-                .pinyin
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join("");
+            let compact_py: String = entry.pinyin.split_whitespace().collect::<Vec<_>>().join("");
             if !compact_py.is_empty() {
                 let list = self.by_quanpin.entry(compact_py).or_default();
-                if let Some(existing) = list.iter_mut().find(|e| e.text == entry.text) {
-                    if entry.weight > existing.weight {
+                if let Some(existing) = list
+                    .iter_mut()
+                    .find(|e| e.text == entry.text && e.pinyin == entry.pinyin)
+                {
+                    if entry.priority() > existing.priority() {
                         *existing = entry.clone();
                     }
                 } else {
                     list.push(entry.clone());
                 }
-                list.sort_by_key(|a| std::cmp::Reverse(a.weight));
+                list.sort_by_key(|a| std::cmp::Reverse(a.priority()));
             }
 
             if !entry.xiaohe.is_empty() {
                 let list = self.by_xiaohe.entry(entry.xiaohe.clone()).or_default();
-                if let Some(existing) = list.iter_mut().find(|e| e.text == entry.text) {
-                    if entry.weight > existing.weight {
+                if let Some(existing) = list
+                    .iter_mut()
+                    .find(|e| e.text == entry.text && e.pinyin == entry.pinyin)
+                {
+                    if entry.priority() > existing.priority() {
                         *existing = entry.clone();
                     }
                 } else {
                     list.push(entry.clone());
                 }
-                list.sort_by_key(|a| std::cmp::Reverse(a.weight));
+                list.sort_by_key(|a| std::cmp::Reverse(a.priority()));
             }
 
+            if entry.coverage_only {
+                continue;
+            }
             self.word_weights
                 .entry(entry.text.clone())
                 .and_modify(|w| *w = (*w).max(entry.weight))
                 .or_insert(entry.weight);
 
-            if !is_new_entry {
+            if !first_weighted {
                 continue;
             }
 
@@ -462,54 +484,18 @@ impl ImportedLexiconIndex {
         self.entries.is_empty()
     }
 
-    pub fn has_embedded_hotword_key(&self, compact_input: &str, is_xiaohe: bool) -> bool {
-        if self.entries.is_empty() || compact_input.is_empty() {
-            return false;
-        }
-        if is_xiaohe {
-            self.by_xiaohe.iter().any(|(k, v)| {
-                !k.is_empty()
-                    && k.len() < compact_input.len()
-                    && v.iter().any(|e| e.text.chars().count() >= 2)
-                    && compact_input
-                        .match_indices(k.as_str())
-                        .any(|(idx, _)| idx % 2 == 0)
-            })
-        } else {
-            self.by_quanpin.iter().any(|(k, v)| {
-                k.len() >= 3
-                    && k.len() < compact_input.len()
-                    && v.iter().any(|e| e.text.chars().count() >= 2)
-                    && compact_input.contains(k.as_str())
-            })
-        }
-    }
-
     /// An imported pronunciation takes precedence over the base dictionary for this word.
     pub fn matches_reading(&self, word: &str, input: &str, xiaohe: bool) -> bool {
         if !self.word_weights.contains_key(word) { return true; }
         let compact = input.replace([' ', '\''], "");
-        self.entries.iter().filter(|e| e.text == word).any(|e| {
+        self.entries.iter().filter(|e| !e.coverage_only && e.text == word).any(|e| {
             let key = if xiaohe { e.xiaohe.clone() } else { e.pinyin.replace(' ', "") };
             !key.is_empty() && (compact.starts_with(&key) || key.starts_with(&compact))
         })
     }
 
-    pub fn contains_hotword(&self, candidate_text: &str) -> bool {
-        if self.word_weights.is_empty() || candidate_text.is_empty() {
-            return false;
-        }
-        self.word_weights.iter().any(|(w, _)| {
-            w.chars().count() >= 2 && candidate_text.contains(w.as_str())
-        })
-    }
-
     pub fn max_hotword_chars(&self) -> usize {
-        self.word_weights
-            .keys()
-            .map(|w| w.chars().count())
-            .max()
-            .unwrap_or(0)
+        self.max_chars
     }
 
     pub fn export_hotwords(&self) -> Vec<ImportedLexiconEntry> {
@@ -809,6 +795,7 @@ pub fn compile_lexicon_file(
                 }
                 let ann = annotator.annotate_with_untoned_hint(&item.text, &item.syllables);
                 entries.push(ImportedLexiconEntry {
+                    coverage_only: false,
                     text: item.text,
                     pinyin: ann.untoned,
                     toned_pinyin: ann.toned,
@@ -836,6 +823,7 @@ pub fn compile_lexicon_file(
                     _ => annotator.annotate_text(&item.text),
                 };
                 entries.push(ImportedLexiconEntry {
+                    coverage_only: false,
                     text: item.text,
                     pinyin: ann.untoned,
                     toned_pinyin: ann.toned,
@@ -844,64 +832,27 @@ pub fn compile_lexicon_file(
                 });
             }
         }
-        LexiconFormat::Tsv => {
+        LexiconFormat::Tsv | LexiconFormat::Txt => {
+            let label = if format == LexiconFormat::Txt {
+                "TXT"
+            } else {
+                "TSV"
+            };
             if raw_bytes.contains(&0) {
-                return Err(VitralError::Parse("binary NUL byte in TSV lexicon".into()));
+                return Err(VitralError::Parse(format!(
+                    "binary NUL byte in {label} lexicon"
+                )));
             }
             let text_content = std::str::from_utf8(&raw_bytes)
-                .map_err(|_| VitralError::Parse("non-UTF-8 content in TSV lexicon".into()))?;
-            parse_tsv_lines(
+                .map_err(|_| VitralError::Parse(format!("non-UTF-8 content in {label} lexicon")))?;
+            parse_text_lines(
                 text_content,
+                format,
                 &annotator,
                 &mut entries,
                 &mut skipped_count,
                 &mut warnings,
             );
-        }
-        LexiconFormat::Txt => {
-            if raw_bytes.contains(&0) {
-                return Err(VitralError::Parse("binary NUL byte in TXT lexicon".into()));
-            }
-            let text_content = std::str::from_utf8(&raw_bytes)
-                .map_err(|_| VitralError::Parse("non-UTF-8 content in TXT lexicon".into()))?;
-
-            let has_tabs = text_content.lines().any(|l| {
-                let t = l.trim();
-                !t.is_empty() && !t.starts_with('#') && l.contains('\t')
-            });
-
-            if has_tabs {
-                parse_tsv_lines(
-                    text_content,
-                    &annotator,
-                    &mut entries,
-                    &mut skipped_count,
-                    &mut warnings,
-                );
-            } else {
-                for (idx, raw_line) in text_content.lines().enumerate() {
-                    let trimmed = raw_line.trim();
-                    if trimmed.is_empty() || trimmed.starts_with('#') {
-                        continue;
-                    }
-                    if !is_valid_lexicon_text(trimmed) || !trimmed.chars().all(is_cjk) {
-                        skipped_count += 1;
-                        warnings.push(format!(
-                            "txt line {}: skipped non-CJK or malformed line",
-                            idx + 1
-                        ));
-                        continue;
-                    }
-                    let ann = annotator.annotate_text(trimmed);
-                    entries.push(ImportedLexiconEntry {
-                        text: trimmed.to_string(),
-                        pinyin: ann.untoned,
-                        toned_pinyin: ann.toned,
-                        xiaohe: ann.xiaohe,
-                        weight: 500,
-                    });
-                }
-            }
         }
         LexiconFormat::Auto => unreachable!("detect_format resolves Auto"),
     }
@@ -909,10 +860,23 @@ pub fn compile_lexicon_file(
     // Deduplicate identical (text, pinyin) keeping highest weight while preserving relative order
     let mut best_by_key: HashMap<(String, String), usize> = HashMap::new();
     let mut deduped: Vec<ImportedLexiconEntry> = Vec::with_capacity(entries.len());
-    for entry in entries {
+    for mut entry in entries {
+        // Zero is a source-file convention only. Persist provenance explicitly
+        // so that a genuine weight of one remains a weighted import.
+        entry.coverage_only |= entry.weight == 0;
+        entry.weight = entry.weight.max(1);
+        if entry.coverage_only
+            && annotator
+                .corpus()
+                .spaced_pinyin_words(&entry.pinyin)
+                .any(|(word, _)| word == entry.text)
+        {
+            skipped_count += 1;
+            continue;
+        }
         let key = (entry.text.clone(), entry.pinyin.clone());
         if let Some(&pos) = best_by_key.get(&key) {
-            if entry.weight > deduped[pos].weight {
+            if entry.priority() > deduped[pos].priority() {
                 deduped[pos] = entry;
             }
         } else {
@@ -1064,8 +1028,9 @@ pub fn compile_and_index(
     Ok(finalize_compiled_lexicon_sync(compiled, sync_ctx))
 }
 
-fn parse_tsv_lines(
+fn parse_text_lines(
     content: &str,
+    format: LexiconFormat,
     annotator: &PolyphoneAnnotator,
     entries: &mut Vec<ImportedLexiconEntry>,
     skipped_count: &mut usize,
@@ -1076,11 +1041,30 @@ fn parse_tsv_lines(
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let cols: Vec<&str> = raw_line.split('\t').collect();
-        if cols.len() != 2 && cols.len() != 3 {
+        if format == LexiconFormat::Txt
+            && trimmed.chars().all(is_cjk)
+            && is_valid_lexicon_text(trimmed)
+        {
+            let ann = annotator.annotate_text(trimmed);
+            entries.push(ImportedLexiconEntry {
+                coverage_only: false,
+                text: trimmed.to_owned(),
+                pinyin: ann.untoned,
+                toned_pinyin: ann.toned,
+                xiaohe: ann.xiaohe,
+                weight: 500,
+            });
+            continue;
+        }
+        let cols: Vec<&str> = if raw_line.contains('\t') {
+            raw_line.split('\t').collect()
+        } else {
+            trimmed.split_whitespace().collect()
+        };
+        if cols.len() != 3 && !(raw_line.contains('\t') && cols.len() == 2) {
             *skipped_count += 1;
             warnings.push(format!(
-                "tsv line {}: expected 2 or 3 tab-separated columns, got {}",
+                "tsv line {}: expected TSV or Fcitx word, pinyin and weight, got {}",
                 idx + 1,
                 cols.len()
             ));
@@ -1099,7 +1083,7 @@ fn parse_tsv_lines(
         }
         let weight = if cols.len() == 3 {
             match cols[2].trim().parse::<u32>() {
-                Ok(w) => w.max(1),
+                Ok(w) => w,
                 Err(_) => {
                     *skipped_count += 1;
                     warnings.push(format!(
@@ -1116,6 +1100,7 @@ fn parse_tsv_lines(
 
         let syls: Vec<String> = code
             .split_whitespace()
+            .flat_map(|token| token.split('\''))
             .map(normalize_syllable)
             .filter(|s| !s.is_empty())
             .collect();
@@ -1131,8 +1116,8 @@ fn parse_tsv_lines(
         } else {
             ann.xiaohe
         };
-        let _ = syllable_to_xiaohe;
         entries.push(ImportedLexiconEntry {
+            coverage_only: false,
             text: text.to_string(),
             pinyin: ann.untoned,
             toned_pinyin: ann.toned,
@@ -1150,4 +1135,34 @@ fn hex_encode(bytes: &[u8]) -> String {
         s.push(HEX[(b & 0x0f) as usize] as char);
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coverage_promotion_populates_pmi_once_even_when_weights_tie() {
+        let coverage = ImportedLexiconEntry {
+            text: "蓝枢引擎".into(), pinyin: "lan shu yin qing".into(),
+            toned_pinyin: String::new(), xiaohe: "ljuuybqk".into(),
+            weight: 1, coverage_only: true,
+        };
+        for weight in [1, 5000] {
+            let weighted = ImportedLexiconEntry { coverage_only: false, weight, ..coverage.clone() };
+            let mut promoted = ImportedLexiconIndex::new(None);
+            promoted.inject_hotwords(std::slice::from_ref(&coverage));
+            assert!(!promoted.has_skipgrams());
+            assert!(promoted.lookup_imported_score(&coverage.text).is_none());
+            promoted.inject_hotwords(std::slice::from_ref(&weighted));
+            promoted.inject_hotwords(std::slice::from_ref(&weighted));
+            let mut direct = ImportedLexiconIndex::new(None);
+            direct.inject_hotwords(std::slice::from_ref(&weighted));
+            assert!(promoted.has_skipgrams());
+            assert_eq!(promoted.total_skipgram_mass, direct.total_skipgram_mass);
+            assert_eq!(promoted.skipgram_pmi_chars(&['蓝','枢'], &['引','擎']),
+                       direct.skipgram_pmi_chars(&['蓝','枢'], &['引','擎']));
+            assert_eq!(promoted.export_entries(), [weighted]);
+        }
+    }
 }

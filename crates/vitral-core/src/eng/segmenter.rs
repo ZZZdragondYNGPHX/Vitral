@@ -1,8 +1,47 @@
 //! Lossless lexical segmentation before phonetic decoding. Ranges are half-open.
 
 use super::english::lookup_core_english;
-use crate::{entities::url_prefix, imp::xiaohe::canonical_syllable_set, ret::is_cjk};
+use crate::{imp::xiaohe::canonical_syllable_set, ret::is_cjk};
 use serde::{Deserialize, Serialize};
+
+pub(crate) fn prefix(s: &str, keep: impl Fn(char) -> bool) -> &str {
+    &s[..s.len() - s.trim_start_matches(keep).len()]
+}
+
+pub(crate) fn starts_ascii(s: &str, pat: &str) -> bool {
+    s.get(..pat.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(pat))
+}
+
+pub(crate) fn url_prefix(s: &str) -> Option<&str> {
+    let www = starts_ascii(s, "www.");
+    if !www
+        && !["https://", "http://", "ftp://"]
+            .iter()
+            .any(|p| starts_ascii(s, p))
+    {
+        return None;
+    }
+    let mut url = prefix(s, |c| {
+        !c.is_whitespace() && !"，。！？、；：‘’“”【】《》（）<>\"'`".contains(c)
+    })
+    .trim_end_matches(['.', ',', ';', '!', '?', ':']);
+    for (left, right) in [('(', ')'), ('[', ']'), ('{', '}')] {
+        if url.ends_with(right) && url.matches(right).count() > url.matches(left).count() {
+            url = &url[..url.len() - 1];
+        }
+    }
+    let parsed = if www {
+        reqwest::Url::parse(&format!("https://{url}"))
+    } else {
+        reqwest::Url::parse(url)
+    };
+    parsed
+        .ok()?
+        .host_str()
+        .filter(|host| !host.is_empty() && *host != "www")?;
+    Some(url)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

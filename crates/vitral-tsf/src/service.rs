@@ -12,7 +12,7 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
     time::{Duration, Instant},
 };
-use vitral_core::windows_host::PipeClient;
+use vitral_host_win::windows_host::PipeClient;
 use windows::{
     core::*,
     Win32::{
@@ -266,9 +266,9 @@ impl View {
             "idx":index, "candidate_id":c["candidate_id"].as_u64()?,
             "snapshot_revision":c["snapshot_revision"].as_u64()?
         }));
-        action.text_allowed = c["function_action"].is_null() && (c["effect"].is_null() ||
-            serde_json::from_value::<vitral_core::palette::CandidateEffect>(c["effect"].clone())
-                .is_ok_and(|effect| effect.is_committable_text()));
+        action.text_allowed = c["kind"] != "function_action" && c["function_action"].is_null() && (c["effect"].is_null() ||
+            matches!(c["effect"]["type"].as_str(),
+                Some("commit_text" | "insert_entity" | "insert_template" | "eval_result")));
         Some(action)
     }
     fn panel_state(&self) -> PanelState {

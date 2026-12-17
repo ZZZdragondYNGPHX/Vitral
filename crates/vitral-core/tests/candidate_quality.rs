@@ -485,6 +485,7 @@ fn required_assets() -> PathBuf {
         "cn_dicts/41448.dict.yaml",
         "cn_dicts/base.dict.yaml",
         "cn_dicts/ext.dict.yaml",
+        "cn_dicts/tencent.dict.yaml",
         "cn_dicts/others.dict.yaml",
         "en_dicts/en.dict.yaml",
         "en_dicts/en_ext.dict.yaml",
@@ -1080,6 +1081,310 @@ fn warmed_candidate_query_latency_percentiles() {
                 }
             }
             report_latency(&format!("{schema:?} {length}"), &mut samples);
+        }
+    }
+}
+
+#[test]
+fn bundled_corpus_startup() {
+    use vitral_core::imp::polyphone::RimeDictCorpus;
+    let assets = required_assets();
+    let load = |cache: &Path, label: &str| {
+        let start = Instant::now();
+        let corpus = RimeDictCorpus::load_or_fallback_with_cache(Some(&assets), Some(cache));
+        eprintln!(
+            "corpus {label}: {:.2} ms",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+        for (reading, word) in [
+            ("ji qi xue xi kuang jia", "机器学习框架"),
+            ("ji qi xue xi shi zhan", "机器学习实战"),
+            ("zi shi ying xue xi", "自适应学习"),
+            ("ju ti wen ti ju ti fen xi", "具体问题具体分析"),
+        ] {
+            assert!(
+                corpus
+                    .spaced_pinyin_words(reading)
+                    .any(|pair| pair == (word, 1)),
+                "{word}"
+            );
+        }
+    };
+    const CACHE: &str = "VITRAL_QUALITY_MMAP_CACHE";
+    if let Some(cache) = std::env::var_os(CACHE) {
+        load(Path::new(&cache), "mmap");
+        return;
+    }
+    let scratch = Scratch::new();
+    let bundle = assets.join("rime/vitral-corpus.bin");
+    load(&scratch.0, if bundle.exists() { "bundled" } else { "cold" });
+    let cache = fs::read_dir(&scratch.0).unwrap().next()
+        .map_or(bundle, |entry| entry.unwrap().path());
+    let metadata = fs::metadata(&cache).unwrap();
+    eprintln!("corpus cache: {} bytes", metadata.len());
+    // A new process cannot satisfy the second load from the in-memory Arc.
+    assert!(std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "bundled_corpus_startup", "--nocapture"])
+        .env(CACHE, &scratch.0)
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(
+        metadata.modified().unwrap(),
+        fs::metadata(cache).unwrap().modified().unwrap()
+    );
+}
+
+#[test]
+fn exact_readings_and_personal_order_survive_idiom_suggestions() {
+    use vitral_core::eng::CandidateKind;
+    use vitral_core::imp::xiaohe::pinyin_phrase_to_xiaohe;
+    let assets = required_assets();
+    let mut kb = Keyboard::new(&assets);
+    assert!(kb.imported.corpus().initial_readings("ab").any(|r| r == "a ba"));
+    assert!(kb.imported.corpus().spaced_pinyin_words("a ba").any(|p| p == ("阿坝", 1)));
+    for schema in SCHEMAS {
+        let code = |reading: &str| match schema {
+            RimeIce => reading.replace(' ', ""),
+            DoublePinyinFlypy => pinyin_phrase_to_xiaohe(reading),
+        };
+        let reading = "gao shan jing xing";
+        let items = kb.query(schema, &code(reading));
+        let exact: Vec<_> = items.iter().filter(|c| c.text == "高山景行").collect();
+        assert_eq!(exact.len(), 1, "{schema:?} {:?}", preview(&items, 9));
+        assert_eq!(exact[0].kind, CandidateKind::Typing);
+        assert_eq!(exact[0].comment, reading);
+        for (reading, phrase) in [
+            ("yi ting yi ma", "一厅一卫"),
+            ("yi shi san ma", "一式三份"),
+            ("yi ka duo ma", "一卡多号"),
+            ("zhong guo kuang ma", "中国矿大"),
+            ("bei jing da feng", "北京大学"),
+            ("wo men yi jing", "我们一起"),
+            ("jin tian wan fan", "今天晚上"),
+        ] {
+            let items = kb.query(schema, &code(reading));
+            assert!(!items.iter().any(|c| c.kind == CandidateKind::IdiomSuggestion && c.text == phrase),
+                "{schema:?} {reading} {:?}", preview(&items, 9));
+        }
+        let input = code("shi sui ru wei");
+        kb.retention.record_selection_at("十岁入围", RetentionEngine::now_epoch_ms(), 1.0);
+        let items = kb.query(schema, &input);
+        assert_eq!(items[0].text, "十岁入围");
+        assert!(items[0].frecency_score > 0.0);
+        assert_eq!(items[1].kind, CandidateKind::IdiomSuggestion);
+        assert_eq!(items[1].text, "食髓知味");
+        assert_eq!(items[1].comment, "建议 · shi sui zhi wei");
+        kb.retention.erase_word("食髓知味");
+        let without = kb.query(schema, &input);
+        assert!(without[0].frecency_score > 0.0);
+        let ordinary: Vec<_> = items.iter().filter(|c| c.kind != CandidateKind::IdiomSuggestion)
+            .map(|c| c.text.as_str()).collect();
+        assert_eq!(ordinary, without.iter().take(ordinary.len()).map(|c| c.text.as_str()).collect::<Vec<_>>());
+        kb.retention = RetentionEngine::default();
+    }
+}
+
+#[test]
+fn installed_candidate_matrix() {
+    use vitral_core::eng::CandidateKind;
+    use vitral_core::imp::xiaohe::pinyin_phrase_to_xiaohe;
+    let assets = required_assets();
+    let scratch = Scratch::new();
+    let idioms = [
+        ("shi sui ru wei", "shi sui zhi wei", "食髓知味"),
+        ("yi xin yi ma", "yi xin yi yi", "一心一意"),
+        ("yi ju liang ma", "yi ju liang de", "一举两得"),
+        ("hua long dian ma", "hua long dian jing", "画龙点睛"),
+        ("zi xiang mao ma", "zi xiang mao dun", "自相矛盾"),
+        ("xue zhong song ma", "xue zhong song tan", "雪中送炭"),
+        ("yi fan fen shun", "yi fan feng shun", "一帆风顺"),
+        ("hua she tian zhu", "hua she tian zu", "画蛇添足"),
+        ("shou zhu dai du", "shou zhu dai tu", "守株待兔"),
+        ("wang yang bu lou", "wang yang bu lao", "亡羊补牢"),
+    ];
+    for gram in [false, true] {
+        let mut kb = Keyboard::new(&assets);
+        let mut models = vitral_core::models::ModelPaths::default();
+        if gram {
+            let path = assets.join("rime/wanxiang-lts-zh-hans.gram");
+            vitral_core::eng::gram::RimeGramDb::open_cached(&path).unwrap();
+            models.grammar = Some(path);
+        }
+        kb.engine.pure_rust.set_model_paths(&models);
+        let mut hits = Hits::default();
+        let mut elapsed = Duration::ZERO;
+        for cases in [
+            CHAT,
+            BOUNDARIES,
+            TECHNICAL,
+            &[
+                ("zishiyingxuexi", "ziuiykxtxi", "自适应学习"),
+                ("jutiwentijutifenxi", "jutiwftijutiffxi", "具体问题具体分析"),
+                ("jiqixuexikuangjia", "jiqixtxikljx", "机器学习框架"),
+                ("jiqixuexishizhan", "jiqixtxiuivj", "机器学习实战"),
+                ("wmquchifan", "womfquiifj", "我们去吃饭"),
+            ][..],
+        ] {
+            for &(full, fly, word) in cases {
+                for (schema, code) in SCHEMAS.into_iter().zip([full, fly]) {
+                    kb.key(27);
+                    kb.engine.set_schema(schema);
+                    let (last, prefix) = code.as_bytes().split_last().unwrap();
+                    for &byte in prefix {
+                        kb.key(u32::from(byte));
+                    }
+                    let start = Instant::now();
+                    let result = kb.key(u32::from(*last));
+                    elapsed += start.elapsed();
+                    let rank = rank(&result.candidates, word, None);
+                    hits.record(rank);
+                    if matches!(word, "机器学习" | "自适应学习" | "具体问题具体分析")
+                    {
+                        assert_eq!(
+                            rank,
+                            1,
+                            "gram={gram} {code} {:?}",
+                            preview(&result.candidates, 5)
+                        );
+                    }
+                    if matches!(word, "机器学习框架" | "机器学习实战" | "我们去吃饭")
+                    {
+                        assert!(
+                            rank <= 5,
+                            "gram={gram} {code} {:?}",
+                            preview(&result.candidates, 5)
+                        );
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "gram={gram} mean decode {:.3} ms",
+            elapsed.as_secs_f64() * 1000.0 / hits.total as f64
+        );
+        hits.check(
+            &format!("gram={gram} clean"),
+            hits.total * 3 / 4,
+            hits.total * 9 / 10,
+        );
+        let mut personal = Hits::default();
+        for schema in SCHEMAS {
+            let code = |p: &str| {
+                if schema == RimeIce {
+                    p.replace(' ', "")
+                } else {
+                    pinyin_phrase_to_xiaohe(p)
+                }
+            };
+            for (wrong, right, word) in idioms {
+                let exact = kb.query(schema, &code(right));
+                assert_eq!(
+                    exact[0].text,
+                    word,
+                    "gram={gram} {schema:?} {:?}",
+                    preview(&exact, 5)
+                );
+                assert!(exact
+                    .iter()
+                    .all(|c| c.kind != CandidateKind::IdiomSuggestion));
+                let items = kb.query(schema, &code(wrong));
+                eprintln!("gram={gram} {schema:?} {wrong} {:?}", preview(&items, 5));
+                let pos = rank(&items, word, Some(&format!("建议 · {right}")));
+                assert!((2..=3).contains(&pos), "{word}");
+                assert_eq!(items[pos - 1].kind, CandidateKind::IdiomSuggestion);
+                assert_eq!(items.iter().filter(|c| c.text == word).count(), 1);
+                if word == "食髓知味" {
+                    assert_eq!(items[0].text, "十岁入围");
+                    assert_eq!(pos, 2);
+                    assert!(items.iter().take(5).any(|i| i.text == "十岁"));
+                    let ids =
+                        |c: &[CandidateItem]| c.iter().map(|i| i.candidate_id).collect::<Vec<_>>();
+                    assert!(kb.engine.current_page.has_next);
+                    kb.key(0xff56);
+                    let restored = kb.key(0xff55).candidates;
+                    assert_eq!(ids(&items), ids(&restored));
+                    let previous = &items[pos - 1];
+                    let current = &restored[pos - 1];
+                    assert!(kb
+                        .engine
+                        .select_candidate_checked(
+                            pos - 1,
+                            Some(previous.snapshot_revision),
+                            Some(previous.candidate_id)
+                        )
+                        .is_err());
+                    assert!(kb
+                        .engine
+                        .select_candidate_checked(
+                            pos - 1,
+                            Some(current.snapshot_revision),
+                            Some(current.candidate_id)
+                        )
+                        .is_ok());
+                }
+            }
+            kb.retention.erase_word("食髓知味");
+            assert!(kb
+                .query(schema, &code("shi sui ru wei"))
+                .iter()
+                .all(|c| c.text != "食髓知味"));
+            kb.retention = RetentionEngine::default();
+            let technical = code("ji qi xue xi");
+            let items = kb.query(schema, &technical);
+            kb.choose(&items, "极其学习");
+            let after = kb.query(schema, &technical);
+            personal.record(rank(&after, "机器学习", None));
+            assert_eq!(after[0].text, "机器学习");
+            kb.retention = RetentionEngine::default();
+            let greeting = code("ni hao");
+            for round in 0..4 {
+                let items = kb.query(schema, &greeting);
+                if round <= 1 {
+                    personal.record(rank(&items, "你好", None));
+                    assert_eq!(items[0].text, "你好");
+                }
+                kb.choose(&items, "拟好");
+            }
+            let repeated = kb.query(schema, &greeting);
+            personal.record(rank(&repeated, "拟好", None));
+            assert_eq!(repeated[0].text, "拟好");
+            kb.retention = RetentionEngine::default();
+        }
+        personal.check(
+            &format!("gram={gram} personal"),
+            personal.total,
+            personal.total,
+        );
+        let txt = scratch.0.join("fcitx.txt");
+        fs::write(
+            &txt,
+            "你好 ni'hao 0\n泥蒿 ni'hao 0\n泥蒿 ni'hao 0\n蓝枢引擎 lan'shu'yin'qing 0\n",
+        )
+        .unwrap();
+        let report = compile_and_index(&mut kb.imported, &txt, LexiconFormat::Auto, None).unwrap();
+        assert_eq!(report.imported_count, 2);
+        assert!(report.entries.iter().all(|e| e.coverage_only && e.weight == 1));
+        let yaml = scratch.0.join("extra.dict.yaml");
+        fs::write(
+            &yaml,
+            "---\nname: extra\n...\n泥蒿\tni'hao\t0\n泥蒿\tni gao\t0\n",
+        )
+        .unwrap();
+        compile_and_index(&mut kb.imported, &yaml, LexiconFormat::Auto, None).unwrap();
+        assert_eq!(kb.imported.query_quanpin("nihao").len(), 1);
+        assert_eq!(kb.imported.query_quanpin("nigao").len(), 1);
+        for (schema, greeting, missing) in [
+            (RimeIce, "nihao", "lanshuyinqing"),
+            (DoublePinyinFlypy, "nihc", "ljuuybqk"),
+        ] {
+            assert_eq!(kb.query(schema, greeting)[0].text, "你好");
+            let items = kb.query(schema, missing);
+            assert!(
+                rank(&items, "蓝枢引擎", None) <= 5,
+                "{:?}",
+                preview(&items, 5)
+            );
         }
     }
 }

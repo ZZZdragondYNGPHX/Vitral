@@ -155,6 +155,10 @@ object Core {
     private val input = Executors.newSingleThreadExecutor()
     private val auxiliary = Executors.newSingleThreadExecutor()
     private val voice = Executors.newSingleThreadExecutor()
+    private val clipboardFast =
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "vitral-clipboard-fast").apply { isDaemon = true }
+        }
     private val services = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private var handle = 0L
@@ -246,6 +250,32 @@ object Core {
         operation: (Long) -> Any,
         done: (Result<Any>) -> Unit = {},
     ) = dispatch(ctx, voice, operation, done)
+
+    fun callClipboardFast(
+        ctx: Context,
+        name: String,
+        data: JSONObject = JSONObject(),
+        done: (Result<Any>) -> Unit = {},
+    ) =
+        dispatch(
+            ctx,
+            clipboardFast,
+            { h -> unpack(PlatformCommands.execute(h, name, data.toString())) },
+            done,
+        )
+
+    /**
+     * Executes a platform command synchronously on the caller's dedicated background thread
+     * (used by the long-poll `sync-wait-event` loop so it never blocks other executors).
+     */
+    fun executeBlocking(
+        ctx: Context,
+        name: String,
+        data: JSONObject = JSONObject(),
+    ): Result<Any> {
+        val app = ctx.applicationContext
+        return runCatching { unpack(PlatformCommands.execute(engine(app), name, data.toString())) }
+    }
 
     fun call(
         ctx: Context,

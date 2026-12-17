@@ -9,6 +9,9 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 pub struct OfflineGuard {
     state: Arc<EgressState>,
+    // Terminal cancellation is shared with every detached task and cannot
+    // be undone by a concurrent change to the user's offline preference.
+    shutdown: Arc<AtomicBool>,
 }
 
 #[derive(Debug)]
@@ -21,6 +24,7 @@ struct EgressState {
 impl OfflineGuard {
     pub fn new(initial: bool) -> Self {
         Self {
+            shutdown: Arc::default(),
             state: Arc::new(EgressState {
                 pure_offline: AtomicBool::new(initial),
                 transition: Mutex::new(()),
@@ -48,8 +52,12 @@ impl OfflineGuard {
         self.state.online_gate.is_locked()
     }
 
+    pub(crate) fn begin_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+    }
+
     pub fn is_pure_offline(&self) -> bool {
-        self.state.pure_offline.load(Ordering::SeqCst)
+        self.shutdown.load(Ordering::Acquire) || self.state.pure_offline.load(Ordering::SeqCst)
     }
 
     pub(crate) fn enter_online(

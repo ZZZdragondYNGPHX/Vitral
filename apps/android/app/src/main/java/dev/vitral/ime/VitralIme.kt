@@ -56,8 +56,14 @@ import java.util.concurrent.Executors
 class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedListener {
     private lateinit var frame: FrameLayout
     private lateinit var sheet: LinearLayout
-    private lateinit var bar: LinearLayout
+    private lateinit var utilityScroll: HorizontalScrollView
+    private lateinit var utilityBar: LinearLayout
+    private lateinit var dualBarDivider: View
+    private lateinit var typingScroll: HorizontalScrollView
+    private lateinit var typingBar: LinearLayout
     private lateinit var body: KeyboardTouchHost
+    private val dualBar = DualBarState()
+    private var syncLoop: SyncLoopController? = null
     private val clipboard by lazy { getSystemService(ClipboardManager::class.java) }
     private val imm by lazy { getSystemService(InputMethodManager::class.java) }
     private val vibrator by lazy { getSystemService(Vibrator::class.java) }
@@ -75,6 +81,9 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     private var loadedUiSettings = ""
     private val preferencesListener =
         android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == "settings") {
+                syncLoop?.rescheduleFastPoll(immediate = false)
+            }
             if (key == "settings" && active && Core.settings(this).toString() != loadedUiSettings) {
                 val rulesChanged = JSONObject(loadedUiSettings.ifEmpty { "{}" }).optJSONArray("privacy_apps")?.toString() !=
                     Core.settings(this).optJSONArray("privacy_apps")?.toString()
@@ -271,7 +280,8 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     private var predictionContext = ""
     private var predictionContextAfter = ""
     private var predictionTask: Runnable? = null
-    private var idleStripSignature: String? = null
+    private var utilityBarSignature: String? = null
+    private var typingIdleSignature: String? = null
     private var surroundingBeforeValid = false
     private var surroundingAfterValid = false
     private var cachedBefore = ""
@@ -289,8 +299,9 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         var pressedIdentity: JSONObject? = null,
         var canMenu: Boolean = false,
         var highlighted: Boolean = false,
-        var quickPaste: Boolean = false,
+        var idiomSuggestion: Boolean = false,
         var highlightBg: GradientDrawable? = null,
+        var suggestionBg: GradientDrawable? = null,
     )
 
     private var composingStripActive = false
@@ -314,7 +325,6 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     private val inlineSuggestionViews = ArrayList<View>()
     private val inlinePinnedViews = ArrayList<View>()
     private var inlineSuggestionsActive = false
-    private var shown = JSONArray()
     private var lastInkResult: JSONObject? = null
     private var hwModelReady: Boolean? = null
     private var hwErrorMessage = ""
@@ -336,7 +346,6 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     private var lastPushedClipText = ""
     private var inFlightClipStamp = -1L
     private var inFlightClipText = ""
-    private var pollServiceTick = 0
     private var pasteVisible = false
     private val copyMarker = CLIPBOARD_COPY_MARKER
     private val microphone = Microphone()
@@ -358,34 +367,6 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
 
     private var alive = false
     private var thermalListener: Any? = null
-    private val pollClipboard =
-        object : Runnable {
-            override fun run() {
-                if (!alive) return
-                clipboardPaused = Core.settings(this@VitralIme).optBoolean("clipboard_paused", false)
-                if (active && !clipboardPaused) onPrimaryClipChanged()
-                val revision = clipboardRevision
-                val fullSync = pollServiceTick == 0 || pollServiceTick % 6 == 0
-                pollServiceTick += 1
-                if (clipboardPaused && !fullSync) {
-                    main.postDelayed(this, if (active) 1500 else 3000)
-                    return
-                }
-                val cmd = if (fullSync) "poll-services" else "clipboard-poll-current"
-                Core.call(this@VitralIme, cmd, background = true) { result ->
-                    if (alive) {
-                        if (revision == clipboardRevision) {
-                            result
-                                .onSuccess { value ->
-                                    (value as? JSONObject)?.let { applyClipboardState(it) }
-                                }
-                                .onFailure { reconcileClipboard() }
-                        }
-                        main.postDelayed(this, if (active) 1500 else 3000)
-                    }
-                }
-            }
-        }
 
     override fun onEvaluateFullscreenMode() = false
 
@@ -418,7 +399,22 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 }
             }
         }
-        main.post(pollClipboard)
+        syncLoop =
+            SyncLoopController(
+                context = this,
+                main = main,
+                isActive = { active },
+                isPowerSave = { lastPowerSaveSent == true },
+                getClipboardRevision = { clipboardRevision },
+                onCheckLocalClipboard = { onPrimaryClipChanged() },
+                onClipboardState = { state -> if (alive) applyClipboardState(state) },
+                onReconcileClipboard = { reconcileClipboard() },
+                onStagedFiles = { files ->
+                    if (alive && dualBar.updateStagedFiles(files)) {
+                        refreshUtilityBar()
+                    }
+                },
+            ).also { it.start() }
         clipboard.addPrimaryClipChangedListener(this)
         getSharedPreferences("vitral", 0).registerOnSharedPreferenceChangeListener(preferencesListener)
     }
@@ -446,6 +442,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         if (lastPowerSaveSent == powerSave) return
         lastPowerSaveSent = powerSave
         Core.call(this, "set-power-save", json("enabled" to powerSave), background = true) {}
+        syncLoop?.rescheduleFastPoll(immediate = false)
     }
 
     override fun onDestroy() {
@@ -461,7 +458,8 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             }
         }
         clearInlineSuggestions(refreshBar = false)
-        main.removeCallbacks(pollClipboard)
+        syncLoop?.stop()
+        syncLoop = null
         invalidateEditor()
         clipboard.removePrimaryClipChangedListener(this)
         getSharedPreferences("vitral", 0).unregisterOnSharedPreferenceChangeListener(preferencesListener)
@@ -478,9 +476,9 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         inlinePinnedViews.clear()
         val hadAny = inlineSuggestionsActive
         inlineSuggestionsActive = false
-        idleStripSignature = null
-        if (refreshBar && hadAny && alive && active && ::bar.isInitialized && mode == "keys" && !composing) {
-            candidates()
+        utilityBarSignature = null
+        if (refreshBar && hadAny && alive && active && ::utilityBar.isInitialized && mode == "keys" && !composing) {
+            refreshUtilityBar()
         }
     }
 
@@ -560,10 +558,10 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         inlineSuggestionViews.clear()
         inlinePinnedViews.clear()
         inlineSuggestionsActive = false
-        idleStripSignature = null
+        utilityBarSignature = null
         if (suggestions.isEmpty()) {
-            if (alive && active && ::bar.isInitialized && mode == "keys" && !composing) {
-                candidates()
+            if (alive && active && ::utilityBar.isInitialized && mode == "keys" && !composing) {
+                refreshUtilityBar()
             }
             return true
         }
@@ -586,9 +584,9 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                         }
                         inlineSuggestionsActive =
                             inlineSuggestionViews.isNotEmpty() || inlinePinnedViews.isNotEmpty()
-                        idleStripSignature = null
-                        if (active && ::bar.isInitialized && mode == "keys" && !composing) {
-                            candidates()
+                        utilityBarSignature = null
+                        if (active && ::utilityBar.isInitialized && mode == "keys" && !composing) {
+                            refreshUtilityBar()
                         }
                     }
                 }
@@ -768,7 +766,8 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         numbers = false
         shiftState = 0
         syllableSplit = false
-        shown = JSONArray()
+        dualBar.clearTypingCandidates()
+        dualBar.clearQuickPaste()
         hasPreviousPage = false
         hasNextPage = false
         pasteId = ""
@@ -873,6 +872,8 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         }
         call("on-ime-open") { updatePaste(it) }
         reconcileClipboard()
+        syncLoop?.rescheduleFastPoll(immediate = true)
+        syncLoop?.refreshStagedInbox()
         layoutPanel()
         render()
     }
@@ -1107,6 +1108,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         queryChoices = emptyList()
         queryField = null
         active = false
+        syncLoop?.rescheduleFastPoll(immediate = false)
         rawKeyEditor = false
         activePackageName = ""
         noPersonalizedLearning = false
@@ -1245,7 +1247,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 predictionText = nextText
                 predictionActive = predictionText.isNotEmpty()
                 if (changed) {
-                    candidates()
+                    refreshUtilityBar()
                     refreshAeviouContextHints()
                 }
                 if (upgrading && polls < 5) {
@@ -1642,22 +1644,70 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     }
 
     private fun updatePaste(state: JSONObject) {
-        val visible = state.optBoolean("candidate_visible") && !sensitive
-        val entry = state.optJSONObject("quick_paste")
-        val value = entry?.optString("id").orEmpty()
-        if (value != pasteId || visible != pasteVisible) {
+        val changed = dualBar.updateQuickPasteState(state, sensitive, clipboardPaused)
+        val capsule = dualBar.quickPaste
+        val value = capsule?.id.orEmpty()
+        val visible = capsule != null
+        if (changed || value != pasteId || visible != pasteVisible) {
             quickEntities = emptyList()
             if (visible && value.isNotEmpty() && !clipboardPaused) {
-                call("clipboard-entities", editorArgs().put("text", entry?.optString("content")).put("id", value).put("field_kind", coreFieldKind)) {
+                call("clipboard-entities", editorArgs().put("text", capsule?.text).put("id", value).put("field_kind", coreFieldKind)) {
                     if (!sensitive && pasteVisible && pasteId == value) {
                         quickEntities = entityValues(it).take(4)
-                        candidates()
+                        refreshUtilityBar()
                     }
                 }
             }
             pasteId = value
             pasteVisible = visible
-            refreshCandidates()
+            // Core invariant: Quick Paste updates refresh ONLY the Top Utility Bar,
+            // never touching or shifting the Bottom Typing Candidate Bar.
+            refreshUtilityBar()
+        }
+    }
+
+    private fun consumeQuickPasteFromBar() {
+        if (sensitive || clipboardPaused) return
+        val expectedId = dualBar.quickPaste?.id.orEmpty()
+        if (expectedId.isEmpty()) return
+        call("consume-quick-paste", json("expected_id" to expectedId)) { result ->
+            val consumedText = result.optJSONObject("consumed")?.optString("content").orEmpty()
+            val nextState = result.optJSONObject("state")
+            if (nextState != null) {
+                dualBar.updateQuickPasteState(nextState, sensitive, clipboardPaused)
+            } else {
+                dualBar.clearQuickPaste()
+            }
+            pasteId = dualBar.quickPaste?.id.orEmpty()
+            pasteVisible = dualBar.quickPaste != null
+            quickEntities = emptyList()
+            refreshUtilityBar()
+            if (consumedText.isNotEmpty() && !sensitive) {
+                if (currentInputConnection?.commitText(consumedText, 1) == true) {
+                    lastCommittedText = ""
+                    cancelPrediction()
+                    invalidateSurroundingCache()
+                    if (mode != "keys") switch("keys")
+                } else {
+                    message("编辑器拒绝粘贴")
+                }
+            }
+        }
+    }
+
+    private fun dismissQuickPasteFromBar() {
+        val expectedId = dualBar.quickPaste?.id.orEmpty()
+        if (expectedId.isEmpty()) return
+        dualBar.clearQuickPaste()
+        pasteId = ""
+        pasteVisible = false
+        quickEntities = emptyList()
+        refreshUtilityBar()
+        Core.callClipboardFast(this, "dismiss-quick-paste", json("expected_id" to expectedId)) { result ->
+            if (!alive) return@callClipboardFast
+            result.onSuccess { value ->
+                (value as? JSONObject)?.let { updatePaste(it) }
+            }
         }
     }
 
@@ -1710,8 +1760,8 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         if (!alive) return
         onPrimaryClipChanged()
         val revision = clipboardRevision
-        Core.call(this, "quick-paste-state", background = true) { result ->
-            if (!alive || revision != clipboardRevision) return@call
+        Core.callClipboardFast(this, "quick-paste-state") { result ->
+            if (!alive || revision != clipboardRevision) return@callClipboardFast
             result.onSuccess { value ->
                 (value as? JSONObject)?.let { applyClipboardState(it) }
             }
@@ -1765,12 +1815,11 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         if (rawStamp > 0L) inFlightClipStamp = rawStamp else inFlightClipText = text
         ++clipboardRevision
         val revision = clipboardRevision
-        Core.call(
+        Core.callClipboardFast(
             this,
             "clipboard-push",
             json("payload" to json("content" to text, "timestamp_ms" to stamp),
                 "sensitive" to (description.extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true)),
-            background = true,
         ) { result ->
             if (rawStamp > 0L && inFlightClipStamp == rawStamp) inFlightClipStamp = -1L
             if (rawStamp <= 0L && inFlightClipText == text) inFlightClipText = ""
@@ -1780,8 +1829,8 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 lastPushedClipText = text
                 if (rawStamp > 0L) prefs.edit().putLong("clipboard_stamp", rawStamp).apply()
                 else prefs.edit().putString("clipboard_last_text", text).apply()
+                if (alive && revision == clipboardRevision) reconcileClipboard()
             }
-            if (!skipped && alive && revision == clipboardRevision) reconcileClipboard()
         }
     }
 
@@ -2176,12 +2225,14 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         val nextKeysSig = if (mode == "keys") keysTreeSignature(dark) else null
         if (nextKeysSig != null && renderedTreeSignature == nextKeysSig && sheet.childCount > 0) {
             refreshKeyboardCase()
-            candidates()
+            refreshUtilityBar()
+            refreshTypingBar()
             if (aeviouView != null) refreshAeviouContextHints()
             return
         }
         renderedTreeSignature = nextKeysSig
-        idleStripSignature = null
+        utilityBarSignature = null
+        typingIdleSignature = null
         composingStripActive = false
         composingStripDark = null
         stripCandidateSlots.clear()
@@ -2208,100 +2259,61 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             sheet.addView(dragBar, LinearLayout.LayoutParams(-1, dp(14)))
         }
 
-        // Row 1: Airy Pure-Vector Icon Toolbar
         val compactChrome = isLandscape && !floating
-        val toolbar =
+
+        // Row 1: Independent Top Utility Bar (Quick Paste, tools, voice/AI/undo/predictions/inbox)
+        utilityScroll =
+            HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                isFillViewport = true
+            }
+        utilityBar =
             LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(2), 0, dp(2), dp(if (compactChrome) 1 else 2))
+                setPadding(dp(4), dp(if (compactChrome) 1 else 2), dp(4), dp(if (compactChrome) 1 else 2))
             }
-        sheet.addView(toolbar, LinearLayout.LayoutParams(-1, dp(if (compactChrome) 30 else 36)))
+        utilityScroll.addView(
+            utilityBar,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        sheet.addView(utilityScroll, LinearLayout.LayoutParams(-1, dp(if (compactChrome) 32 else 38)))
 
-        icon(
-            toolbar,
-            R.drawable.tools,
-            "工具面板",
-            activeState = mode == "tools",
-            accentTint = true,
-            weight = 1f,
-        ) {
-            switch(if (mode == "tools") "keys" else "tools")
-        }
-        langBadge(toolbar, weight = 0.9f) {
-            if (querying) {
-                resetQueryCode()
-                processKeyDirect(0, MOD_LANG_TOGGLE) {
-                    english = it.optString("lang_mode") == "en"
-                    queryChinese = !english && mode == "search"
-                    render()
-                }
-                return@langBadge
-            }
-            manualLangOverride = true
-            processKeyDirect(0, MOD_LANG_TOGGLE) {
-                applyAction(it)
-            }
-        }
-        icon(toolbar, R.drawable.write, "手写", activeState = mode == "continuous" || mode == "lookup", weight = 1f) {
-            switch(if (mode == "continuous") "keys" else "continuous")
-        }
-        icon(
-            toolbar,
-            R.drawable.clipboard,
-            "剪贴板",
-            activeState = mode == "clipboard" || mode == "clipboard_shortcut",
-            weight = 1f,
-        ) {
-            when (mode) {
-                "clipboard_shortcut" -> returnToClipboardFromShortcutEditor()
-                "clipboard" -> switch("keys")
-                else -> switch("clipboard")
-            }
-        }
-        if (!flypy && mode == "keys") {
-            icon(
-                toolbar,
-                R.drawable.honeycomb,
-                "实验性 AEVIOU 蜂窝键盘",
-                activeState = aeviouExperimental,
-                accentTint = aeviouExperimental,
-                weight = 1f,
-            ) {
-                aeviouExperimental = !aeviouExperimental
-                val cfg = Core.settings(this).put("mobile_experimental_aeviou", aeviouExperimental)
-                Core.save(this, cfg) {}
-                layoutPanel()
-                render()
-            }
-        }
-        icon(toolbar, R.drawable.window, "悬浮或停靠", activeState = floating, weight = 1f) {
-            floating = !floating
-            layoutPanel()
-            render()
-        }
-        icon(toolbar, R.drawable.collapse, "收起键盘", weight = 0.9f) {
-            requestHideSelf(0)
-        }
+        val showTypingRow =
+            mode == "keys" ||
+                mode == "candidates" ||
+                mode == "lookup" ||
+                mode == "continuous" ||
+                mode == "search" ||
+                mode == "retro"
 
-        // Hairline glass divider
-        sheet.addView(
+        // Hairline glass divider separating Utility Bar from Typing Candidate Bar
+        dualBarDivider =
             View(this).apply {
                 setBackgroundColor(if (dark) 0x16FFFFFF else 0x120F172A)
-            },
-            -1,
-            dp(1),
-        )
+                visibility = if (showTypingRow) View.VISIBLE else View.GONE
+            }
+        sheet.addView(dualBarDivider, -1, dp(1))
 
-        // Row 2: Smart Candidate Strip (never an empty black trench!)
-        val scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
-        bar =
+        // Row 2: Independent Bottom Typing Candidate Bar (strictly pure typing candidates only)
+        typingScroll =
+            HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                visibility = if (showTypingRow) View.VISIBLE else View.GONE
+            }
+        typingBar =
             LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(4), dp(if (compactChrome) 2 else 3), dp(4), dp(if (compactChrome) 2 else 3))
             }
-        scroll.addView(bar)
-        sheet.addView(scroll, -1, dp(if (compactChrome) 34 else 40))
-        candidates()
+        typingScroll.addView(typingBar)
+        sheet.addView(typingScroll, LinearLayout.LayoutParams(-1, dp(if (compactChrome) 34 else 40)))
+        refreshUtilityBar()
+        refreshTypingBar()
 
         // Row 3: Active Input Surface
         val bodyWrapper = FrameLayout(this)
@@ -2586,7 +2598,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         inlineId = null
         inlineStatus = null
         inlineApply = null
-        candidates()
+        refreshUtilityBar()
     }
 
     private fun liveSelection(ic: InputConnection): SelectionSnapshot? {
@@ -2748,7 +2760,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             if (next != "clipboard_shortcut") clipboardScrollY = 0
         }
         mode = next
-        shown = JSONArray()
+        dualBar.clearTypingCandidates()
         lastInkResult = null
         hasPreviousPage = false
         hasNextPage = false
@@ -2793,18 +2805,34 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         if (next == "keys") refreshCandidates()
     }
 
-    private fun addBarItem(v: View, marginHorizontalDp: Int = 2) {
+    private fun addUtilityItem(v: View, marginHorizontalDp: Int = 2) {
         val lp =
             LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.MATCH_PARENT,
                 )
                 .apply { setMargins(dp(marginHorizontalDp), 0, dp(marginHorizontalDp), 0) }
-        bar.addView(v, lp)
+        utilityBar.addView(v, lp)
     }
 
-    private fun applySlotHighlight(slot: CandidateSlot, highlight: Boolean, dark: Boolean) {
+    private fun addTypingItem(v: View, marginHorizontalDp: Int = 2) {
+        val lp =
+            LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                )
+                .apply { setMargins(dp(marginHorizontalDp), 0, dp(marginHorizontalDp), 0) }
+        typingBar.addView(v, lp)
+    }
+
+    private fun applySlotHighlight(
+        slot: CandidateSlot,
+        highlight: Boolean,
+        idiomSuggestion: Boolean,
+        dark: Boolean,
+    ) {
         slot.highlighted = highlight
+        slot.idiomSuggestion = idiomSuggestion
         val v = slot.view
         v.typeface = if (highlight) boldTypeface else mediumTypeface
         v.setTextColor(
@@ -2817,16 +2845,24 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 .toInt()
         )
         v.background =
-            if (highlight) {
-                slot.highlightBg
-                    ?: pillDrawable(
-                            if (dark) T.Dark.accentSoftArgb else T.Light.accentSoftArgb,
-                            T.Radius.candidateActivePillPx,
-                            if (dark) 0x450EA5E9L else 0x350284C7L,
-                        )
-                        .also { slot.highlightBg = it }
-            } else {
-                null
+            when {
+                highlight ->
+                    slot.highlightBg
+                        ?: pillDrawable(
+                                if (dark) T.Dark.accentSoftArgb else T.Light.accentSoftArgb,
+                                T.Radius.candidateActivePillPx,
+                                if (dark) 0x450EA5E9L else 0x350284C7L,
+                            )
+                            .also { slot.highlightBg = it }
+                idiomSuggestion ->
+                    slot.suggestionBg
+                        ?: pillDrawable(
+                                if (dark) 0x14FFFFFFL else 0x0A0F172AL,
+                                T.Radius.candidateActivePillPx,
+                                if (dark) 0x24FFFFFFL else 0x180F172AL,
+                            )
+                            .also { slot.suggestionBg = it }
+                else -> null
             }
     }
 
@@ -2855,7 +2891,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     private fun updateComposingStrip() {
         val dark = isDarkTheme
         if (!composingStripActive || composingStripDark != dark || composingStripFont != font) {
-            bar.removeAllViews()
+            typingBar.removeAllViews()
             stripCandidateSlots.clear()
             stripRenderedClues = emptyList()
             composingStripActive = true
@@ -2866,7 +2902,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             val preeditView = label("", mono = true) {}
             bindEditablePreeditTap(preeditView)
             stripPreeditView = preeditView
-            addBarItem(preeditView, marginHorizontalDp = 3)
+            addTypingItem(preeditView, marginHorizontalDp = 3)
 
             val clueContainer =
                 LinearLayout(this).apply {
@@ -2875,7 +2911,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                     visibility = View.GONE
                 }
             stripClueContainer = clueContainer
-            bar.addView(
+            typingBar.addView(
                 clueContainer,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -2889,7 +2925,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                     gravity = Gravity.CENTER_VERTICAL
                 }
             stripCandidatesContainer = container
-            bar.addView(
+            typingBar.addView(
                 container,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -2899,11 +2935,11 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
 
             val prevView = label("‹", subtle = true) { processKeyDirect(0xff55) { applyAction(it) } }
             stripPrevView = prevView
-            addBarItem(prevView)
+            addTypingItem(prevView)
 
             val nextView = label("›", subtle = true) { processKeyDirect(0xff56) { applyAction(it) } }
             stripNextView = nextView
-            addBarItem(nextView)
+            addTypingItem(nextView)
 
             val expandView =
                 label("⌄", highlight = true) {
@@ -2911,7 +2947,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                     render()
                 }.apply { contentDescription = "展开候选词" }
             stripExpandView = expandView
-            addBarItem(expandView)
+            addTypingItem(expandView)
 
             val delimiterView =
                 label("分词'", subtle = true) {
@@ -2923,7 +2959,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                     contentDescription = "插入拼音分词符"
                 }
             stripDelimiterView = delimiterView
-            addBarItem(delimiterView, marginHorizontalDp = 2)
+            addTypingItem(delimiterView, marginHorizontalDp = 2)
 
             val splitView =
                 label("拆音", subtle = true) {
@@ -2933,10 +2969,10 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                     }
                 }.apply { setPadding(dp(8), dp(2), dp(8), dp(2)) }
             stripSplitView = splitView
-            addBarItem(splitView, marginHorizontalDp = 2)
+            addTypingItem(splitView, marginHorizontalDp = 2)
         }
 
-        (bar.parent as? HorizontalScrollView)?.scrollTo(0, 0)
+        typingScroll.scrollTo(0, 0)
 
         val preeditView = stripPreeditView
         if (preeditView != null) {
@@ -3026,8 +3062,8 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         val container = stripCandidatesContainer ?: return
         val sheetW = sheet.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
         val normalMaxW = (sheetW / 3).coerceAtLeast(dp(56))
-        val quickPasteMaxW = sheetW * 3 / 4
-        val count = shown.length()
+        val candidatesList = dualBar.typingCandidates
+        val count = candidatesList.size
 
         while (stripCandidateSlots.size < count) {
             val view =
@@ -3082,36 +3118,24 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         }
 
         for (i in 0 until count) {
-            val item = shown.getJSONObject(i)
-            val isQuickPaste = item.has("quick_paste_id")
-            val isFunc = item.has("function_action")
-            val display =
-                when (item.optString("function_action")) {
-                    "settings" -> "⚙ 设置"
-                    "clipboard" -> "剪贴板"
-                    "lookup" -> "查词"
-                    "handwriting" -> "手写"
-                    "toggle_language" -> "中/英"
-                    else ->
-                        if (isQuickPaste)
-                            "粘贴 · " + item.getString("text").replace(Regex("\\s+"), " ")
-                        else item.getString("text")
-                }
-            val highlight = (i == 0) || isQuickPaste || isFunc
+            val candidate = candidatesList[i]
+            val spec = formatCandidateDisplay(candidate)
+            val highlight = i == 0
             val slot = stripCandidateSlots[i]
-            slot.identity = checkedCandidate(item)
-            slot.index = item.getInt("index")
-            slot.canMenu = !isQuickPaste && !isFunc
+            slot.identity = checkedCandidate(candidate.raw)
+            slot.index = candidate.index
+            slot.canMenu = true
             val v = slot.view
-            if (v.text != display) v.text = display
-            val targetMaxW = if (isQuickPaste) quickPasteMaxW else normalMaxW
-            if (v.maxWidth != targetMaxW) v.maxWidth = targetMaxW
-            slot.quickPaste = isQuickPaste
-            if (slot.highlighted != highlight) {
-                applySlotHighlight(slot, highlight, dark)
+            val styled = buildCandidateSpannable(spec, dark, highlight)
+            if (v.text.toString() != styled.toString() || slot.idiomSuggestion != candidate.isIdiomSuggestion || slot.highlighted != highlight) {
+                v.text = styled
             }
-            v.contentDescription =
-                (if (isQuickPaste) "快捷粘贴：" else "") + item.getString("text")
+            val targetMaxW = if (candidate.isIdiomSuggestion) (sheetW / 2).coerceAtLeast(normalMaxW) else normalMaxW
+            if (v.maxWidth != targetMaxW) v.maxWidth = targetMaxW
+            if (slot.highlighted != highlight || slot.idiomSuggestion != candidate.isIdiomSuggestion) {
+                applySlotHighlight(slot, highlight, candidate.isIdiomSuggestion, dark)
+            }
+            v.contentDescription = spec.contentDescription
             if (v.visibility != View.VISIBLE) v.visibility = View.VISIBLE
         }
         for (i in count until stripCandidateSlots.size) {
@@ -3127,226 +3151,569 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             else View.GONE
     }
 
-    private fun candidates() {
-        if (!::bar.isInitialized) return
-        if (mode == "continuum") {
-            idleStripSignature = null
-            composingStripActive = false
-            bar.removeAllViews()
-            (bar.parent as? HorizontalScrollView)?.scrollTo(0, 0)
-            addBarItem(label(if (remote == null) "返回键盘" else "停止协同", solidAccent = true) { switch("keys") })
-            if (remoteListening) addBarItem(label("完成录音", highlight = true) { microphone.stop() })
-            addBarItem(label(remoteStatus.ifBlank { "协同输到电脑" }, subtle = true) {})
-            return
+    private fun addPersistentUtilityTools(spread: Boolean) {
+        val w = if (spread) 1f else 0f
+        val smallW = if (spread) 0.9f else 0f
+        icon(
+            utilityBar,
+            R.drawable.tools,
+            "工具面板",
+            activeState = mode == "tools",
+            accentTint = true,
+            weight = w,
+        ) {
+            switch(if (mode == "tools") "keys" else "tools")
         }
+        langBadge(utilityBar, weight = smallW) {
+            if (querying) {
+                resetQueryCode()
+                processKeyDirect(0, MOD_LANG_TOGGLE) {
+                    english = it.optString("lang_mode") == "en"
+                    queryChinese = !english && mode == "search"
+                    render()
+                }
+                return@langBadge
+            }
+            manualLangOverride = true
+            processKeyDirect(0, MOD_LANG_TOGGLE) {
+                applyAction(it)
+            }
+        }
+        icon(
+            utilityBar,
+            R.drawable.write,
+            "手写",
+            activeState = mode == "continuous",
+            weight = w,
+        ) {
+            switch(if (mode == "continuous") "keys" else "continuous")
+        }
+        icon(
+            utilityBar,
+            R.drawable.mic,
+            "语音输入",
+            activeState = voiceActive,
+            accentTint = voiceActive,
+            weight = w,
+        ) {
+            if (mode != "keys") switch("keys")
+            voice(!voiceActive)
+        }
+        icon(
+            utilityBar,
+            R.drawable.pen,
+            "单字查音",
+            activeState = mode == "lookup",
+            weight = w,
+        ) {
+            switch(if (mode == "lookup") "keys" else "lookup")
+        }
+        icon(
+            utilityBar,
+            R.drawable.clipboard,
+            "剪贴板",
+            activeState = mode == "clipboard" || mode == "clipboard_shortcut",
+            weight = w,
+        ) {
+            when (mode) {
+                "clipboard_shortcut" -> returnToClipboardFromShortcutEditor()
+                "clipboard" -> switch("keys")
+                else -> switch("clipboard")
+            }
+        }
+        if (!flypy && mode == "keys") {
+            icon(
+                utilityBar,
+                R.drawable.honeycomb,
+                "实验性 AEVIOU 蜂窝键盘",
+                activeState = aeviouExperimental,
+                accentTint = aeviouExperimental,
+                weight = w,
+            ) {
+                aeviouExperimental = !aeviouExperimental
+                val cfg = Core.settings(this).put("mobile_experimental_aeviou", aeviouExperimental)
+                Core.save(this, cfg) {}
+                layoutPanel()
+                render()
+            }
+        }
+        icon(utilityBar, R.drawable.settings, "设置", weight = w) {
+            openSettingsTab(0)
+        }
+        icon(utilityBar, R.drawable.window, "悬浮或停靠", activeState = floating, weight = w) {
+            floating = !floating
+            layoutPanel()
+            render()
+        }
+        icon(utilityBar, R.drawable.collapse, "收起键盘", weight = smallW) {
+            requestHideSelf(0)
+        }
+    }
+
+    /**
+     * Refreshes ONLY the Top Utility Bar (`utilityScroll` / `utilityBar`).
+     * Core invariant: NEVER touches, clears, shifts, or re-scrolls `typingBar` or `dualBar.typingCandidates`.
+     */
+    private fun refreshUtilityBar() {
+        if (!::utilityBar.isInitialized) return
+        val dark = isDarkTheme
+        val sheetW = sheet.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val quickPasteCapsule =
+            if (!sensitive && !clipboardPaused && mode == "keys") dualBar.quickPaste else null
+        val stagedBannerVisible = dualBar.hasVisibleStagedBanner() && !sensitive
+        val voicePostActive =
+            mode == "keys" &&
+                !composing &&
+                !sensitive &&
+                lastVoiceCommitted.isNotEmpty() &&
+                SystemClock.uptimeMillis() - lastVoiceCommitAtMs <= 15_000L
+        val status = if (mode == "keys" && !sensitive) inlineStatus else null
+        val showUndoCommit = mode == "keys" && !sensitive && !composing && lastUndoCommitText.isNotEmpty()
+        val showUndoDelete = mode == "keys" && !sensitive && !composing && hasDeletedUndo
+        val showSelectionAi = mode == "keys" && !sensitive && !composing && anchor.selected
+        val showPredictions =
+            mode == "keys" && !composing && !sensitive && anchor.collapsed && predictionCandidates.isNotEmpty()
+        val showInlineAutofill = mode == "keys" && !composing && inlineSuggestionsActive
+
+        val hasDynamicUtility =
+            mode != "keys" ||
+                status != null ||
+                voiceActive ||
+                voicePostActive ||
+                quickPasteCapsule != null ||
+                stagedBannerVisible ||
+                showUndoCommit ||
+                showUndoDelete ||
+                showSelectionAi ||
+                showPredictions ||
+                showInlineAutofill
+
+        val sig =
+            buildString {
+                append(mode).append('|').append(dark).append('|').append(english).append('|')
+                append(floating).append('|').append(flypy).append('|').append(aeviouExperimental).append('|')
+                append(voiceActive).append('|').append(voicePartialText).append('|')
+                append(voicePostActive).append('|').append(lastVoiceCommitted).append('|')
+                append(status).append('|').append(quickPasteCapsule?.id).append('|')
+                append(quickPasteCapsule?.text).append('|').append(quickEntities).append('|')
+                append(stagedBannerVisible).append('|').append(dualBar.stagedFiles.size).append('|')
+                append(dualBar.stagedFiles.firstOrNull()?.transferId.orEmpty()).append('|')
+                append(showUndoCommit).append('|').append(showUndoDelete).append('|')
+                append(showSelectionAi).append('|').append(predictionCandidates).append('|')
+                append(showInlineAutofill).append('|').append(inlineSuggestionViews.size).append('|')
+                append(inlinePinnedViews.size).append('|').append(heightPreset).append('|')
+                append(editSelectMode).append('|').append(emojiCategory).append('|')
+                append(symbolCategory).append('|').append(hwModelReady).append('|')
+                append(remote != null).append('|').append(remoteListening).append('|').append(remoteStatus)
+            }
+        if (utilityBarSignature == sig && utilityBar.childCount > 0) return
+        utilityBarSignature = sig
+
+        utilityBar.removeAllViews()
+        utilityScroll.scrollTo(0, 0)
+
+        when (mode) {
+            "continuum" -> {
+                addUtilityItem(label(if (remote == null) "返回键盘" else "停止协同", solidAccent = true) { switch("keys") })
+                if (remoteListening) addUtilityItem(label("完成录音", highlight = true) { microphone.stop() })
+                addUtilityItem(label(remoteStatus.ifBlank { "协同输到电脑" }, subtle = true) {})
+            }
+            "tools" -> {
+                addUtilityItem(label("← 返回键盘", highlight = true) { switch("keys") })
+                addUtilityItem(
+                    label(
+                        when (heightPreset) {
+                            "compact" -> "高度：紧凑"
+                            "comfort" -> "高度：舒适"
+                            else -> "高度：标准"
+                        },
+                        subtle = true,
+                    ) {
+                        heightPreset =
+                            when (heightPreset) {
+                                "compact" -> "standard"
+                                "standard" -> "comfort"
+                                else -> "compact"
+                            }
+                        val cfg = Core.settings(this).put("mobile_keyboard_height", heightPreset)
+                        Core.save(this, cfg) {}
+                        layoutPanel()
+                        refreshUtilityBar()
+                    }
+                )
+            }
+            "lookup", "continuous" -> {
+                addUtilityItem(label("← 键盘", subtle = true) { switch("keys") })
+                if (hwModelReady == false) {
+                    addUtilityItem(label("下载离线手写模型", solidAccent = true) { openSettingsTab(2, "multimodal", "handwriting") })
+                } else {
+                    addUtilityItem(label("清空", subtle = true) { switch(mode) })
+                    if (mode == "continuous") {
+                        addUtilityItem(
+                            label("确认上屏", solidAccent = true) {
+                                val gen = canvasGeneration
+                                call(
+                                    "hw-end",
+                                    JSONObject().put("defer_learning", true),
+                                    onSameEditorPanelSwitched = { r ->
+                                        val text = r.optString("composing_text")
+                                        val cid = r.optLong("commit_id", 0L)
+                                        if (text.isNotEmpty()) {
+                                            val ok = currentInputConnection?.commitText(text, 1) == true
+                                            invalidateSurroundingCache()
+                                            if (ok && !passwordEditor) lastCommittedText = text
+                                            if (cid > 0L) {
+                                                Core.call(
+                                                    this,
+                                                    "commit-receipt",
+                                                    JSONObject()
+                                                        .put("commit_id", cid)
+                                                        .put("editor_id", editor.toString())
+                                                        .put("editor_epoch", editor)
+                                                        .put("text", text)
+                                                        .put("committed", ok)
+                                                        .put("status", if (ok) "Applied" else "Rejected"),
+                                                )
+                                            }
+                                        }
+                                    },
+                                ) { r ->
+                                    val text = r.optString("composing_text")
+                                    val cid = r.optLong("commit_id", 0L)
+                                    if (text.isNotEmpty()) {
+                                        val ok = currentInputConnection?.commitText(text, 1) == true
+                                        invalidateSurroundingCache()
+                                        if (ok && !passwordEditor) lastCommittedText = text
+                                        if (cid > 0L) {
+                                            Core.call(
+                                                this,
+                                                "commit-receipt",
+                                                JSONObject()
+                                                    .put("commit_id", cid)
+                                                    .put("editor_id", editor.toString())
+                                                    .put("editor_epoch", editor)
+                                                    .put("text", text)
+                                                    .put("committed", ok)
+                                                    .put("status", if (ok) "Applied" else "Rejected"),
+                                            )
+                                        }
+                                    }
+                                    hwComposing = false
+                                    if (gen == canvasGeneration) switch(mode)
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+            "clipboard_shortcut" -> {
+                addUtilityItem(label("← 返回", highlight = true) { returnToClipboardFromShortcutEditor() })
+                val preview = editingShortcutContent.replace(Regex("\\s+"), " ").trim()
+                if (preview.isNotEmpty()) {
+                    addUtilityItem(
+                        label("收藏：$preview", subtle = true) {}.apply {
+                            setSingleLine(true)
+                            maxWidth = (sheetW * 2 / 3).coerceAtLeast(dp(120))
+                            ellipsize = android.text.TextUtils.TruncateAt.END
+                            isClickable = false
+                            isFocusable = false
+                        }
+                    )
+                }
+            }
+            "clipboard", "emoji", "symbols", "edit" -> {
+                addUtilityItem(label("← 返回键盘", highlight = true) { switch("keys") })
+                if (mode == "edit") {
+                    addUtilityItem(
+                        label(if (editSelectMode) "选择中" else "开启选择", solidAccent = editSelectMode, subtle = !editSelectMode) {
+                            editSelectMode = !editSelectMode
+                            refreshUtilityBar()
+                            showTextEditPanel()
+                        }
+                    )
+                }
+                if (mode == "emoji") {
+                    val cats = listOf("常用", "表情", "手势", "符号")
+                    cats.forEachIndexed { idx, title ->
+                        addUtilityItem(
+                            label(title, highlight = emojiCategory == idx, subtle = emojiCategory != idx) {
+                                emojiCategory = idx
+                                render()
+                            }
+                        )
+                    }
+                }
+                if (mode == "symbols") {
+                    val cats = listOf("最近", "中文", "英文", "数学", "序号", "特殊")
+                    cats.forEachIndexed { idx, title ->
+                        addUtilityItem(
+                            label(title, highlight = symbolCategory == idx, subtle = symbolCategory != idx) {
+                                symbolCategory = idx
+                                render()
+                            }
+                        )
+                    }
+                    addUtilityItem(label("☺", subtle = true) { switch("emoji") })
+                }
+            }
+            "candidates" -> {
+                addUtilityItem(
+                    label("⌃ 收起候选", highlight = true) {
+                        mode = "keys"
+                        render()
+                    }
+                )
+            }
+            "keys" -> {
+                if (status != null) {
+                    val request = inlineRequest
+                    val apply = inlineApply
+                    addUtilityItem(label("取消", subtle = true) { if (request == inlineRequest) cancelInline() })
+                    addUtilityItem(label(status, highlight = true) {
+                        if (apply != null && request == inlineRequest && !sensitive) {
+                            cancelInline()
+                            apply()
+                            refreshUtilityBar()
+                        }
+                    })
+                }
+                if (voiceActive) {
+                    addUtilityItem(label("完成", highlight = true) { voice(false) })
+                    addUtilityItem(label("取消", subtle = true) { cancelVoice() })
+                    addUtilityItem(label(voicePartialText.ifBlank { "正在聆听…" }, subtle = true) {})
+                }
+                if (voicePostActive) {
+                    val voiced = lastVoiceCommitted
+                    val expected = EditorAnchor(editor, voiceCommitEnd, voiceCommitEnd)
+                    val snapshot = voiceCommitSnapshot
+                    val seq = voiceCommitSeq
+                    val raw = lastVoiceRawTranscript
+                    fun replaceVoice(text: String) {
+                        if (seq != voiceCommitSeq || voiceCommitAwaitingCursor || sensitive) {
+                            message("语音原文已变化，未替换")
+                            return
+                        }
+                        val ok = replaceTail(expected, voiced, snapshot, text)
+                        clearVoiceCommitAnchor()
+                        if (!ok) message("原文已变化或编辑器拒绝替换")
+                        else if (text.isNotEmpty()) rememberVoice(expected.start - voiced.length, text, raw)
+                        refreshUtilityBar()
+                    }
+                    addUtilityItem(label("撤回语音", subtle = true) { replaceVoice("") })
+                    if (lastVoiceCleaned && raw.isNotEmpty() && raw != voiced)
+                        addUtilityItem(label("还原口语", subtle = true) { replaceVoice(raw) })
+                    addUtilityItem(label("润色", highlight = true) {
+                        if (seq == voiceCommitSeq && !sensitive) startInline("polish", voiced, apply = ::replaceVoice)
+                    })
+                    addUtilityItem(label("语音改字", subtle = true) {
+                        if (seq != voiceCommitSeq || sensitive) return@label
+                        voice(true) { command ->
+                            call("voice-edit-command", json("command" to command, "current_draft" to voiced)) { result ->
+                                val edit = result.optJSONObject("edit")
+                                if (edit == null || edit.optString("expected_source") != voiced) message("未识别改字指令")
+                                else if (seq == voiceCommitSeq) {
+                                    inlineStatus = "确认改字 · " + edit.getString("result_text").ifEmpty { "撤回" }
+                                    inlineApply = { replaceVoice(edit.getString("result_text")) }
+                                    refreshUtilityBar()
+                                }
+                            }
+                        }
+                    })
+                    addUtilityItem(label("继续说", subtle = true) { voice(true) })
+                }
+                if (quickPasteCapsule != null) {
+                    val capsuleView =
+                        buildQuickPasteCapsuleView(
+                            context = this,
+                            capsule = quickPasteCapsule,
+                            dark = dark,
+                            fontSp = font,
+                            maxTextWidthPx = (sheetW * 3 / 5).coerceAtLeast(dp(120)),
+                            mediumTypeface = mediumTypeface,
+                            dp = ::dp,
+                            pillBg = ::pillDrawable,
+                            onPaste = ::consumeQuickPasteFromBar,
+                            onDismiss = ::dismissQuickPasteFromBar,
+                        )
+                    addUtilityItem(capsuleView, marginHorizontalDp = 3)
+                    val source = quickPasteCapsule.id
+                    quickEntities.forEach { value ->
+                        addUtilityItem(label(clipboardPreviewText(value, 24), highlight = true) {
+                            if (!sensitive && source == pasteId && pasteVisible && !clipboardPaused) pasteFragment(value)
+                        })
+                    }
+                }
+                if (stagedBannerVisible) {
+                    val noticeView =
+                        buildStagedFileNoticeView(
+                            context = this,
+                            files = dualBar.stagedFiles,
+                            dark = dark,
+                            fontSp = font,
+                            maxTextWidthPx = (sheetW * 3 / 5).coerceAtLeast(dp(140)),
+                            mediumTypeface = mediumTypeface,
+                            dp = ::dp,
+                            pillBg = ::pillDrawable,
+                            onOpenInbox = {
+                                dualBar.dismissStagedBanner()
+                                refreshUtilityBar()
+                                openSettingsTab(1)
+                            },
+                            onDismiss = {
+                                dualBar.dismissStagedBanner()
+                                refreshUtilityBar()
+                            },
+                        )
+                    addUtilityItem(noticeView, marginHorizontalDp = 3)
+                }
+                if (showUndoCommit) {
+                    addUtilityItem(
+                        label("↩ 重选", subtle = true) {
+                            currentInputConnection?.let { ic ->
+                                if (!performUndoLastCommit(ic, allowUnsettledCursor = true)) {
+                                    clearUndoCommitAnchor()
+                                    refreshUtilityBar()
+                                }
+                            }
+                        }
+                    )
+                }
+                if (showUndoDelete) {
+                    addUtilityItem(
+                        label("↩ 撤销删除", highlight = true) {
+                            val undoBefore = lastDeletedBefore
+                            val undoAfter = lastDeletedAfter
+                            if (undoBefore.isEmpty() && undoAfter.isEmpty()) return@label
+                            val ic = currentInputConnection
+                            if (ic != null && verifyLiveDeletedUndoAnchor(ic)) {
+                                ic.beginBatchEdit()
+                                try {
+                                    ic.commitText(undoBefore + undoAfter, 1)
+                                    if (undoAfter.isNotEmpty()) {
+                                        val extracted =
+                                            ic.getExtractedText(
+                                                android.view.inputmethod.ExtractedTextRequest(),
+                                                0,
+                                            )
+                                        if (extracted != null && extracted.startOffset >= 0 && extracted.selectionEnd >= 0) {
+                                            val cursor = extracted.startOffset + extracted.selectionEnd
+                                            val target = (cursor - undoAfter.length).coerceAtLeast(0)
+                                            ic.setSelection(target, target)
+                                        }
+                                    }
+                                } finally {
+                                    ic.endBatchEdit()
+                                }
+                                invalidateSurroundingCache()
+                            }
+                            clearDeletedUndoState()
+                            refreshUtilityBar()
+                        }
+                    )
+                }
+                if (showSelectionAi) {
+                    listOf("润色" to "polish", "精简" to "concise", "中英互译" to "translate",
+                        "改正式" to "formal", "口语" to "casual", "纠错" to "fix_grammar").forEach { (title, action) ->
+                        addUtilityItem(label(title, highlight = action == "polish") { inlineAi(action) })
+                    }
+                    addUtilityItem(label("复制", subtle = true) {
+                        if (!sensitive && anchor.selected) currentInputConnection?.performContextMenuAction(android.R.id.copy)
+                    })
+                }
+                if (showPredictions) {
+                    if (predictionWord(predictionText) != predictionText)
+                        addUtilityItem(label("接受一词", subtle = true) { acceptPrediction(word = true) })
+                    val maxChipW = resources.displayMetrics.widthPixels * 2 / 3
+                    predictionCandidates.forEachIndexed { idx, choice ->
+                        val chipText = if (idx == 0) "✨ $choice" else choice
+                        addUtilityItem(
+                            label(chipText, highlight = idx == 0, subtle = idx > 0) {
+                                acceptPrediction(choice)
+                            }.apply {
+                                setSingleLine(true)
+                                maxWidth = maxChipW
+                                ellipsize = android.text.TextUtils.TruncateAt.END
+                                contentDescription = "预测补全：$choice"
+                            }
+                        )
+                    }
+                }
+                if (showInlineAutofill) {
+                    val inlineViews = inlineSuggestionViews + inlinePinnedViews
+                    inlineViews.forEach { v ->
+                        (v.parent as? ViewGroup)?.removeView(v)
+                        val lp =
+                            LinearLayout.LayoutParams(
+                                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                                    dp(32),
+                                )
+                                .apply {
+                                    gravity = Gravity.CENTER_VERTICAL
+                                    setMargins(dp(3), 0, dp(3), 0)
+                                }
+                        utilityBar.addView(v, lp)
+                    }
+                }
+            }
+        }
+
+        val hadDynamicItems = utilityBar.childCount > 0
+        if (hadDynamicItems) {
+            utilityBar.addView(
+                View(this).apply { setBackgroundColor(if (dark) 0x26FFFFFF else 0x1A0F172A) },
+                LinearLayout.LayoutParams(dp(1), dp(18)).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    setMargins(dp(4), 0, dp(4), 0)
+                },
+            )
+        }
+        val spreadTools = !hasDynamicUtility && !floating && sheetW >= dp(360)
+        addPersistentUtilityTools(spread = spreadTools)
+    }
+
+    /**
+     * Refreshes ONLY the Bottom Typing Candidate Bar (`typingScroll` / `typingBar`).
+     * Strictly renders pure typing candidates (never quick paste, function actions, or utility tools).
+     */
+    private fun refreshTypingBar() {
+        if (!::typingBar.isInitialized) return
         if (querying) {
-            idleStripSignature = null
+            typingIdleSignature = null
             composingStripActive = false
             if (queryField?.isAttachedToWindow == true) refreshQuery()
             return
         }
-        val status = inlineStatus
-        if (mode == "keys" && status != null && !sensitive) {
-            idleStripSignature = null
+        if (mode == "lookup" || mode == "continuous") {
+            typingIdleSignature = null
             composingStripActive = false
-            bar.removeAllViews()
-            val request = inlineRequest
-            val apply = inlineApply
-            addBarItem(label("取消", subtle = true) { if (request == inlineRequest) cancelInline() })
-            addBarItem(label(status, highlight = true) {
-                if (apply != null && request == inlineRequest && !sensitive) {
-                    cancelInline()
-                    apply()
-                    candidates()
-                }
-            })
+            return
+        }
+        if (mode != "keys" && mode != "candidates") {
+            typingIdleSignature = null
+            composingStripActive = false
             return
         }
         if (mode == "keys" && composing) {
-            idleStripSignature = null
+            typingIdleSignature = null
             updateComposingStrip()
             return
         }
         composingStripActive = false
-        val idleQuickPunc =
-            mode == "keys" &&
-                !composing &&
-                !voiceActive &&
-                lastVoiceCommitted.isEmpty() &&
-                !inlineSuggestionsActive &&
-                shown.length() == 0 &&
-                predictionText.isEmpty() &&
-                !hasDeletedUndo &&
-                lastUndoCommitText.isEmpty()
-        if (idleQuickPunc) {
-            val sig = "idle:$fieldKind:$english:$isDarkTheme:$font:$sensitive:${anchor.selected}:$quickEntities"
-            if (idleStripSignature == sig && bar.childCount > 0) return
-            idleStripSignature = sig
-        } else {
-            idleStripSignature = null
-        }
-        bar.removeAllViews()
-        (bar.parent as? HorizontalScrollView)?.scrollTo(0, 0)
-        if (mode == "tools") {
-            addBarItem(label("← 返回键盘", highlight = true) { switch("keys") })
-            addBarItem(
-                label(
-                    when (heightPreset) {
-                        "compact" -> "高度：紧凑"
-                        "comfort" -> "高度：舒适"
-                        else -> "高度：标准"
-                    },
-                    subtle = true,
-                ) {
-                    heightPreset =
-                        when (heightPreset) {
-                            "compact" -> "standard"
-                            "standard" -> "comfort"
-                            else -> "compact"
-                        }
-                    val cfg = Core.settings(this).put("mobile_keyboard_height", heightPreset)
-                    Core.save(this, cfg) {}
-                    layoutPanel()
-                    candidates()
-                }
-            )
-            return
-        }
-        if (mode == "lookup" || mode == "continuous") {
-            addBarItem(label("← 键盘", subtle = true) { switch("keys") })
-            if (hwModelReady == false) {
-                addBarItem(label("下载离线手写模型", solidAccent = true) { openSettingsTab(2, "multimodal", "handwriting") })
-                return
-            }
-            addBarItem(label("清空", subtle = true) { switch(mode) })
-            if (mode == "continuous")
-                addBarItem(
-                    label("确认上屏", solidAccent = true) {
-                        val gen = canvasGeneration
-                        call(
-                            "hw-end",
-                            JSONObject().put("defer_learning", true),
-                            onSameEditorPanelSwitched = { r ->
-                                val text = r.optString("composing_text")
-                                val cid = r.optLong("commit_id", 0L)
-                                if (text.isNotEmpty()) {
-                                    val ok = currentInputConnection?.commitText(text, 1) == true
-                                    invalidateSurroundingCache()
-                                    if (ok && !passwordEditor) lastCommittedText = text
-                                    if (cid > 0L) {
-                                        Core.call(
-                                            this,
-                                            "commit-receipt",
-                                            JSONObject()
-                                                .put("commit_id", cid)
-                                                .put("editor_id", editor.toString())
-                                                .put("editor_epoch", editor)
-                                                .put("text", text)
-                                                .put("committed", ok)
-                                                .put("status", if (ok) "Applied" else "Rejected"),
-                                        )
-                                    }
-                                }
-                            },
-                        ) { r ->
-                            val text = r.optString("composing_text")
-                            val cid = r.optLong("commit_id", 0L)
-                            if (text.isNotEmpty()) {
-                                val ok = currentInputConnection?.commitText(text, 1) == true
-                                invalidateSurroundingCache()
-                                if (ok && !passwordEditor) lastCommittedText = text
-                                if (cid > 0L) {
-                                    Core.call(
-                                        this,
-                                        "commit-receipt",
-                                        JSONObject()
-                                            .put("commit_id", cid)
-                                            .put("editor_id", editor.toString())
-                                            .put("editor_epoch", editor)
-                                            .put("text", text)
-                                            .put("committed", ok)
-                                            .put("status", if (ok) "Applied" else "Rejected"),
-                                    )
-                                }
-                            }
-                            hwComposing = false
-                            if (gen == canvasGeneration) switch(mode)
-                        }
-                    }
-                )
-            return
-        }
-        if (mode == "clipboard_shortcut") {
-            addBarItem(label("← 返回", highlight = true) { returnToClipboardFromShortcutEditor() })
-            val preview = editingShortcutContent.replace(Regex("\\s+"), " ").trim()
-            if (preview.isNotEmpty()) {
-                addBarItem(
-                    label("收藏：$preview", subtle = true) {}.apply {
-                        setSingleLine(true)
-                        maxWidth =
-                            ((sheet.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels) * 2 / 3)
-                                .coerceAtLeast(dp(120))
-                        ellipsize = android.text.TextUtils.TruncateAt.END
-                        isClickable = false
-                        isFocusable = false
-                    }
-                )
-            }
-            return
-        }
-        if (mode == "clipboard" || mode == "emoji" || mode == "symbols" || mode == "edit") {
-            addBarItem(label("← 返回键盘", highlight = true) { switch("keys") })
-            if (mode == "edit") {
-                addBarItem(
-                    label(if (editSelectMode) "选择中" else "开启选择", solidAccent = editSelectMode, subtle = !editSelectMode) {
-                        editSelectMode = !editSelectMode
-                        candidates()
-                        showTextEditPanel()
-                    }
-                )
-            }
-            if (mode == "emoji") {
-                val cats = listOf("常用", "表情", "手势", "符号")
-                cats.forEachIndexed { idx, title ->
-                    addBarItem(
-                        label(title, highlight = emojiCategory == idx, subtle = emojiCategory != idx) {
-                            emojiCategory = idx
-                            render()
-                        }
-                    )
-                }
-            }
-            if (mode == "symbols") {
-                val cats = listOf("最近", "中文", "英文", "数学", "序号", "特殊")
-                cats.forEachIndexed { idx, title ->
-                    addBarItem(
-                        label(title, highlight = symbolCategory == idx, subtle = symbolCategory != idx) {
-                            symbolCategory = idx
-                            render()
-                        }
-                    )
-                }
-                addBarItem(label("☺", subtle = true) { switch("emoji") })
-            }
-            return
-        }
+        val candidatesList = dualBar.typingCandidates
         if (mode == "candidates") {
+            typingIdleSignature = null
+            typingBar.removeAllViews()
+            typingScroll.scrollTo(0, 0)
             if (preeditText.isNotEmpty()) {
                 val preView = label("", mono = true) {}.apply {
                     text = styledPreeditText()
                     background = preeditPillBackground(isDarkTheme)
                 }
                 bindEditablePreeditTap(preView)
-                addBarItem(preView, marginHorizontalDp = 3)
+                addTypingItem(preView, marginHorizontalDp = 3)
             }
-            addBarItem(
-                label("⌃ 收起", highlight = true) {
-                    mode = "keys"
-                    render()
-                }
-            )
             if (hasPreviousPage)
-                addBarItem(
+                addTypingItem(
                     label("‹ 上页", subtle = true) {
                         processKeyDirect(0xff55) {
                             applyAction(it)
@@ -3355,7 +3722,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                     }
                 )
             if (hasNextPage)
-                addBarItem(
+                addTypingItem(
                     label("下页 ›", subtle = true) {
                         processKeyDirect(0xff56) {
                             applyAction(it)
@@ -3365,285 +3732,89 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 )
             return
         }
-        if (composing && preeditText.isNotEmpty()) {
-            val preView = label("", mono = true) {}.apply {
-                text = styledPreeditText()
-                background = preeditPillBackground(isDarkTheme)
-            }
-            bindEditablePreeditTap(preView)
-            addBarItem(preView, marginHorizontalDp = 3)
-            if (!english) {
-                addBarItem(
-                    label("分词'", subtle = true) {
-                        if (canInsertDelimiterAtCursor()) {
-                            processKeyDirect('\''.code) { applyAction(it) }
-                        }
-                    }.apply {
-                        setPadding(dp(8), dp(2), dp(8), dp(2))
-                        contentDescription = "插入拼音分词符"
-                    },
-                    marginHorizontalDp = 2,
-                )
-            }
-            if (!flypy && !english) {
-                addBarItem(
-                    label("拆音", solidAccent = syllableSplit, subtle = !syllableSplit) {
-                        syllableSplit = !syllableSplit
-                        call("set-syllable-split", json("enabled" to syllableSplit)) {
-                            applyAction(it)
-                        }
-                    }.apply {
-                        setPadding(dp(8), dp(2), dp(8), dp(2))
-                        contentDescription = if (syllableSplit) "恢复整音节连词" else "拆分当前音节"
-                    },
-                    marginHorizontalDp = 2,
-                )
-            }
-        }
-        if (!composing && mode == "keys" && inlineSuggestionsActive) {
-            val inlineViews = inlineSuggestionViews + inlinePinnedViews
-            inlineViews.forEach { v ->
-                (v.parent as? ViewGroup)?.removeView(v)
-                val lp =
-                    LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.WRAP_CONTENT,
-                            dp(34),
-                        )
-                        .apply {
-                            gravity = Gravity.CENTER_VERTICAL
-                            setMargins(dp(3), 0, dp(3), 0)
-                        }
-                bar.addView(v, lp)
-            }
-        }
-        if (voiceActive) {
-            addBarItem(label("完成", highlight = true) { voice(false) })
-            addBarItem(label("取消", subtle = true) { cancelVoice() })
-            addBarItem(label(voicePartialText.ifBlank { "正在聆听…" }, subtle = true) {})
-            return
-        }
-        if (mode == "keys" && !sensitive && anchor.selected) {
-            listOf("润色" to "polish", "精简" to "concise", "中英互译" to "translate",
-                "改正式" to "formal", "口语" to "casual", "纠错" to "fix_grammar").forEach { (title, action) ->
-                addBarItem(label(title, highlight = action == "polish") { inlineAi(action) })
-            }
-            addBarItem(label("复制", subtle = true) {
-                if (!sensitive && anchor.selected) currentInputConnection?.performContextMenuAction(android.R.id.copy)
-            })
-            return
-        }
-        if (!composing && !sensitive && lastVoiceCommitted.isNotEmpty() &&
-            SystemClock.uptimeMillis() - lastVoiceCommitAtMs <= 15_000L
-        ) {
-            val voiced = lastVoiceCommitted
-            val expected = EditorAnchor(editor, voiceCommitEnd, voiceCommitEnd)
-            val snapshot = voiceCommitSnapshot
-            val seq = voiceCommitSeq
-            val raw = lastVoiceRawTranscript
-            fun replaceVoice(text: String) {
-                if (seq != voiceCommitSeq || voiceCommitAwaitingCursor || sensitive) {
-                    message("语音原文已变化，未替换")
-                    return
-                }
-                val ok = replaceTail(expected, voiced, snapshot, text)
-                clearVoiceCommitAnchor()
-                if (!ok) message("原文已变化或编辑器拒绝替换")
-                else if (text.isNotEmpty()) rememberVoice(expected.start - voiced.length, text, raw)
-                candidates()
-            }
-            addBarItem(label("撤回语音", subtle = true) { replaceVoice("") })
-            if (lastVoiceCleaned && raw.isNotEmpty() && raw != voiced)
-                addBarItem(label("还原口语", subtle = true) { replaceVoice(raw) })
-            addBarItem(label("润色", highlight = true) {
-                if (seq == voiceCommitSeq && !sensitive) startInline("polish", voiced, apply = ::replaceVoice)
-            })
-            addBarItem(label("语音改字", subtle = true) {
-                if (seq != voiceCommitSeq || sensitive) return@label
-                voice(true) { command ->
-                    call("voice-edit-command", json("command" to command, "current_draft" to voiced)) { result ->
-                        val edit = result.optJSONObject("edit")
-                        if (edit == null || edit.optString("expected_source") != voiced) message("未识别改字指令")
-                        else if (seq == voiceCommitSeq) {
-                            inlineStatus = "确认改字 · " + edit.getString("result_text").ifEmpty { "撤回" }
-                            inlineApply = { replaceVoice(edit.getString("result_text")) }
-                            candidates()
-                        }
-                    }
-                }
-            })
-            addBarItem(label("继续说", subtle = true) { voice(true) })
-        }
-        if (!sensitive && mode == "keys" && pasteVisible && !clipboardPaused) {
-            val source = pasteId
-            quickEntities.forEach { value ->
-                addBarItem(label(clipboardPreviewText(value, 24), highlight = true) {
-                    if (!sensitive && source == pasteId && pasteVisible && !clipboardPaused) pasteFragment(value)
-                })
-            }
-        }
-        if (!sensitive && !composing && lastUndoCommitText.isNotEmpty()) {
-            addBarItem(
-                label("↩ 重选", subtle = true) {
-                    currentInputConnection?.let { ic ->
-                        if (!performUndoLastCommit(ic, allowUnsettledCursor = true)) {
-                            clearUndoCommitAnchor()
-                            candidates()
-                        }
-                    }
-                }
-            )
-        }
-        if (!sensitive && !composing && hasDeletedUndo) {
-            addBarItem(
-                label("↩ 撤销删除", highlight = true) {
-                    val undoBefore = lastDeletedBefore
-                    val undoAfter = lastDeletedAfter
-                    if (undoBefore.isEmpty() && undoAfter.isEmpty()) return@label
-                    val ic = currentInputConnection
-                    if (ic != null && verifyLiveDeletedUndoAnchor(ic)) {
-                        ic.beginBatchEdit()
-                        try {
-                            ic.commitText(undoBefore + undoAfter, 1)
-                            if (undoAfter.isNotEmpty()) {
-                                val extracted =
-                                    ic.getExtractedText(
-                                        android.view.inputmethod.ExtractedTextRequest(),
-                                        0,
-                                    )
-                                if (extracted != null && extracted.startOffset >= 0 && extracted.selectionEnd >= 0) {
-                                    val cursor = extracted.startOffset + extracted.selectionEnd
-                                    val target = (cursor - undoAfter.length).coerceAtLeast(0)
-                                    ic.setSelection(target, target)
-                                }
-                            }
-                        } finally {
-                            ic.endBatchEdit()
-                        }
-                        invalidateSurroundingCache()
-                    }
-                    clearDeletedUndoState()
-                    candidates()
-                }
-            )
-        }
-        if (!composing && !sensitive && anchor.collapsed && mode == "keys" && predictionCandidates.isNotEmpty()) {
-            if (predictionWord(predictionText) != predictionText)
-                addBarItem(label("接受一词", subtle = true) { acceptPrediction(word = true) })
-            val maxChipW = resources.displayMetrics.widthPixels * 2 / 3
-            predictionCandidates.forEachIndexed { idx, choice ->
-                val chipText = if (idx == 0) "✨ $choice" else choice
-                addBarItem(
-                    label(chipText, highlight = idx == 0, subtle = idx > 0) {
-                        acceptPrediction(choice)
-                    }.apply {
-                        setSingleLine(true)
-                        maxWidth = maxChipW
-                        ellipsize = android.text.TextUtils.TruncateAt.END
-                        contentDescription = "预测补全：$choice"
-                    }
-                )
-            }
-        }
-        for (i in 0 until shown.length()) {
-            val item = shown.getJSONObject(i)
-            val isQuickPaste = item.has("quick_paste_id")
-            val isFunc = item.has("function_action")
-            val display =
-                when (item.optString("function_action")) {
-                    "settings" -> "⚙ 设置"
-                    "clipboard" -> "剪贴板"
-                    "lookup" -> "查词"
-                    "handwriting" -> "手写"
-                    "toggle_language" -> "中/英"
-                    else ->
-                        if (isQuickPaste)
-                            "粘贴 · " + item.getString("text").replace(Regex("\\s+"), " ")
-                        else item.getString("text")
-                }
-            val view =
-                label(
-                        display,
-                        highlight = (i == 0 && composing) || isQuickPaste || isFunc,
-                    ) {
-                        selectCandidateDirect(checkedCandidate(item)) {
-                            applyAction(it)
-                        }
-                    }
-                    .apply {
-                        val maxW =
-                            if (isQuickPaste)
-                                (sheet.width.takeIf { it > 0 }
-                                    ?: resources.displayMetrics.widthPixels) * 3 / 4
-                            else
-                                ((sheet.width.takeIf { it > 0 }
-                                        ?: resources.displayMetrics.widthPixels) / 3)
-                                    .coerceAtLeast(dp(56))
-                        maxWidth = maxW
-                        setSingleLine(true)
-                        ellipsize = android.text.TextUtils.TruncateAt.END
-                        contentDescription =
-                            (if (isQuickPaste) "快捷粘贴：" else "") + item.getString("text")
-                        bindCandidateMenu(this, item)
-                    }
-            addBarItem(view)
-        }
-        if (hasPreviousPage)
-            addBarItem(
-                label("‹", subtle = true) {
-                    processKeyDirect(0xff55) { applyAction(it) }
-                }
-            )
-        if (hasNextPage)
-            addBarItem(
-                label("›", subtle = true) {
-                    processKeyDirect(0xff56) { applyAction(it) }
-                }
-            )
-        if (composing && (shown.length() >= 4 || hasNextPage || hasPreviousPage))
-            addBarItem(
-                label("⌄", highlight = true) {
-                    mode = "candidates"
-                    render()
-                }.apply { contentDescription = "展开候选词" }
-            )
 
-        // When idle & empty, offer sleek quick-punctuation chips prioritizing recently used symbols
-        if (
-            !composing &&
-                !inlineSuggestionsActive &&
-                shown.length() == 0 &&
-                predictionText.isEmpty() &&
-                !hasDeletedUndo
-        ) {
-            val basePunc =
-                when {
-                    fieldKind == "email" && english -> listOf("@", ".", "_", "-", ".com", ".cn", "gmail.com")
-                    fieldKind == "uri" && english -> listOf("https://", ".", "/", ":", "?", "=", "-", ".com")
-                    english -> listOf(",", ".", "?", "!", "@", "/", "-", "_", ":", "#")
-                    quoteStyle == "corner" -> listOf("，", "。", "？", "！", "、", "：", "……", "（）", "「」", "『』", "《》")
-                    else -> listOf("，", "。", "？", "！", "、", "：", "……", "（）", "“”", "《》")
-                }
-            val quickPunc =
-                if (fieldKind == "text") {
-                    val recent = storedRecentSymbols().filter { sym ->
-                        if (english) sym.all { it.code < 128 } else true
-                    }
-                    (recent + basePunc).distinct().take(12)
-                } else {
-                    basePunc
-                }
-            quickPunc.forEach { p ->
-                addBarItem(
-                    label(p, subtle = true) {
-                        commitSmartText(p)
-                        if (fieldKind == "text") recordSymbol(p)
+        if (candidatesList.isNotEmpty()) {
+            typingIdleSignature = null
+            typingBar.removeAllViews()
+            typingScroll.scrollTo(0, 0)
+            val dark = isDarkTheme
+            val sheetW = sheet.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+            val normalMaxW = (sheetW / 3).coerceAtLeast(dp(56))
+            for (i in candidatesList.indices) {
+                val candidate = candidatesList[i]
+                val spec = formatCandidateDisplay(candidate)
+                val highlight = i == 0 && composing
+                val view =
+                    label("", highlight = highlight) {
+                        selectCandidateDirect(checkedCandidate(candidate.raw)) {
+                            applyAction(it)
+                        }
                     }.apply {
-                        setPadding(dp(12), dp(2), dp(12), dp(2))
-                    },
-                    marginHorizontalDp = 1,
-                )
+                        text = buildCandidateSpannable(spec, dark, highlight)
+                        maxWidth =
+                            if (candidate.isIdiomSuggestion) (sheetW / 2).coerceAtLeast(normalMaxW)
+                            else normalMaxW
+                        setSingleLine(true)
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                        contentDescription = spec.contentDescription
+                        if (candidate.isIdiomSuggestion && !highlight) {
+                            background =
+                                pillDrawable(
+                                    if (dark) 0x14FFFFFFL else 0x0A0F172AL,
+                                    T.Radius.candidateActivePillPx,
+                                    if (dark) 0x24FFFFFFL else 0x180F172AL,
+                                )
+                        }
+                        bindCandidateMenu(this, candidate)
+                    }
+                addTypingItem(view)
             }
+            if (hasPreviousPage)
+                addTypingItem(label("‹", subtle = true) { processKeyDirect(0xff55) { applyAction(it) } })
+            if (hasNextPage)
+                addTypingItem(label("›", subtle = true) { processKeyDirect(0xff56) { applyAction(it) } })
+            return
         }
+
+        // Idle & no typing candidates: render quick punctuation chips independently of Utility Bar state.
+        val sig = "typing-idle:$fieldKind:$english:$quoteStyle:$isDarkTheme:$font"
+        if (typingIdleSignature == sig && typingBar.childCount > 0) return
+        typingIdleSignature = sig
+        typingBar.removeAllViews()
+        typingScroll.scrollTo(0, 0)
+        val basePunc =
+            when {
+                fieldKind == "email" && english -> listOf("@", ".", "_", "-", ".com", ".cn", "gmail.com")
+                fieldKind == "uri" && english -> listOf("https://", ".", "/", ":", "?", "=", "-", ".com")
+                english -> listOf(",", ".", "?", "!", "@", "/", "-", "_", ":", "#")
+                quoteStyle == "corner" -> listOf("，", "。", "？", "！", "、", "：", "……", "（）", "「」", "『』", "《》")
+                else -> listOf("，", "。", "？", "！", "、", "：", "……", "（）", "“”", "《》")
+            }
+        val quickPunc =
+            if (fieldKind == "text") {
+                val recent = storedRecentSymbols().filter { sym ->
+                    if (english) sym.all { it.code < 128 } else true
+                }
+                (recent + basePunc).distinct().take(12)
+            } else {
+                basePunc
+            }
+        quickPunc.forEach { p ->
+            addTypingItem(
+                label(p, subtle = true) {
+                    commitSmartText(p)
+                    if (fieldKind == "text") recordSymbol(p)
+                }.apply {
+                    setPadding(dp(12), dp(2), dp(12), dp(2))
+                },
+                marginHorizontalDp = 1,
+            )
+        }
+    }
+
+    private fun candidates() {
+        refreshUtilityBar()
+        refreshTypingBar()
     }
 
     private fun commitSmartText(text: String) {
@@ -3658,7 +3829,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     private fun currentPreeditDisplay(): PreeditDisplay =
         buildPreeditDisplay(
             preeditText,
-            shown.optJSONObject(0)?.optString("comment").orEmpty(),
+            dualBar.typingCandidates.firstOrNull()?.comment.orEmpty(),
             preeditCursorUtf8,
         )
 
@@ -3734,9 +3905,8 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         }
     }
 
-    private fun bindCandidateMenu(view: View, item: JSONObject) {
-        if (item.has("quick_paste_id") || item.has("function_action")) return
-        val index = item.getInt("index")
+    private fun bindCandidateMenu(view: View, candidate: TypingCandidateModel) {
+        val index = candidate.index
         view.setOnLongClickListener { anchor ->
             PopupMenu(this, anchor).apply {
                 menu.add("置顶此词").setOnMenuItemClickListener {
@@ -3825,44 +3995,48 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             grid.addView(clueScroll, LinearLayout.LayoutParams(-1, -2))
         }
         val cols = 4
+        val candidatesList = dualBar.typingCandidates
         var idx = 0
-        while (idx < shown.length()) {
+        while (idx < candidatesList.size) {
             val row =
                 LinearLayout(this).apply {
                     weightSum = cols.toFloat()
                 }
             var usedCols = 0
-            while (idx < shown.length() && usedCols < cols) {
-                val item = shown.getJSONObject(idx)
-                val text = item.getString("text")
-                val span = candidateGridSpan(text).coerceAtMost(cols)
+            while (idx < candidatesList.size && usedCols < cols) {
+                val candidate = candidatesList[idx]
+                val spec = formatCandidateDisplay(candidate, showUserPhraseDot = true)
+                val spanText = if (spec.badgeText != null) "${spec.mainText} ${spec.badgeText}" else spec.mainText
+                val span = candidateGridSpan(spanText).coerceAtMost(cols)
                 if (usedCols > 0 && usedCols + span > cols) break
                 val pos = idx
-                val isUser = item.optBoolean("is_user_phrase", false)
-                val displayText = if (isUser) "$text ·" else text
                 val cell =
-                    label(displayText, highlight = pos == 0) {
-                        selectCandidateDirect(checkedCandidate(item)) { r ->
+                    label("", highlight = pos == 0) {
+                        selectCandidateDirect(checkedCandidate(candidate.raw)) { r ->
                             applyAction(r)
                             if (mode == "candidates") {
                                 showCandidateGrid()
                             }
                         }
                     }.apply {
-                        bindCandidateMenu(this, item)
+                        text = buildCandidateSpannable(spec, dark, pos == 0)
+                        bindCandidateMenu(this, candidate)
                         setSingleLine(true)
                         ellipsize = android.text.TextUtils.TruncateAt.END
-                        contentDescription = if (isUser) "$text（自学习词）" else text
+                        contentDescription = spec.contentDescription
                         background =
                             pillDrawable(
-                                if (pos == 0) {
-                                    if (dark) T.Dark.accentSoftArgb else T.Light.accentSoftArgb
-                                } else {
-                                    if (dark) 0x12FFFFFFL else 0xE2FFFFFFL
+                                when {
+                                    pos == 0 -> if (dark) T.Dark.accentSoftArgb else T.Light.accentSoftArgb
+                                    candidate.isIdiomSuggestion -> if (dark) 0x1AFFFFFFL else 0xF0F4F8FFL
+                                    else -> if (dark) 0x12FFFFFFL else 0xE2FFFFFFL
                                 },
                                 10,
-                                if (pos == 0) (if (dark) 0x450EA5E9L else 0x350284C7L)
-                                else (if (dark) 0x16FFFFFFL else 0x120F172AL),
+                                when {
+                                    pos == 0 -> if (dark) 0x450EA5E9L else 0x350284C7L
+                                    candidate.isIdiomSuggestion -> if (dark) 0x2CFFFFFFL else 0x240F172AL
+                                    else -> if (dark) 0x16FFFFFFL else 0x120F172AL
+                                },
                             )
                     }
                 row.addView(
@@ -3939,7 +4113,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             .edit()
             .putString("recent_symbols", next.joinToString("\u001F"))
             .apply()
-        idleStripSignature = null
+        typingIdleSignature = null
     }
 
     private fun showSymbolPanel() {
@@ -4871,14 +5045,14 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
 
     private fun refreshQuery() {
         val rev = ++queryRevision
-        bar.removeAllViews()
-        (bar.parent as? HorizontalScrollView)?.scrollTo(0, 0)
+        typingBar.removeAllViews()
+        typingScroll.scrollTo(0, 0)
         if (sensitive || !querying) return
         val retro = mode == "retro"
         queryField?.text = query.ifEmpty { if (retro) "输入读音，如 yan" else "搜索文字、/命令或 =算式" }
         if (queryCode.isNotEmpty()) {
             queryField?.text = "$query 〔$queryCode〕"
-            for (word in queryChoices + queryCode) addBarItem(label(word, highlight = true) {
+            for (word in queryChoices + queryCode) addTypingItem(label(word, highlight = true) {
                 if (rev == queryRevision && !sensitive) chooseQueryWord(word)
             })
             return
@@ -4886,7 +5060,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         val expected = anchor
         if (retro) {
             if (!expected.collapsed || query.isBlank()) {
-                addBarItem(label("请将光标放在句尾，输入要改的字音", subtle = true) {})
+                addTypingItem(label("请将光标放在句尾，输入要改的字音", subtle = true) {})
                 return
             }
             val before = currentInputConnection?.getTextBeforeCursor(200, 0)?.toString()
@@ -4901,7 +5075,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                         val text = choices.getString(j)
                         val title = target.getString("before_preview") + "〔" + target.getString("target_text") +
                             "→" + text + "〕" + target.getString("after_preview")
-                        addBarItem(label(title, highlight = j == 0) {
+                        addTypingItem(label(title, highlight = j == 0) {
                             if (rev != queryRevision || sensitive || anchor != expected) return@label
                             val ic = currentInputConnection ?: return@label
                             if (original.isEmpty() || before == null || !before.endsWith(original) ||
@@ -4929,7 +5103,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                         })
                     }
                 }
-                if (bar.childCount == 0) addBarItem(label("没有匹配的字", subtle = true) {})
+                if (typingBar.childCount == 0) addTypingItem(label("没有匹配的字", subtle = true) {})
             }
             return
         }
@@ -4937,7 +5111,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         if (!command) {
             filterClipboardItems(clipboardItems.orEmpty(), query, clipboardFilterPreset).take(12).forEach { item ->
                 val content = item.ocrText?.takeIf { it.contains(query, true) } ?: item.content
-                if (content.isNotBlank()) addBarItem(label(clipboardPreviewText(content, 20), subtle = true) {
+                if (content.isNotBlank()) addTypingItem(label(clipboardPreviewText(content, 20), subtle = true) {
                     if (queryRevision == rev) pasteFragment(content)
                 })
             }
@@ -4950,7 +5124,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             for (i in 0 until minOf(24, hits.length())) {
                 val hit = hits.getJSONObject(i)
                 val effect = hit.getJSONObject("effect")
-                addBarItem(label(clipboardPreviewText(hit.getString("label"), 32), highlight = true) {
+                addTypingItem(label(clipboardPreviewText(hit.getString("label"), 32), highlight = true) {
                     if (sensitive || rev != queryRevision || expected != anchor || selectedText() != selection) return@label
                     if (effect.optString("type") == "complete_command") {
                         query = effect.getString("command")
@@ -4970,7 +5144,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                     }
                 })
             }
-            if (bar.childCount == 0) addBarItem(label("没有匹配结果", subtle = true) {})
+            if (typingBar.childCount == 0) addTypingItem(label("没有匹配结果", subtle = true) {})
         }
     }
 
@@ -5379,7 +5553,9 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
     private fun showInk(r: JSONObject) {
         val dark = isDarkTheme
         lastInkResult = r
-        candidates()
+        refreshUtilityBar()
+        typingBar.removeAllViews()
+        typingScroll.scrollTo(0, 0)
         if (mode == "lookup") {
             val choices = r.optJSONArray("candidates") ?: return
             for (i in 0 until choices.length()) {
@@ -5389,7 +5565,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 val code =
                     if (T.Handwriting.showXiaoheCodeInLookupMode) c.optString("xiaohe_code") else ""
                 val badge = if (code.isNotEmpty()) "$text  $py · $code" else "$text  $py"
-                addBarItem(
+                addTypingItem(
                     label(badge, highlight = i > 0, solidAccent = i == 0) {
                         currentInputConnection?.commitText(text, 1)
                         invalidateSurroundingCache()
@@ -5408,11 +5584,11 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 val s = slots.getJSONObject(i)
                 val choice =
                     label(s.getString("char"), highlight = true) {
-                        bar.removeAllViews()
-                        addBarItem(label("←", subtle = true) { lastInkResult?.let { showInk(it) } })
+                        typingBar.removeAllViews()
+                        addTypingItem(label("←", subtle = true) { lastInkResult?.let { showInk(it) } })
                         val options = s.getJSONArray("top8")
                         for (j in 0 until options.length()) {
-                            addBarItem(
+                            addTypingItem(
                                 label(
                                     options.getJSONObject(j).getString("char"),
                                     solidAccent = j == 0,
@@ -5439,7 +5615,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                         T.Handwriting.retroactiveHighlightDurationMs.toLong(),
                     )
                 }
-                addBarItem(choice)
+                addTypingItem(choice)
             }
         }
     }
@@ -5900,24 +6076,10 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         } else {
             lastSpaceTapMs = 0L
         }
-        val dismissPaste =
-            effectiveLabel == "⌫" &&
-                !composing &&
-                shown.length() > 0 &&
-                shown.getJSONObject(0).has("quick_paste_id")
-        if (dismissPaste) {
-            val remaining = JSONArray()
-            for (i in 0 until shown.length()) {
-                val item = shown.getJSONObject(i)
-                if (!item.has("quick_paste_id")) remaining.put(item)
-            }
-            shown = remaining
-            pasteVisible = false
-            pasteId = ""
-            candidates()
-        }
+        // Stage 4B B1 contract: Backspace handles ONLY preedit, undo commit, and editor text.
+        // Quick Paste lives exclusively in the Top Utility Bar with its own `×` dismiss button.
         // Direct English input stays local; Chinese uses the non-learning engine session.
-        if (!dismissPaste && passwordEditor && english && !composing) {
+        if (passwordEditor && english && !composing) {
             when (effectiveLabel) {
                 "⌫" -> deleteWithSelectionOrSingle(ic, isRepeatDelete = isRepeatDelete)
                 "↵" ->
@@ -5947,14 +6109,25 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         val rawEnterCommit = startedComposing && effectiveLabel == "↵"
         // When no earlier keystrokes are in flight and we are idle, decide undo synchronously
         // BEFORE sending BackSpace to core so refusing editors or repeat-delete never desync core.
-        if (backspace && !startedComposing && !dismissPaste && pendingKeyOps == 0) {
-            if (backspaceUndoCommitEnabled && !isRepeatDelete) {
-                if (performUndoLastCommit(ic, allowUnsettledCursor = false)) {
-                    return
+        if (backspace && !startedComposing && pendingKeyOps == 0) {
+            when (
+                resolveIdleBackspaceAction(
+                    undoCommitEnabled = backspaceUndoCommitEnabled,
+                    hasUndoCommitAnchor = lastUndoCommitText.isNotEmpty(),
+                    isRepeatDelete = isRepeatDelete,
+                )
+            ) {
+                IdleBackspaceAction.UNDO_LAST_COMMIT -> {
+                    if (performUndoLastCommit(ic, allowUnsettledCursor = false)) {
+                        return
+                    }
                 }
-            } else if (lastUndoCommitText.isNotEmpty()) {
-                clearUndoCommitAnchor()
-                candidates()
+                IdleBackspaceAction.DELETE_EDITOR_TEXT -> {
+                    if (lastUndoCommitText.isNotEmpty()) {
+                        clearUndoCommitAnchor()
+                        refreshUtilityBar()
+                    }
+                }
             }
             deleteWithSelectionOrSingle(ic, isRepeatDelete = isRepeatDelete)
             updateAutoCap(redraw = true)
@@ -5972,10 +6145,6 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         }
         val onResult: (JSONObject) -> Unit = { r ->
             when {
-                dismissPaste -> {
-                    applyAction(r)
-                    call("quick-paste-state") { updatePaste(it) }
-                }
                 shouldDeleteHostText(composing, startedComposing, isRepeatDelete)
                     && effectiveLabel == "⌫" -> {
                     deleteWithSelectionOrSingle(
@@ -5994,9 +6163,8 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         }
         val nativeCode = nativeKeycode(code)
         // Non-zero modifier prevents core from triggering undo on queued BackSpace when host
-        // has not pre-verified & deleted the committed text synchronously. Keep 0 for dismissPaste
-        // so core's Android quick-paste BackSpace dismissal runs.
-        val keyModifiers = if (backspace && !dismissPaste) 1 else 0
+        // has not pre-verified & deleted the committed text synchronously.
+        val keyModifiers = if (backspace) 1 else 0
         val touchHint =
             if (::body.isInitialized) {
                 val isChineseLetter = !english && keyModifiers == 0 && nativeCode in 'a'.code..'z'.code
@@ -6919,7 +7087,10 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         clueChips =
             if (chips == null || sensitive) emptyList()
             else List(chips.length()) { chips.getJSONObject(it).getString("label") }
-        shown = r.optJSONArray("candidates") ?: JSONArray()
+        dualBar.updateFromInputAction(r, sensitive, clipboardPaused)
+        pasteId = dualBar.quickPaste?.id.orEmpty()
+        pasteVisible = dualBar.quickPaste != null
+        if (!pasteVisible) quickEntities = emptyList()
         if (!rawKeyEditor) {
             if (pre.isNotEmpty()) ic.setComposingText(displayPreedit(), 1)
             else if (composing && committed.isEmpty()) ic.setComposingText("", 1)
@@ -6970,7 +7141,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         if (voiceActive) {
             voiceActive = false
             voicePartialText = ""
-            candidates()
+            refreshUtilityBar()
         }
     }
 
@@ -6990,7 +7161,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         main.postDelayed({
             if (seq == voiceCommitSeq) {
                 clearVoiceCommitAnchor()
-                candidates()
+                refreshUtilityBar()
             }
         }, 15_000L)
     }
@@ -7018,19 +7189,19 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         voiceActive = true
         voicePartialText = ""
         if (command == null) clearVoiceCommitAnchor()
-        candidates()
+        refreshUtilityBar()
         microphone.start(this,
             onLevel = { spaceKey?.updateVoiceLevel(it) },
             onPartial = { partial ->
                 if (expected == anchor && voiceActive && !sensitive) {
                     voicePartialText = partial
-                    candidates()
+                    refreshUtilityBar()
                 }
             },
         ) { result ->
             voiceActive = false
             voicePartialText = ""
-            candidates()
+            refreshUtilityBar()
             if (!liveCursor(ic, expected) || composing || pendingKeyOps != 0 ||
                 ic.getTextBeforeCursor(32, 0)?.toString() != before ||
                 ic.getTextAfterCursor(32, 0)?.toString() != after

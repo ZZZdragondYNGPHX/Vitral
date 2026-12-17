@@ -1,14 +1,25 @@
 # Vitral 架构与模块
 
-`vitral-core` 负责候选、笔迹、录音、词频和设备数据。系统输入法负责接收按键或笔迹、维护宿主预编辑区、显示候选，以及将确认后的文本提交给当前编辑器。设置和输入法使用同一份配置。
+三端统一使用纯 Rust 拼音引擎（`PureRustEngine` + 纯 Rust 分阶段 OpenCC）与统一预编译紧凑词库（`vitral-corpus.bin`，零拷贝只读 mmap 加载），不再维护 Linux 独有的 `librime` 双引擎分支。
+
+## 核心工作区层次
+
+| Crate / 模块 | 职责 |
+| --- | --- |
+| `crates/vitral-protocol` | 零重依赖的跨端强类型协议契约（`PROTOCOL_VERSION = 2`、隐私策略、输入域、`CandidateKind`、独立的 `UtilityItem` 功能栏通道、`PredictionTriggerMode`、`TransferStatus`）。 |
+| `crates/vitral-core` | 单一拼音引擎、预编译词库与四字成语容错、纯 Rust OpenCC、个人词频、手写、语音、事件驱动剪贴板快通道、加密设备名片与自动文件收件箱。外围实验特性（F22–F25）收口于默认关闭的 `experimental-extensions` feature。 |
+| `crates/vitral-ffi` / `crates/vitral-jni` | 面向 Linux C ABI 与 Android JNI 的薄桥接层。 |
+| `crates/vitral-host-win` | Windows 专属宿主进程、命名管道、系统剪贴板与快捷粘贴弹窗实现（已从 `vitral-core` 彻底剥离）。 |
+| `crates/vitral-tsf` | Windows TSF COM 文本服务与 DirectComposition 无焦点候选窗。 |
+| `crates/vitral-cli` | 命令行测试与离线预编译工具（含 `compile-corpus` 生成可移植 `vitral-corpus.bin`）。 |
 
 ## 平台入口
 
 | 平台 | 输入服务 | 设置与核心连接 |
 | --- | --- | --- |
-| Linux | `linux/fcitx5-vitral` 中的 Fcitx5 插件经 C ABI 驱动核心，Qt 面板显示状态和手写工具。 | Tauri 管理中心通过会话 D-Bus 连接输入服务。 |
-| Android | `apps/android` 中的 `InputMethodService` 经 JNI 传递按键、笔迹和 PCM，并通过 `InputConnection` 更新文本。 | Kotlin / Compose 设置与键盘共用核心接口。 |
-| Windows | `crates/vitral-tsf` 提供 TSF COM 类工厂、文本服务和编辑会话。DirectComposition 面板提供不抢占焦点的候选窗。 | TSF 和 Tauri 通过当前用户、当前登录会话的命名管道访问 `vitral-desktop.exe --engine`。 |
+| Linux | `linux/fcitx5-vitral` 中的 Fcitx5 插件经 C ABI 驱动核心，桌面预测默认仅快捷键（`Ctrl+Alt+Space`）手动唤起；Qt 面板通过异步队列接入剪贴板快通道与自动收件提醒。 | Tauri 管理中心通过会话 D-Bus 连接输入服务。 |
+| Android | `apps/android` 中的 `InputMethodService` 经 JNI 驱动核心，顶部拆分为独立功能栏（快捷粘贴含独立关闭按钮、工具与收件提醒）与纯打字候选栏，退格仅处理预编辑与正文；独立同步控制器分离事件唤醒与慢通道。 | Kotlin / Compose 设置与键盘共用核心接口。 |
+| Windows | `crates/vitral-tsf` 提供 TSF COM 类工厂、文本服务和编辑会话。DirectComposition 面板提供不抢占焦点的候选窗。 | TSF 和 Tauri 通过 `vitral-host-win` 提供的命名管道访问 `vitral-desktop.exe --engine`。 |
 
 ## 功能索引
 

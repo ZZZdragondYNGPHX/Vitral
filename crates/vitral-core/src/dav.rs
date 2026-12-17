@@ -98,6 +98,10 @@ impl std::fmt::Debug for DavConfig {
 }
 
 impl DavConfig {
+    pub(crate) fn device_card_key(&self) -> Option<&str> {
+        self.sync_key.as_deref().map(str::trim).filter(|key| !key.is_empty())
+    }
+
     pub fn from_engine_config(cfg: &EngineConfig) -> Option<Self> {
         let ep = cfg.koofr_endpoint.as_deref()?.trim();
         if ep.is_empty() {
@@ -1267,6 +1271,54 @@ pub fn upload_clipboard_ring(
     client.write_bytes("clipboard/history_ring.jsonl.enc", &encrypted)
 }
 
+#[derive(Serialize, Deserialize)]
+pub(crate) struct DeviceCard {
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub last_seen_ms: u64,
+    pub lan_hint: Option<String>,
+}
+
+impl DeviceCard {
+    fn path(&self, key: &str) -> String {
+        let name = sha256_hex(format!("vitral-device-v2:{key}:{}", self.device_id).as_bytes());
+        format!("devices/{name}.json.enc")
+    }
+}
+
+pub(crate) fn sync_device_cards(
+    guard: &OfflineGuard,
+    cfg: &DavConfig,
+    local: &DeviceCard,
+) -> Result<Vec<DeviceCard>, VitralError> {
+    guard.require_online("relay-sync-devices")?;
+    let Some(secret) = cfg.device_card_key() else { return Ok(Vec::new()) };
+    let client = KoofrDavClient::connect(guard, cfg)?;
+    let key = Some(secret);
+    let own = local.path(secret);
+    let data = serde_json::to_vec(local).map_err(|e| VitralError::Internal(e.to_string()))?;
+    client.write_bytes(&own, &encrypt_envelope_v2(&data, key, "device_card", &own)?)?;
+    let mut cards = Vec::new();
+    for entry in client.list_dir("devices/")? {
+        let path = entry.path().trim_start_matches('/');
+        let Some(id) = path.strip_prefix("devices/").and_then(|s| s.strip_suffix(".json.enc"))
+        else { continue };
+        if path == own || !crate::clip_media::is_valid_sha256(id) || entry.metadata().is_dir() {
+            continue;
+        }
+        let Some(blob) = client.read_bytes_opt_bounded(path, 64 * 1024)? else { continue };
+        if !blob.starts_with(V2_MAGIC) { continue; }
+        // Cards from an older key or another sync group are not authorized.
+        let Ok(plain) = decrypt_envelope_auto(&blob, key, "device_card", path) else { continue };
+        let Ok(card) = serde_json::from_slice::<DeviceCard>(&plain) else { continue };
+        if !card.device_id.trim().is_empty() && card.path(secret) == path && card.device_id != local.device_id {
+            cards.push(card);
+        }
+    }
+    Ok(cards)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn upload_koofr_relay(
     guard: &OfflineGuard,
@@ -1322,7 +1374,9 @@ pub fn upload_koofr_relay(
         device_id: target_device_id.to_string(),
         transport: "koofr_webdav_relay".to_string(),
         sha256: enc_sha256,
-        status: "sent".to_string(),
+        status: "delivered".into(),
+        transfer_status: crate::TransferStatus::Delivered,
+        error: None,
     })
 }
 
@@ -1403,6 +1457,7 @@ pub(crate) fn poll_relay(
     cfg: Option<&DavConfig>,
     local_device_id: &str,
     staging_dir: Option<&std::path::Path>,
+    inbox: Option<&parking_lot::Mutex<crate::relay::RelayInbox>>,
 ) -> Result<(Vec<StagedRelayFile>, usize), VitralError> {
     guard.require_online("koofr_relay_poll")?;
     let Some(cfg) = cfg else { return Ok((Vec::new(), 0)) };
@@ -1425,21 +1480,37 @@ pub(crate) fn poll_relay(
                 return Ok(());
             }
             let enc_path = format!("relay/{}.enc", meta.transfer_id);
-            let Some(enc) = client.read_bytes_opt(&enc_path)? else { return Ok(()) };
-            let item = decode_relay_item(&enc, &meta, key, bytes.starts_with(V2_MAGIC))?;
-            // Persist/return the individual receipt even if a DELETE or a later file fails.
-            let dir = staging_dir.ok_or_else(|| VitralError::InvalidArgument("暂存收件需要 data_dir".into()))?;
-            let mut file = StagedRelayFile::stage(
-                dir, &item.transfer_id,
-                item.file_name.as_deref().unwrap_or(if item.is_file { "payload.bin" } else { "note.txt" }),
-                &item.raw_bytes, &meta.source_device_id, "webdav",
-            )?;
-            file.is_file = item.is_file;
-            received.push(file);
-            client.delete_file(&enc_path)?;
+            let known = inbox.is_some_and(|state|
+                state.lock().received_webdav(&meta.transfer_id, &meta.sha256));
+            let mut notify = None;
+            if !known {
+                let Some(enc) = client.read_bytes_opt(&enc_path)? else { return Ok(()) };
+                let item = decode_relay_item(&enc, &meta, key, bytes.starts_with(V2_MAGIC))?;
+                let dir = staging_dir.ok_or_else(|| VitralError::InvalidArgument("暂存收件需要 data_dir".into()))?;
+                let name = item.file_name.as_deref().unwrap_or(if item.is_file { "payload.bin" } else { "note.txt" });
+                let delivery = crate::relay::Delivery {
+                    protocol_id: &item.transfer_id, file_name: name, is_file: item.is_file,
+                    data: &item.raw_bytes, sha256: &sha256_hex(&item.raw_bytes),
+                    sender: &meta.source_device_id, webdav_sha256: Some(&meta.sha256),
+                };
+                let mut inbox = inbox.ok_or(VitralError::NotInitialized)?.lock();
+                if let Some(file) = inbox.receive(dir, delivery)? {
+                    received.push(file);
+                    notify = Some(inbox.events.clone());
+                }
+            }
+            let cleanup = client.delete_file(&enc_path).and_then(|()| {
+                deleted += 1;
+                client.delete_file(&path)
+            });
+            // A failed cleanup still leaves a durable, usable receipt. Only the
+            // first delivery wakes the host, after the DELETE attempt.
+            if let Some(events) = notify { events.notify(); }
+            cleanup?;
             deleted += 1;
-            client.delete_file(&path)?;
-            deleted += 1;
+            if let (Some(inbox), Some(dir)) = (inbox, staging_dir) {
+                inbox.lock().finish_cleanup(dir, &meta.transfer_id, &meta.sha256)?;
+            }
             Ok(())
         })();
         if let Err(error) = result {
@@ -1456,14 +1527,17 @@ pub(crate) fn poll_relay(
     Ok((received, deleted))
 }
 
-/// Receipts contain the verified plaintext hash and local path, never the file bytes.
+/// Use the same durable ledger and relay-staged subdirectory as VitralCore.
 pub fn poll_koofr_relay_staged(
     guard: &OfflineGuard,
     cfg: Option<&DavConfig>,
     local_device_id: &str,
     staging_dir: &std::path::Path,
 ) -> Result<Vec<StagedRelayFile>, VitralError> {
-    poll_relay(guard, cfg, local_device_id, Some(staging_dir)).map(|(files, _)| files)
+    guard.require_online("koofr_relay_poll")?;
+    let files = crate::VitralCore::load_staged_files(staging_dir)?;
+    let inbox = parking_lot::Mutex::new(crate::relay::RelayInbox::load(staging_dir, files)?);
+    poll_relay(guard, cfg, local_device_id, Some(staging_dir), Some(&inbox)).map(|(files, _)| files)
 }
 
 pub fn poll_koofr_relay_with_config(
@@ -1472,7 +1546,7 @@ pub fn poll_koofr_relay_with_config(
     local_device_id: &str,
 ) -> Result<RelayPollResult, VitralError> {
     // This legacy Rust entry has no staging directory. Never acknowledge a transfer here.
-    poll_relay(guard, cfg, local_device_id, None)?;
+    poll_relay(guard, cfg, local_device_id, None, None)?;
     Ok(RelayPollResult { received: vec![], received_items: vec![], deleted_count: 0 })
 }
 
@@ -1487,75 +1561,37 @@ pub fn cleanup_koofr_orphans_with_config(
     let client = KoofrDavClient::connect(guard, cfg)?;
     let entries = client.list_dir("relay/")?;
     let now = SystemTime::now();
-    let max_age = Duration::from_secs(86_400);
-
-    let mut all_files: HashMap<String, Vec<String>> = HashMap::new();
-    let mut expired_stems: BTreeSet<String> = BTreeSet::new();
-    let mut standalone_expired: Vec<String> = Vec::new();
-
+    // Expire pairs only when both timestamps are known and old enough.
+    let mut groups = HashMap::<String, HashMap<String, Option<SystemTime>>>::new();
     for entry in entries {
-        let rel = entry.path().trim_start_matches('/').to_string();
-        if rel.is_empty() || rel.ends_with('/') || rel == "relay" {
-            continue;
-        }
-        let stem = rel
-            .strip_suffix(".meta.json")
-            .or_else(|| rel.strip_suffix(".enc"))
-            .map(str::to_string);
-        if let Some(ref s) = stem {
-            all_files.entry(s.clone()).or_default().push(rel.clone());
-        }
-
-        let mut mtime = match entry.metadata().last_modified() {
-            Some(mtime) => Some(SystemTime::from(mtime)),
-            None => client.try_stat_mtime(&rel)?,
+        let path = entry.path().trim_start_matches('/');
+        if entry.metadata().is_dir() { continue; }
+        let Some(stem) = path.strip_suffix(".meta.json").or_else(|| path.strip_suffix(".enc"))
+        else { continue };
+        let mut modified = match entry.metadata().last_modified() {
+            Some(time) => Some(SystemTime::from(time)),
+            None => client.try_stat_mtime(path)?,
         };
-
-        if mtime.is_none() && rel.ends_with(".meta.json") {
-            match client.read_bytes_opt(&rel) {
-                Ok(Some(meta_bytes)) => {
-                    mtime = decode_relay_meta(&meta_bytes, &rel, client.sync_key.as_deref())
-                        .ok()
-                        .and_then(|meta| DateTime::parse_from_rfc3339(&meta.created_at_utc).ok())
-                        .map(SystemTime::from);
-                }
-                Err(err @ VitralError::PureOfflineViolation(_)) => return Err(err),
-                _ => {}
-            }
+        if modified.is_none() && path.ends_with(".meta.json") {
+            modified = client.read_bytes_opt(path)?
+                .and_then(|bytes| decode_relay_meta(&bytes, path, client.sync_key.as_deref()).ok())
+                .and_then(|meta| DateTime::parse_from_rfc3339(&meta.created_at_utc).ok())
+                .map(SystemTime::from);
         }
-
-        let is_expired = mtime
-            .and_then(|t| now.duration_since(t).ok())
-            .is_some_and(|age| age > max_age);
-
-        if is_expired {
-            if let Some(s) = stem {
-                expired_stems.insert(s);
-            } else {
-                standalone_expired.push(rel);
+        groups.entry(stem.into()).or_default().insert(path.into(), modified);
+    }
+    let mut purged_count = 0;
+    for paths in groups.into_values() {
+        let lifetime = Duration::from_secs(if paths.len() == 2 { 604_800 } else { 86_400 });
+        if paths.values().all(|time| time.and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > lifetime))
+        {
+            for path in paths.keys() {
+                client.delete_file(path)?;
+                purged_count += 1;
             }
         }
     }
-
-    let mut purged_count = 0usize;
-    let mut deleted_paths: BTreeSet<String> = BTreeSet::new();
-    for stem in expired_stems {
-        if let Some(files) = all_files.get(&stem) {
-            for f in files {
-                if deleted_paths.insert(f.clone()) {
-                    client.delete_file(f)?;
-                    purged_count += 1;
-                }
-            }
-        }
-    }
-    for path in standalone_expired {
-        if deleted_paths.insert(path.clone()) {
-            client.delete_file(&path)?;
-            purged_count += 1;
-        }
-    }
-
     Ok(CleanupResult { purged_count })
 }
 
@@ -2311,7 +2347,7 @@ mod relay_tests {
         let payload = b"\x00\xffbinary";
         with_dav(|path| {
             assert!(path.starts_with("relay/b-ok."));
-            let files = fs::read_dir(&dir).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+            let files = fs::read_dir(dir.join("relay-staged")).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
             assert_eq!(files.len(),1);
             let landed = files[0].path();
             assert!(!landed.ends_with("secret.bin") && landed.extension().is_none());
@@ -2346,8 +2382,7 @@ mod relay_tests {
             assert_eq!(fs::read(&items[0].local_path).unwrap(),payload);
             assert_eq!(objects.lock().len(),4);
             assert!(matches!(poll_koofr_relay_with_config(&guard, Some(cfg), "pc"),Err(VitralError::Integrity(_))));
-            fs::remove_file(&items[0].local_path).unwrap();
-            fs::remove_dir(&dir).unwrap();
+            fs::remove_dir_all(&dir).unwrap();
         });
     }
 
@@ -2364,11 +2399,9 @@ mod relay_tests {
             assert!(poll_koofr_relay_with_config(&guard, Some(cfg), "pc").is_err());
             assert_eq!(objects.lock().len(),4);
             let dir = std::env::temp_dir().join(format!("vitral-old-receipt-{}",std::process::id()));
-            let (received, deleted) = poll_relay(&guard, Some(cfg), "pc", Some(&dir)).unwrap();
+            let received = poll_koofr_relay_staged(&guard, Some(cfg), "pc", &dir).unwrap();
             assert_eq!(std::fs::read(&received[0].local_path).unwrap(), b"old text");
-            assert_eq!(deleted,2);
-            std::fs::remove_file(&received[0].local_path).unwrap();
-            std::fs::remove_dir(dir).unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
             assert_eq!(objects.lock().len(),2);
         });
     }

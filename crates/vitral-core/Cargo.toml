@@ -6,12 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["native-rime", "native-onnx", "native-voice"]
-native-rime = []
+experimental-extensions = []
+default = ["native-onnx", "native-voice"]
 native-onnx = ["dep:ort"]
 native-voice = ["dep:ort", "dep:kaldi-fbank"]
 
 [dependencies]
+vitral-protocol = { path = "../vitral-protocol" }
 image.workspace = true
 bytes = "1"
 http-body = "1"
@@ -47,6 +48,3 @@ ort = { workspace = true, optional = true, features = ["std", "download-binaries
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 ort = { workspace = true, optional = true, features = ["std", "load-dynamic", "api-17"] }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_Security_Authorization","Win32_Storage_FileSystem","Win32_System_IO","Win32_System_Pipes","Win32_System_Threading","Win32_System_RemoteDesktop","Win32_System_DataExchange","Win32_System_Memory","Win32_System_SystemInformation","Win32_UI_WindowsAndMessaging","Win32_UI_Shell","Win32_Graphics_Gdi","Win32_System_LibraryLoader","Win32_UI_Input_KeyboardAndMouse","Win32_Graphics_Dwm","Win32_UI_Controls","Win32_UI_HiDpi","Win32_System_Registry"] }

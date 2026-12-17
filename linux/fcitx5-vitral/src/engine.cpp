@@ -130,23 +130,19 @@ QJsonObject unpack(VitralStringResult result) {
 class Choice final : public CandidateWord {
 public:
   using Select = std::function<void(InputContext *)>;
-  static QString displayText(const QJsonObject &candidate) {
-    auto text = candidate["text"].toString();
-    if (candidate.contains("quick_paste_id")) {
-      text = text.simplified();
-      if (text.size() > 8)
-        text = text.left(8) + "…";
-    }
-    return text;
-  }
   Choice(const QString &text, const QString &label, Select select)
       : CandidateWord(Text(text.toStdString())), select_(std::move(select)) {
     setCustomLabel(Text(label.toStdString()));
   }
   Choice(const QJsonObject &candidate, Select select)
-      : CandidateWord(Text(displayText(candidate).toStdString())),
+      : CandidateWord(Text(candidate["text"].toString().toStdString())),
         select_(std::move(select)) {
-    setComment(Text(candidate["comment"].toString().toStdString()));
+    const auto comment = candidate["comment"].toString();
+    if (!comment.isEmpty()) {
+      const bool suggestion = candidate["kind"] == "idiom_suggestion";
+      setComment(Text(comment.toStdString(), suggestion ? TextFormatFlag::Bold
+                                                       : TextFormatFlag::NoFlag));
+    }
     setCustomLabel(Text(std::to_string(candidate["index"].toInt() + 1) + " "));
   }
   void select(InputContext *ic) const override {
@@ -220,9 +216,7 @@ public:
     }
     if (!cfg.contains("frecency_half_life_sec"))
       cfg.insert("frecency_half_life_sec", 604800);
-    predictionDelay_ =
-        std::clamp(cfg.value("prediction_delay_ms").toInt(380), 150, 2000);
-    predictionEnabled_ = cfg.value("prediction_enabled").toBool(true);
+    readPredictionSettings(cfg);
     setPanelTheme(cfg);
     const auto data =
         QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) +
@@ -307,8 +301,7 @@ public:
               clearPanel(ic);
               handwriting_ = false;
               commitText(ic, text);
-              if (!clipboardCommit)
-                schedulePrediction("live", predictionDelay_);
+              if (!clipboardCommit) scheduleAutomaticPrediction();
             } else {
               handwriting_ = !text.isEmpty();
               Text ink(text.toStdString(), TextFormatFlag::Underline);
@@ -362,7 +355,7 @@ public:
             syncFocusState(ic);
             return;
           }
-          if (!predictionText_.isEmpty() && !predictionMatches(ic))
+          if (predictionId_ && !predictionMatches(ic))
             cancelPrediction(ic);
           if (assist_ != Assist::None && !assistMatches(ic))
             stopAssist(ic, true);
@@ -483,7 +476,7 @@ public:
     startPanel();
     unpack(vitral_on_ime_open(core_));
     render(ic, command("candidate-state"));
-    if (!lastFocusSensitive_.load())
+    if (predictionEnabled_ && predictionAuto_ && !lastFocusSensitive_.load())
       schedulePrediction("catch_up", 1);
   }
 
@@ -802,7 +795,7 @@ private:
     if (valid && !text.isEmpty()) {
       lastCommitCursor_ = -1;
       commitText(ic, text);
-      if (word) schedulePrediction("live", predictionDelay_);
+      if (word) scheduleAutomaticPrediction();
     }
   }
 
@@ -858,15 +851,14 @@ private:
     return true;
   }
 
-  void cancelSubmittedPrediction() {
-    if (predictionId_ != 0) {
+  void cancelPrediction(InputContext *ic) {
+    ++predictionGeneration_;
+    const bool scheduled = predictionTimer_ && predictionTimer_->isEnabled();
+    if (scheduled) predictionTimer_->setEnabled(false);
+    if (scheduled || predictionId_ != 0) {
       command("predict-cancel");
       predictionId_ = 0;
     }
-  }
-  void cancelPrediction(InputContext *ic) {
-    if (predictionTimer_) predictionTimer_->setEnabled(false);
-    cancelSubmittedPrediction();
     const bool visible = !predictionText_.isEmpty();
     predictionText_.clear();
     predictions_.clear();
@@ -875,21 +867,28 @@ private:
     if (ic && visible)
       clearPanel(ic);
   }
+  void scheduleAutomaticPrediction() {
+    if (predictionEnabled_ && predictionAuto_)
+      schedulePrediction("live", predictionDelay_);
+  }
   void schedulePrediction(const char *trigger, int delay) {
     if (!predictionEnabled_ || assist_ != Assist::None || handwriting_ || composing_)
       return;
     cancelPrediction(instance_->lastFocusedInputContext());
     const int epoch = editor_.load();
+    const auto generation = predictionGeneration_;
     predictionPolls_ = 0;
     predictionTimer_ = instance_->eventLoop().addTimeEvent(
         CLOCK_MONOTONIC, now(CLOCK_MONOTONIC) + delay * 1000, 0,
-        [this, epoch, trigger](EventSourceTime *timer, uint64_t) {
+        [this, epoch, generation, trigger](EventSourceTime *timer, uint64_t) {
           timer->setEnabled(false);
           auto *ic = instance_->lastFocusedInputContext();
-          if (epoch != editor_ || !current(ic)) return true;
+          if (generation != predictionGeneration_ || epoch != editor_ || !current(ic))
+            return true;
           const auto *buffer = surrounding(ic);
           if (sensitive(ic) || composing_ || handwriting_ ||
-              assist_ != Assist::None || !buffer || buffer->cursor() != buffer->anchor()) {
+              assist_ != Assist::None || !buffer || buffer->cursor() != buffer->anchor() ||
+              (predictionId_ && !predictionMatches(ic))) {
             cancelPrediction(ic);
             return true;
           }
@@ -910,17 +909,23 @@ private:
           } else {
             response = command("predict-poll", {{"id", predictionId_}});
           }
+          if (generation != predictionGeneration_ || epoch != editor_ || !current(ic))
+            return true;
           const auto status = response["status"].toString();
           const bool upgrading = response["upgrading"].toBool(false);
           if (submitting && (status == "pending" || status == "ready"))
             predictionId_ = response["id"].toInteger();
+          if (!predictionId_ || !predictionMatches(ic)) {
+            cancelPrediction(ic);
+            return true;
+          }
           ++predictionPolls_;
           if (status == "pending" && predictionPolls_ <= 6) {
             timer->setNextInterval(100000);
             timer->setOneShot();
             return true;
           }
-          if (status == "ready" && predictionMatches(ic)) {
+          if (status == "ready") {
             QStringList choices;
             auto append = [&choices](const QJsonValue &value) {
               auto text = value.toString();
@@ -943,14 +948,17 @@ private:
               return true;
             }
           }
-          if (status == "pending" || status == "ready")
-            cancelSubmittedPrediction();
           cancelPrediction(ic);
           return true;
         });
     predictionTimer_->setOneShot();
   }
   bool runShortcut(InputContext *ic, const QString &key) {
+    if (predictionEnabled_ && !composing_ && !handwriting_ && assist_ == Assist::None &&
+        key.compare(predictionShortcut_, Qt::CaseInsensitive) == 0) {
+      schedulePrediction("manual", 0);
+      return true;
+    }
     for (const auto &item : shortcuts_) {
       auto binding = item.toObject();
       if (binding["key"].toString() != key)
@@ -1468,10 +1476,16 @@ private:
     const auto theme = settings["theme"].toString();
     panelTheme_ = theme == "light" ? 1 : theme == "dark" ? 2 : 0;
   }
-  void applyAppearance(const QJsonObject &settings) {
-    setPanelTheme(settings);
+  void readPredictionSettings(const QJsonObject &settings) {
     predictionDelay_ = std::clamp(settings["prediction_delay_ms"].toInt(380), 150, 2000);
     predictionEnabled_ = settings["prediction_enabled"].toBool(true);
+    predictionAuto_ = settings["prediction_trigger_mode"] == "auto";
+    predictionShortcut_ = settings["prediction_shortcut"].toString().trimmed();
+    if (predictionShortcut_.isEmpty()) predictionShortcut_ = "Ctrl+Alt+Space";
+  }
+  void applyAppearance(const QJsonObject &settings) {
+    setPanelTheme(settings);
+    readPredictionSettings(settings);
     cancelPrediction(instance_->lastFocusedInputContext());
     shortcuts_ = command("shortcuts-state")["bindings"].toArray();
     shiftHeld_ = false;
@@ -1495,6 +1509,7 @@ private:
     return english_ ? "En" : "中";
   }
   void selectCandidate(InputContext *ic, const QJsonObject &candidate) {
+    cancelPrediction(ic);
     const auto index = candidate["index"].toInt();
     QJsonObject args{{"idx", index}};
     for (const auto *key : {"candidate_id", "snapshot_revision"})
@@ -1546,7 +1561,7 @@ private:
     auto text = preedit["text"].toString().toStdString();
     composing_ = !text.empty();
     if (composing_ || clipboardCommit) cancelPrediction(ic);
-    else if (!commit.isEmpty()) schedulePrediction("live", predictionDelay_);
+    else if (!commit.isEmpty()) scheduleAutomaticPrediction();
     const auto page = action["page"].toObject();
     hasPrev_ = page["has_prev"].toBool();
     hasNext_ = page["has_next"].toBool();
@@ -1583,6 +1598,7 @@ private:
     list->setLayoutHint(CandidateLayoutHint::Horizontal);
     for (const auto &item : action["candidates"].toArray()) {
       auto candidate = item.toObject();
+      if (candidate.contains("quick_paste_id")) continue;
       const auto effect = candidate["effect"].toObject();
       if (candidate["text"].toString().isEmpty() && !effect.isEmpty()) {
         if (effect["type"].toString() == "ai_transform") {
@@ -1630,7 +1646,9 @@ private:
   int predictionDelay_ = 380, predictionPolls_ = 0;
   int lastCommitCursor_ = -1, lastCommitEditor_ = 0;
   QString lastCommitBefore_, lastCommitAfter_;
-  bool predictionEnabled_ = true;
+  uint64_t predictionGeneration_ = 0;
+  QString predictionShortcut_;
+  bool predictionEnabled_ = true, predictionAuto_ = false;
   std::mutex activeIcMutex_;
   QString activeIcId_;
   std::unique_ptr<DesktopControl> control_;

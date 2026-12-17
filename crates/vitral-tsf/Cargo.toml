@@ -14,6 +14,7 @@ vitral-ffi = { path = "../vitral-ffi" }
 vitral-tokens = { path = "../vitral-tokens" }
 
 [target.'cfg(windows)'.dependencies]
+vitral-host-win = { path = "../vitral-host-win" }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Com",

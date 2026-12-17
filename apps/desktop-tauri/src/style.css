@@ -589,7 +589,8 @@ select {
 input[type="url"],
 input[type="password"],
 input[type="text"],
-input:not([type]) {
+input:not([type]),
+#prediction-mode {
   width: min(310px, 44vw);
 }
 input[type="number"] {
@@ -1498,6 +1499,7 @@ body.is-offline .online-card {
 }
 .device-card {
   flex: 0 0 206px;
+  min-width: 0;
   padding: 12px;
   border-radius: 12px;
   background: var(--bg-elevated);
@@ -1840,6 +1842,7 @@ footer#save-bar {
   flex-shrink: 0;
 }
 .notice-wrap {
+  overflow-wrap: anywhere;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1884,7 +1887,7 @@ footer[data-tone="busy"] .notice-dot {
 /* Responsive (narrow window) */
 @media (max-width: 740px) {
   body {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);
   }
   aside {
@@ -1908,6 +1911,8 @@ footer[data-tone="busy"] .notice-dot {
     font-size: 12.5px;
   }
   main { height: auto; min-height: 0; }
+  #prediction-mode { width: 100%; }
+  #inbox .staged-file-info { flex-basis: 100%; }
   .row {
     flex-direction: column;
     align-items: flex-start;
@@ -2255,6 +2260,7 @@ footer[data-tone="busy"] .notice-dot {
   flex-wrap: wrap;
 }
 .staged-file-info {
+  overflow-wrap: anywhere;
   min-width: 0;
   flex: 1;
   display: grid;

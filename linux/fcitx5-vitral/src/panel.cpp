@@ -35,6 +35,7 @@
 #include <QPropertyAnimation>
 #include <QPushButton>
 #include <QScreen>
+#include <QSet>
 #include <QSettings>
 #include <QStyle>
 #include <QStyleHints>
@@ -313,6 +314,26 @@ public:
       poll();
     });
 
+    inboxNotice_ = new QPushButton(this);
+    inboxNotice_->setObjectName("primaryBtn");
+    inboxNotice_->setCursor(Qt::PointingHandCursor);
+    inboxNotice_->hide();
+    layout->addWidget(inboxNotice_);
+    inboxNoticeTimer_.setSingleShot(true);
+    connect(&inboxNoticeTimer_, &QTimer::timeout, this, [this] {
+      inboxNotice_->hide();
+      poll();
+    });
+    connect(inboxNotice_, &QPushButton::clicked, this, [this] {
+      if (QProcess::startDetached("vitral-desktop", {"--inbox"})) {
+        inboxNoticeTimer_.stop();
+        inboxNotice_->hide();
+        poll();
+      } else {
+        inboxNotice_->setText("无法打开收件箱，点击重试");
+      }
+    });
+
     auto saved = preferences_.value("tools/pinned").toStringList();
     for (auto *button : extras_) {
       button->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -481,18 +502,22 @@ public:
     idle_.start();
     connect(&timer_, &QTimer::timeout, this, [this] { poll(); });
     timer_.start(500);
-    auto *clipboardTimer = new QTimer(this);
-    connect(clipboardTimer, &QTimer::timeout, this, [this] {
-      pollClipboardService("clipboard-poll-current", clipboardPolling_);
+    connect(&clipboardTimer_, &QTimer::timeout, this, [this] {
+      pollClipboardService(false);
+      if (clipboardActivity_.elapsed() >= 15000 && clipboardTimer_.interval() != 1500)
+        clipboardTimer_.setInterval(1500);
     });
-    clipboardTimer->start(1000);
+    activateClipboard();
+    watchSyncEvents();
+    pollClipboardService(true);
     auto *cloudTimer = new QTimer(this);
     connect(cloudTimer, &QTimer::timeout, this, [this] {
-      pollClipboardService("poll-services", cloudPolling_);
+      pollClipboardService(true);
     });
     cloudTimer->start(10000);
     lanClipboardNotification_.setSingleShot(true);
     connect(&lanClipboardNotification_, &QTimer::timeout, this, [this] {
+      activateClipboard();
       const auto revision = clipboardRevision_;
       request("quick-paste-state", {}, [this, revision](auto state) {
         applyClipboardState(state, revision);
@@ -1023,6 +1048,7 @@ private:
   }
 
   void copied(ClipboardCapture capture) {
+    activateClipboard();
     ++clipboardRevision_;
     observedCopyId_ = capture.copyId;
     if (capture.copyId != pasteCopyId_) pasteCopyId_.clear();
@@ -1154,23 +1180,108 @@ private:
     });
   }
 
-  void pollClipboardService(const QString &command, bool &polling) {
-    if (polling)
-      return;
-    polling = true;
-    const auto revision = clipboardRevision_;
+  // Background replies belong to the service even if the focused editor changed.
+  void backgroundCommand(const QString &command, const QJsonObject &args,
+                         std::function<void(QByteArray)> done) {
     auto *watcher = new QDBusPendingCallWatcher(
-        bus_.asyncCall("Command", command, "{}"), this);
+        bus_.asyncCall("Command", command,
+                       QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Compact))), this);
     connect(watcher, &QDBusPendingCallWatcher::finished, this,
-            [this, watcher, revision, &polling] {
+            [watcher, done = std::move(done)] {
               QDBusPendingReply<QString> reply = *watcher;
               watcher->deleteLater();
-              polling = false;
-              if (!reply.isError())
-                applyClipboardState(
-                    QJsonDocument::fromJson(reply.value().toUtf8()).object(),
-                    revision);
+              done(reply.isError() ? QByteArray() : reply.value().toUtf8());
             });
+  }
+
+  void activateClipboard() {
+    clipboardActivity_.restart();
+    if (clipboardTimer_.interval() != 350) clipboardTimer_.start(350);
+  }
+
+  void watchSyncEvents(qint64 since = -1) {
+    const bool initial = since < 0;
+    backgroundCommand(initial ? "sync-event-seq" : "sync-wait-event",
+                      initial ? QJsonObject{} : QJsonObject{{"since_seq", since}, {"timeout_ms", 1000}},
+                      [this, since](QByteArray data) {
+      bool ok = false;
+      const auto next = data.toLongLong(&ok);
+      if (!ok || next < 0) {
+        QTimer::singleShot(1500, this, [this] { watchSyncEvents(); });
+        return;
+      }
+      if (next != since) {
+        activateClipboard();
+        pollClipboardService(false);
+        refreshInbox();
+      }
+      watchSyncEvents(next);
+    });
+  }
+
+  void pollClipboardService(bool fullSync) {
+    auto &polling = fullSync ? cloudPolling_ : clipboardPolling_;
+    if (polling) return;
+    polling = true;
+    const auto revision = clipboardRevision_;
+    backgroundCommand(fullSync ? "poll-services" : "clipboard-poll-fast", {},
+                      [this, fullSync, revision, &polling](QByteArray data) {
+      polling = false;
+      if (!data.isEmpty() && applyClipboardState(QJsonDocument::fromJson(data).object(), revision))
+        activateClipboard();
+      if (fullSync) refreshInbox();
+    });
+  }
+
+  void refreshInbox() {
+    if (inboxListing_) {
+      inboxDirty_ = true;
+      return;
+    }
+    inboxListing_ = true;
+    backgroundCommand("relay-list-staged", {}, [this](QByteArray data) {
+      inboxListing_ = false;
+      if (inboxDirty_) {
+        inboxDirty_ = false;
+        refreshInbox();
+      }
+      const auto files = QJsonDocument::fromJson(data).object().value("files");
+      if (!files.isArray()) return;
+      QSet<QString> ids;
+      QJsonObject newest;
+      for (const auto &item : files.toArray()) {
+        const auto file = item.toObject();
+        const auto id = file["transfer_id"].toString();
+        if (id.isEmpty()) continue;
+        ids.insert(id);
+        const auto stamp = file["received_at_ms"].toInteger();
+        if (!stagedIds_.contains(id) && (inboxLoaded_ || stamp >= startedAt_) &&
+            (newest.isEmpty() || stamp > newest["received_at_ms"].toInteger()))
+          newest = file;
+      }
+      stagedIds_ = std::move(ids);
+      inboxLoaded_ = true;
+      if (newest.isEmpty()) return;
+      const auto sender = newest["sender_device"].toString();
+      const auto id = newest["transfer_id"].toString();
+      backgroundCommand("relay-devices-mru", {}, [this, sender, id](QByteArray data) {
+        if (!stagedIds_.contains(id)) return;
+        auto name = sender;
+        for (const auto &value : QJsonDocument::fromJson(data).array()) {
+          const auto device = value.toObject();
+          if (device["device_id"] == sender && !device["device_name"].toString().isEmpty()) {
+            name = device["device_name"].toString();
+            break;
+          }
+        }
+        name = name.simplified().left(24);
+        if (name.isEmpty()) name = "其他设备";
+        inboxNotice_->setText(QString("收到来自 %1 的文件（点击打开收件箱）").arg(name.replace("&", "&&")));
+        inboxNotice_->show();
+        inboxNoticeTimer_.start(10000);
+        poll();
+      });
+    });
   }
 
   bool systemClipboardMatches(const QString &copyId) const {
@@ -1335,7 +1446,8 @@ private:
         return;
       }
       // A focused Quick Paste surface temporarily deactivates the original editor.
-      if (!activeEditor_ && clipboardNotice_.isEmpty() && !quickPaste_->isVisible() && !newFunction) {
+      const bool hasNotice = !clipboardNotice_.isEmpty() || !inboxNotice_->isHidden();
+      if (!activeEditor_ && !hasNotice && !quickPaste_->isVisible() && !newFunction) {
         hide();
         return;
       }
@@ -1345,7 +1457,7 @@ private:
         tick_ = tick;
         idle_.restart();
       }
-      const bool shouldFade = clipboardNotice_.isEmpty() && !underMouse() && !expanded_ &&
+      const bool shouldFade = !hasNotice && !underMouse() && !expanded_ &&
                               !board_->isVisible() && !quickPaste_->isVisible() &&
                               idle_.elapsed() >= motion::kDesktopIdleFadeDelayMs;
       setFaded(shouldFade);
@@ -1573,6 +1685,12 @@ private:
   QHBoxLayout *choices_ = nullptr;
   LayerShellQt::Window *layer_ = nullptr;
   QTimer timer_, lanClipboardNotification_, clipboardNoticeTimer_;
+  QTimer clipboardTimer_, inboxNoticeTimer_;
+  QElapsedTimer clipboardActivity_;
+  QPushButton *inboxNotice_ = nullptr;
+  const qint64 startedAt_ = QDateTime::currentMSecsSinceEpoch();
+  QSet<QString> stagedIds_;
+  bool inboxLoaded_ = false, inboxListing_ = false, inboxDirty_ = false;
   QString clipboardNotice_;
   QElapsedTimer idle_;
   QSize lastSize_;

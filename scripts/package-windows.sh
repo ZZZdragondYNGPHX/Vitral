@@ -22,6 +22,7 @@ if [[ ! -f $wheel ]] || ! verify_wheel "$wheel"; then
     mv "$part" "$wheel"
     part=
 fi
+./scripts/locked-run.sh cargo run --release --locked -p vitral-cli -- compile-corpus assets "$stage/vitral-corpus.bin"
 python - "$stage/Vitral-windows-x86_64.zip" "$wheel" <<'PY'
 import sys, zipfile
 from pathlib import Path
@@ -36,14 +37,19 @@ with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED, compresslevel=5) as
     out.write("docs/windows.md", "README.md")
     out.write("scripts/assets-manifest.json", "assets/assets-manifest.json")
     out.write("scripts/models-catalog.json", "assets/models-catalog.json")
+    out.write(Path(sys.argv[1]).with_name("vitral-corpus.bin"), "assets/rime/vitral-corpus.bin")
     assets = Path("assets")
     for name in ("rime/cn_dicts/8105.dict.yaml", "rime/cn_dicts/41448.dict.yaml",
                  "rime/cn_dicts/base.dict.yaml", "rime/cn_dicts/ext.dict.yaml", "rime/cn_dicts/others.dict.yaml",
+                 "rime/cn_dicts/tencent.dict.yaml",
                  "rime/en_dicts/en.dict.yaml", "rime/en_dicts/en_ext.dict.yaml",
                  "rime/en_dicts/cn_en.txt", "rime/en_dicts/cn_en_flypy.txt",
                  "rime/radical_pinyin.dict.yaml",
                  "rime/LICENSE"):
         out.write(assets / name)
+    supplement = assets / "rime/cn_dicts/supplement.dict.yaml"
+    if supplement.is_file():
+        out.write(supplement)
     for source in sorted((assets / "opencc").rglob("*")):
         if source.is_file() and not source.name.startswith("."):
             out.write(source)

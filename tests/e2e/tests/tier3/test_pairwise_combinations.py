@@ -476,7 +476,7 @@ def test_t3_f12_x_f09_f11_f19_pure_offline_blocks_network_keeps_local_engines(
     localsend_server: LocalSendMockPeer,
     ai_server: AIMockServer,
 ) -> None:
-    """F12 x F09 x F11 x F19: Pure Offline blocks WebDAV/LocalSend/BYOK while local voice, librime, & HW run."""
+    """F12 x F09 x F11 x F19: Pure Offline blocks WebDAV/LocalSend/BYOK while local voice, PureRustEngine, & HW run."""
     fx_dir = _fixtures_dir(discovered_targets)
     pcm = _read_wav_pcm(fx_dir / "audio" / "mandarin_short_16k.wav")
     fx_mao = json.loads((fx_dir / "handwriting" / "mode1_mao.json").read_text(encoding="utf-8"))
@@ -522,7 +522,7 @@ def test_t3_f12_x_f09_f11_f19_pure_offline_blocks_network_keeps_local_engines(
     v_res = vitral_target.voice_stop()
     assert any(kw in v_res.get("transcript", "") for kw in ("你好", "天气"))
 
-    # Offline librime (Xiaohe & Quanpin) remains operational
+    # Offline PureRustEngine (Xiaohe & Quanpin) remains operational
     vitral_target.set_schema("double_pinyin_flypy")
     assert "你好" in _candidate_texts(_type_keys(vitral_target, "nihc"))
     vitral_target.set_schema("rime_ice")

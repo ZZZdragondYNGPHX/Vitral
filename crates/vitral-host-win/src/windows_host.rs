@@ -1,5 +1,5 @@
 //! One input engine per Windows user session. TSF and the settings window share its state.
-use crate::{commands, VitralCore};
+use vitral_core::{commands, VitralCore};
 use serde_json::{json, Value};
 use std::{
     cell::RefCell,
@@ -659,6 +659,35 @@ pub fn probe_with_timeout(
     })
 }
 
+fn total_ram_mb() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        0
+    } else {
+        m.ullTotalPhys / 1024 / 1024
+    }
+}
+
+fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let a: Vec<_> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let b: Vec<_> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    if unsafe {
+        MoveFileExW(
+            a.as_ptr(),
+            b.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 pub fn serve() -> Result<()> {
     let mut pipe = instance(true)?;
     let path = settings_path()?;
@@ -706,8 +735,9 @@ pub fn serve() -> Result<()> {
     config["background_sync"] = json!(true);
     config["platform"] = json!("windows");
     if config.get("frecency_half_life_sec").is_none_or(Value::is_null) {
-        config["frecency_half_life_sec"] = json!(crate::DEFAULT_FRECENCY_HALF_LIFE_SEC);
+        config["frecency_half_life_sec"] = json!(vitral_core::ret::DEFAULT_FRECENCY_HALF_LIFE_SEC);
     }
+    vitral_core::models::install_model_host(total_ram_mb(), replace_file);
     let core = Arc::new(VitralCore::init(&config.to_string())?);
     let self_writes = Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(16)));
     crate::windows_clipboard::start(core.clone(), self_writes.clone());
@@ -772,11 +802,11 @@ pub fn serve() -> Result<()> {
                             || (has_focus && previous_pid != caller.pid) {
                             return Err("paste target is not available".into());
                         }
-                        let st = core.input.lock();
+                        let (editor_id, editor_epoch, allowed) = core.editor_context_access();
                         quick_paste.show(crate::windows_quick_paste::ShowRequest {
                             position, previous_hwnd: foreground as usize, previous_pid,
-                            editor_id: st.editor_id.clone(), editor_epoch: st.editor_epoch,
-                            is_sensitive: !st.privacy(false).can_read_context()
+                            editor_id, editor_epoch,
+                            is_sensitive: !allowed
                                 || args["is_sensitive"] == true || args["field_kind"] == "password"
                                 || args["is_password"] == true || args["no_personalized_learning"] == true,
                         }).map_err(io::Error::other)?;
@@ -789,7 +819,7 @@ pub fn serve() -> Result<()> {
                     let mut active = owner.lock().map_err(|_| "editor lock")?;
                     if cmd == "on-ime-open" {
                         if *active != id {
-                            core.process_key(27, 0, crate::eng::SwipeDir::None)?;
+                            core.process_key(27, 0, vitral_core::eng::SwipeDir::None)?;
                             core.on_ime_close();
 
                             active.clone_from(&id);
@@ -798,15 +828,11 @@ pub fn serve() -> Result<()> {
                             args["app_id"].as_str().unwrap_or(""),
                             args["no_personalized_learning"].as_bool().unwrap_or(false),
                         )?;
-                        core.editor_context(crate::EditorContext {
+                        core.editor_context(vitral_core::EditorContext {
                             editor_id: Some(id), is_password: args["is_password"].as_bool(),
                             ..Default::default()
                         })?;
-                        {
-                            let mut st = core.input.lock();
-                            st.restricted = caller.restricted;
-                            st.refresh_memory();
-                        }
+                        core.set_editor_restricted(caller.restricted);
                         let mut opened = if caller.restricted { json!({}) }
                             else { serde_json::to_value(core.on_ime_open())? };
                         opened["lang_mode"] = serde_json::to_value(focus.lang_mode)?;
@@ -869,7 +895,7 @@ mod tests {
         let mut active = String::from("42-0");
         assert_eq!(close_restricted_editor(&core,&mut active),json!({"ok":true}));
         assert!(active.is_empty());
-        assert!(!core.input.lock().voice.active);
+        assert!(matches!(core.voice_push_pcm(&[]), Err(vitral_core::error::VitralError::NotInitialized)));
     }
 
     #[test]

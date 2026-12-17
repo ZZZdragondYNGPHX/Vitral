@@ -8,7 +8,7 @@ use vitral_tokens::{validate_generated_parity, TOKENS};
 const VITRAL_ABI_VERSION: u32 = 1;
 
 fn print_usage() {
-    eprintln!("Usage: vitral <health|tokens-verify|abi-version> or vitral --state-dir DIR COMMAND");
+    eprintln!("Usage: vitral <health|tokens-verify|abi-version> or vitral compile-corpus ASSETS_DIR [OUTPUT] or vitral --state-dir DIR COMMAND");
 }
 
 fn main() -> ExitCode {
@@ -27,6 +27,23 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        "compile-corpus" if (2..=3).contains(&args.len()) => {
+            let assets = std::path::Path::new(&args[1]);
+            let output = args
+                .get(2)
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| assets.join("rime/vitral-corpus.bin"));
+            match vitral_core::imp::polyphone::RimeDictCorpus::compile(assets, &output) {
+                Ok(()) => {
+                    println!("{}", output.display());
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("Failed to compile {}: {error}", output.display());
+                    ExitCode::FAILURE
+                }
+            }
+        }
         "health" => match VitralCore::init("{}") {
             Ok(core) => {
                 let out = serde_json::json!({

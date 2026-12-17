@@ -5195,9 +5195,9 @@ dependencies = [
  "thiserror 2.0.21",
  "tiny_http",
  "tokio",
+ "vitral-protocol",
  "vitral-tokens",
  "webpki-roots",
- "windows-sys 0.61.2",
  "zstd",
 ]
 
@@ -5213,10 +5213,30 @@ dependencies = [
  "tauri-build",
  "tempfile",
  "url",
- "vitral-core",
+ "vitral-host-win",
  "vitral-tokens",
  "windows-sys 0.61.2",
  "zbus",
+]
+
+[[package]]
+name = "vitral-host-win"
+version = "0.5.1"
+dependencies = [
+ "getrandom 0.2.17",
+ "image",
+ "serde",
+ "serde_json",
+ "vitral-core",
+ "vitral-tokens",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "vitral-protocol"
+version = "0.5.1"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

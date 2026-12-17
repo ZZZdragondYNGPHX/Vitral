@@ -173,8 +173,7 @@ pub fn parse_scel(data: &[u8]) -> Result<Vec<RawScelEntry>, VitralError> {
                 )));
             }
             let weight = if ext_len >= 2 {
-                let f = u16::from_le_bytes([data[wpos], data[wpos + 1]]) as u32;
-                f.max(1)
+                u16::from_le_bytes([data[wpos], data[wpos + 1]]) as u32
             } else {
                 100
             };

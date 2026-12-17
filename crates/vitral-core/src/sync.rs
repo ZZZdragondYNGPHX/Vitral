@@ -10,6 +10,32 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Cursor;
 
+#[derive(Default)]
+pub(crate) struct SyncEvents {
+    seq: parking_lot::Mutex<u64>,
+    changed: parking_lot::Condvar,
+}
+
+impl SyncEvents {
+    pub fn notify(&self) {
+        let mut seq = self.seq.lock();
+        *seq = seq.wrapping_add(1);
+        self.changed.notify_all();
+    }
+
+    pub fn current(&self) -> u64 {
+        *self.seq.lock()
+    }
+
+    pub fn wait(&self, since: u64, timeout_ms: u64) -> u64 {
+        let mut seq = self.seq.lock();
+        self.changed.wait_while_for(
+            &mut seq, |value| *value == since, std::time::Duration::from_millis(timeout_ms.min(5_000)),
+        );
+        *seq
+    }
+}
+
 const ENVELOPE_MAGIC: &[u8; 5] = b"VTRL1";
 pub(crate) const V2_MAGIC: &[u8; 8] = b"VITRAL2\0";
 const SALT_LEN: usize = 16;
@@ -55,11 +81,31 @@ pub struct RelayDevice {
 }
 
 impl RelayDevice {
+    // The configured fields are independent overrides. Discovery can still
+    // supply a missing address for a device with a manually assigned name.
+    pub(crate) fn merge_discovery(&mut self, name: String, lan_url: Option<String>, manual: Option<&Self>) {
+        if manual.is_none_or(|d| d.device_name.trim().is_empty()) {
+            self.device_name = name;
+        }
+        if let Some(url) = lan_url {
+            if manual.and_then(|d| d.localsend_url.as_deref()).is_none_or(|url| url.trim().is_empty()) {
+                self.localsend_url = Some(url);
+            }
+            self.lan_online = Some(true);
+        } else {
+            self.wan_online = Some(true);
+            if self.lan_online.is_none() && self.tier != DeviceTier::Lan {
+                self.lan_online = Some(false);
+            }
+        }
+        self.tier = self.effective_tier();
+    }
+
     pub fn effective_tier(&self) -> DeviceTier {
         match (self.lan_online, self.wan_online) {
             (Some(true), _) => DeviceTier::Lan,
             (Some(false), Some(true)) => DeviceTier::Wan,
-            (Some(false), Some(false)) => DeviceTier::Offline,
+            (Some(false), _) => DeviceTier::Offline,
             _ => self.tier,
         }
     }
@@ -72,6 +118,9 @@ pub struct RelaySendResult {
     pub transport: String,
     pub sha256: String,
     pub status: String,
+    pub transfer_status: crate::TransferStatus,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,11 +151,8 @@ impl StagedRelayFile {
     /// The remote name is display metadata only. Never let it select a local path.
     pub(crate) fn stage(
         dir: &std::path::Path,
-        transfer_id: &str,
-        file_name: &str,
-        data: &[u8],
-        sender_device: &str,
-        source: &str,
+        delivery: &crate::relay::Delivery<'_>,
+        mut index: impl FnMut(Option<&Self>) -> Result<(), VitralError>,
     ) -> Result<Self, VitralError> {
         use std::fs::{self, File};
         use std::io::Write;
@@ -120,7 +166,7 @@ impl StagedRelayFile {
         let local_path = path.to_str().ok_or_else(|| {
             VitralError::InvalidArgument("staging path must be UTF-8".into())
         })?;
-        let sha256 = sha256_hex(data);
+        let data = delivery.data;
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         let mut builder = fs::DirBuilder::new();
@@ -136,37 +182,47 @@ impl StagedRelayFile {
         }
         let mut file = options.open(&temp).map_err(io)?;
         let mut published = false;
+        let mut indexed = false;
         let result = (|| {
             file.write_all(data).map_err(io)?;
             file.sync_all().map_err(io)?;
             drop(file);
-            fs::rename(&temp, &path).map_err(io)?;
-            published = true;
-            #[cfg(unix)]
-            File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
-            let mut stored = File::open(&path).map_err(io)?;
+            let mut stored = File::open(&temp).map_err(io)?;
             let mut hash = Sha256::new();
             let size = std::io::copy(&mut stored, &mut hash).map_err(io)?;
-            if size != data.len() as u64 || format!("{:x}", hash.finalize()) != sha256 {
+            if size != data.len() as u64 || format!("{:x}", hash.finalize()) != delivery.sha256 {
                 return Err(VitralError::Integrity("staged relay verification failed".into()));
             }
-            Ok(Self {
+            drop(stored);
+            let staged = Self {
                 transfer_id: name,
-                protocol_id: transfer_id.into(),
-                is_file: true,
-                file_name: file_name.rsplit(['/', '\\']).next()
+                protocol_id: delivery.protocol_id.into(),
+                is_file: delivery.is_file,
+                file_name: delivery.file_name.rsplit(['/', '\\']).next()
                     .filter(|s| !matches!(*s, "" | "." | "..") && !s.contains('\0'))
                     .unwrap_or("payload.bin").into(),
                 local_path: local_path.into(),
                 size_bytes: size,
-                sha256,
-                sender_device: sender_device.into(),
+                sha256: delivery.sha256.into(),
+                sender_device: delivery.sender.into(),
                 received_at_ms: RetentionEngine::now_epoch_ms(),
-                source: source.into(),
-            })
+                source: if delivery.webdav_sha256.is_some() { "webdav" } else { "lan" }.into(),
+            };
+            // A crash can leave an index entry without a file (ignored on load),
+            // but never a visible file without its protocol ID.
+            index(Some(&staged))?;
+            indexed = true;
+            fs::rename(&temp, &path).map_err(io)?;
+            published = true;
+            #[cfg(unix)]
+            File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
+            Ok(staged)
         })();
         if result.is_err() {
             let _ = fs::remove_file(if published { path } else { temp });
+            if indexed {
+                index(None)?;
+            }
         }
         result
     }

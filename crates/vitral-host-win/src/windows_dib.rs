@@ -1,5 +1,5 @@
 //! Bounded, platform-independent Windows packed-DIB codecs.
-use crate::error::VitralError;
+use vitral_core::error::VitralError;
 use image::{DynamicImage, ImageFormat, ImageReader, RgbaImage};
 use std::io::Cursor;
 
@@ -61,7 +61,7 @@ pub fn extract_cf_html_fragment(cf_html: &[u8]) -> Option<String> {
     let html_start = offset("StartHTML:")?;
     let html_end = offset("EndHTML:")?;
     let slice = |start: usize, end: usize| -> Option<&str> {
-        if start < header_end || end < start || end - start > crate::clip::MAX_HTML_BYTES + 65536 {
+        if start < header_end || end < start || end - start > vitral_core::clip::MAX_HTML_BYTES + 65536 {
             return None;
         }
         let text = std::str::from_utf8(data.get(start..end)?).ok()?;
@@ -80,7 +80,7 @@ pub fn extract_cf_html_fragment(cf_html: &[u8]) -> Option<String> {
                 return None;
             }
             let fragment = slice(start, end)?;
-            (fragment.len() <= crate::clip::MAX_HTML_BYTES).then(|| fragment.to_owned())
+            (fragment.len() <= vitral_core::clip::MAX_HTML_BYTES).then(|| fragment.to_owned())
         }
         (None, None) => {
             let text = context
@@ -91,13 +91,13 @@ pub fn extract_cf_html_fragment(cf_html: &[u8]) -> Option<String> {
                 let end = tail.find("<!--EndFragment-->")?;
                 let fragment = &tail[..end];
                 return (!fragment.trim().is_empty()
-                    && fragment.len() <= crate::clip::MAX_HTML_BYTES)
+                    && fragment.len() <= vitral_core::clip::MAX_HTML_BYTES)
                     .then(|| fragment.to_owned());
             }
             if header.starts_with("Version:") && context.is_none() {
                 return None;
             }
-            (!text.trim().is_empty() && text.len() <= crate::clip::MAX_HTML_BYTES)
+            (!text.trim().is_empty() && text.len() <= vitral_core::clip::MAX_HTML_BYTES)
                 .then(|| text.to_owned())
         }
         _ => None,
@@ -640,7 +640,7 @@ mod html_tests {
         let field = header.find("StartFragment:").unwrap() + "StartFragment:".len();
         bytes[field..field + 10].copy_from_slice(format!("{:010}", start + 1).as_bytes());
         assert!(extract_cf_html_fragment(&bytes).is_none());
-        let fragment = "a".repeat(crate::clip::MAX_HTML_BYTES);
+        let fragment = "a".repeat(vitral_core::clip::MAX_HTML_BYTES);
         assert_eq!(
             extract_cf_html_fragment(&build_cf_html(&fragment, None)).as_deref(),
             Some(fragment.as_str())
