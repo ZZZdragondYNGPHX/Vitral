@@ -986,17 +986,22 @@
           <div class="card-head row-head">
             <div>
               <h2>文件传输</h2>
-              <span class="card-sub">同网优先直连，跨网通过云端投递。输入服务会在后台自动收件。</span>
+              <span class="card-sub">支持最高 8 GiB 流式传输，同网局域网直连，跨网分片加密经云端投递。</span>
             </div>
             <div class="btn-cluster">
               <button type="button" class="online btn-accent-soft" data-action="relay-sync-devices">刷新设备</button>
-              <button type="button" class="online btn-ghost" data-action="relay-poll-auto">检查新收件</button>
+              <button type="button" class="online btn-ghost" data-action="relay-poll-start">检查新收件</button>
             </div>
           </div>
 
           <div class="device-strip-wrap">
             <ul id="devices" class="device-strip" aria-label="已授权设备"></ul>
             <div id="devices-empty" class="empty-state compact">暂无已授权设备</div>
+          </div>
+
+          <div id="relay-transfers-wrap" class="relay-transfers-wrap" hidden>
+            <div class="group-title">传输任务 <span class="badge" id="relay-transfers-count" aria-live="polite">0</span></div>
+            <ul id="relay-transfers" class="relay-transfer-list" aria-label="传输任务"></ul>
           </div>
 
           <div id="inbox-wrap" tabindex="-1">

@@ -239,11 +239,12 @@ function markDirty(...fields) {
 }
 
 function formatBytes(bytes) {
-  const n = Number(bytes) || 0;
+  const n = Math.max(0, Number(bytes) || 0);
   if (n === 0) return "0 B";
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  if (n < 1024) return `${Math.round(n)} B`;
+  if (n < 1024 ** 2) return `${(n / 1024).toFixed(1)} KiB`;
+  if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(1)} MiB`;
+  return `${(n / 1024 ** 3).toFixed(2)} GiB`;
 }
 
 function formatTime(ms) {
@@ -322,6 +323,7 @@ function syncScopeControls(scope) {
     const relayRunning = isScopePending("relay");
     const onlineBlocked = isOnlineBlocked();
     for (const btn of all("#relay-card button")) {
+      if (btn.dataset.relayCancel) continue;
       btn.disabled = relayRunning || (onlineBlocked && btn.classList.contains("online")) ||
         (refreshingDevices && btn.dataset.action === "relay-sync-devices");
     }
@@ -684,6 +686,7 @@ function switchTab(tabId) {
   if (tabId === "cloud" && invoke) {
     api("sync-status").then(renderSyncHealth).catch(() => {});
     refreshRelayDevices();
+    pollRelayTransfers();
     loadStagedRelayFiles();
     loadContinuumState(true);
   }
@@ -2643,20 +2646,21 @@ function renderDevices(list) {
             return;
           }
           try {
-            const result = await api("relay-send", { device_id: d.device_id, path_or_text: path, is_file: true });
-            if (result?.error) throw new Error(result.error);
-            if (result?.transfer_status === "received") {
-              setNotice("对方已接收（局域网直连）", "ok");
-            } else if (result?.transfer_status === "delivered") {
-              setNotice("已投递至云端收件箱，对方上线后自动接收", "ok");
-            } else {
-              throw new Error(result?.message || result?.status || "未收到有效的投递确认");
-            }
+            const started = await api("relay-send-start", {
+              device_id: d.device_id,
+              path_or_text: path,
+              is_file: true,
+            });
+            if (started?.error) throw new Error(started.error);
+            if (!started?.task_id) throw new Error("未能启动文件传输任务");
+            trackRelayTransferTask(started.task_id);
+            setNotice("已开始传输文件…", "busy");
+            await pollRelayTransfers();
           } catch (error) {
             setNotice(`发送失败，${error?.message || error}`, "error");
           }
         },
-        { scope: "relay", controls: [sendBtn] }
+        { scope: "relay", controls: [sendBtn], busyText: "正在准备发送文件…" }
       );
 
     li.append(top, sub, sendBtn);
@@ -2782,10 +2786,10 @@ all("[data-action]").forEach(b => {
           setNotice("云端连接正常，已刷新同步状态", "ok");
           return;
         }
-        if (cmd === "relay-poll-auto") {
-          await loadStagedRelayFiles(true);
-          const count = data?.files?.length || 0;
-          setNotice(count ? `收到 ${count} 个文件` : "暂无新收件", "ok");
+        if (cmd === "relay-poll-start") {
+          if (data?.task_id) trackRelayTransferTask(data.task_id);
+          setNotice("正在后台检查新收件…", "busy");
+          await pollRelayTransfers();
           return;
         }
 
@@ -3032,6 +3036,332 @@ if (invoke) {
   setInterval(() => {
     if (!document.hidden && !$("#cloud").hidden) loadStagedRelayFiles();
   }, 2500);
+}
+
+// ================= RELAY TRANSFERS =================
+const RELAY_TRANSFER_POLL_MS = 500;
+const RELAY_TRANSFER_RETRY_MS = 1500;
+const RELAY_TRANSFER_MAX_FAILURES = 10;
+let relayTransferTimer = null;
+let relayTransferInFlight = false;
+let relayTransferQueued = false;
+let relayTransferFailures = 0;
+let relayTransferSnapshot = "";
+const relayTrackedRunning = new Set();
+const relayCancellingTasks = new Set();
+
+function trackRelayTransferTask(taskId) {
+  if (taskId) relayTrackedRunning.add(taskId);
+}
+
+function stopRelayTransferPolling() {
+  if (relayTransferTimer) {
+    clearTimeout(relayTransferTimer);
+    relayTransferTimer = null;
+  }
+}
+
+function scheduleRelayTransferPolling(delayMs = RELAY_TRANSFER_POLL_MS) {
+  if (relayTransferTimer) return;
+  relayTransferTimer = setTimeout(() => {
+    relayTransferTimer = null;
+    pollRelayTransfers();
+  }, delayMs);
+}
+
+function relayTransportLabel(transport) {
+  if (transport === "lan") return "局域网直连";
+  if (transport === "webdav") return "WebDAV 云端";
+  return "准备传输";
+}
+
+function relayStateMeta(state) {
+  if (state === "running") return { label: "传输中", cls: "is-accent" };
+  if (state === "completed") return { label: "已完成", cls: "is-ok" };
+  if (state === "cancelled") return { label: "已取消", cls: "is-warn" };
+  if (state === "failed") return { label: "失败", cls: "is-danger" };
+  return { label: String(state || "未知"), cls: "" };
+}
+
+function relayTaskDisplayName(task) {
+  if (task.file_name) return task.file_name;
+  if (task.direction === "download") {
+    if (task.state === "running") return "检查新收件…";
+    const count = Number(task.received_count || 0);
+    if (task.state === "completed" && count > 0) return `已接收 ${count} 个文件`;
+    return "检查新收件";
+  }
+  return "文件传输";
+}
+
+function formatRelayTransferProgress(task) {
+  const bytesDone = Math.max(0, Number(task.bytes_done) || 0);
+  const bytesTotal = Math.max(0, Number(task.bytes_total) || 0);
+  const chunksDone = Math.max(0, Number(task.chunks_done) || 0);
+  const chunksTotal = Math.max(0, Number(task.chunks_total) || 0);
+  const isRunning = task.state === "running";
+  const isIndeterminate = bytesTotal === 0 && isRunning;
+  let pct = 0;
+  if (bytesTotal > 0) {
+    pct = Math.min(100, Math.max(0, Math.round((bytesDone / bytesTotal) * 100)));
+  } else if (task.state === "completed") {
+    pct = 100;
+  }
+
+  let text = "";
+  if (bytesTotal > 0) {
+    text = `${formatBytes(bytesDone)} / ${formatBytes(bytesTotal)} (${pct}%)`;
+    if (chunksTotal > 0) text += ` · 分片 ${chunksDone}/${chunksTotal}`;
+  } else if (isRunning) {
+    text =
+      chunksTotal > 0
+        ? `${formatBytes(bytesDone)} · 分片 ${chunksDone}/${chunksTotal}`
+        : task.direction === "download"
+          ? "0% · 正在检查收件…"
+          : "0% · 准备传输…";
+  } else if (task.state === "completed") {
+    if (task.direction === "download") {
+      const count = Number(task.received_count || 0);
+      text = count > 0 ? `新接收 ${count} 个文件` : "暂无新收件";
+    } else if (task.transfer_status === "received") {
+      text = "对方已接收";
+    } else if (task.transfer_status === "delivered") {
+      text = "已投递至云端收件箱";
+    } else {
+      text = "传输已完成";
+    }
+  } else if (task.state === "cancelled") {
+    text = "已取消传输";
+  } else if (task.state === "failed") {
+    text = "传输失败";
+  }
+
+  return { pct, isIndeterminate, text };
+}
+
+function handleRelayTransferFinished(task) {
+  if (task.state === "completed") {
+    if (task.direction === "upload") {
+      if (task.transfer_status === "received") {
+        setNotice("对方已接收（局域网直连）", "ok");
+      } else if (task.transfer_status === "delivered") {
+        setNotice("已投递至云端收件箱，对方上线后自动接收", "ok");
+      } else {
+        setNotice("文件传输已完成", "ok");
+      }
+    } else if (task.direction === "download") {
+      const count = Number(task.received_count || 0);
+      setNotice(count > 0 ? `新接收 ${count} 个文件` : "暂无新收件", "ok");
+      Promise.resolve(loadStagedRelayFiles(true)).catch(() => {});
+    }
+  } else if (task.state === "cancelled") {
+    setNotice("已取消传输", "ok");
+  } else if (task.state === "failed") {
+    setNotice(`传输失败：${task.error || "未知错误"}`, "error");
+  }
+}
+
+async function cancelRelayTransfer(taskId, btn) {
+  if (!invoke || !taskId || relayCancellingTasks.has(taskId)) return;
+  relayCancellingTasks.add(taskId);
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api("relay-transfer-cancel", { task_id: taskId });
+    if (!res?.cancelled) {
+      relayCancellingTasks.delete(taskId);
+    }
+    await pollRelayTransfers();
+  } catch (err) {
+    relayCancellingTasks.delete(taskId);
+    if (btn) btn.disabled = false;
+    setNotice(`取消传输失败：${err?.message || err}`, "error");
+  }
+}
+
+function renderRelayTransfers(tasks) {
+  const wrap = $("#relay-transfers-wrap");
+  const list = $("#relay-transfers");
+  if (!wrap || !list) return;
+  const items = Array.isArray(tasks) ? tasks : [];
+  const snapshot = JSON.stringify({ items, cancelling: [...relayCancellingTasks].sort() });
+  if (snapshot === relayTransferSnapshot) return;
+  relayTransferSnapshot = snapshot;
+
+  wrap.hidden = items.length === 0;
+  const countBadge = $("#relay-transfers-count");
+  if (countBadge) {
+    const runningCount = items.filter(t => t.state === "running").length;
+    countBadge.textContent = String(items.length);
+    countBadge.className = `badge${runningCount > 0 ? " is-accent" : ""}`;
+  }
+
+  const activeEl =
+    typeof list.contains === "function" && list.contains(document.activeElement)
+      ? document.activeElement
+      : null;
+  const focusedCancelId = activeEl?.dataset?.relayCancel || "";
+
+  list.replaceChildren();
+  for (const task of items) {
+    const isRunning = task.state === "running";
+    const row = document.createElement("li");
+    row.className = `relay-transfer-item${isRunning ? " is-running" : task.state === "failed" ? " is-failed" : ""}`;
+    row.dataset.taskId = task.task_id || "";
+
+    const head = document.createElement("div");
+    head.className = "relay-transfer-head";
+
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "relay-transfer-title";
+    const dirTag = document.createElement("span");
+    dirTag.className = `relay-transfer-dir${task.direction === "download" ? " is-download" : ""}`;
+    dirTag.textContent = task.direction === "download" ? "接收" : "发送";
+    const nameEl = document.createElement("strong");
+    nameEl.className = "relay-transfer-name";
+    nameEl.textContent = relayTaskDisplayName(task);
+    nameEl.title = nameEl.textContent;
+    titleWrap.append(dirTag, nameEl);
+
+    const badges = document.createElement("div");
+    badges.className = "relay-transfer-badges";
+
+    const transportBadge = document.createElement("span");
+    transportBadge.className = "badge";
+    transportBadge.textContent = relayTransportLabel(task.transport);
+
+    const stateInfo = relayStateMeta(task.state);
+    const stateBadge = document.createElement("span");
+    stateBadge.className = `badge${stateInfo.cls ? ` ${stateInfo.cls}` : ""}`;
+    stateBadge.textContent = stateInfo.label;
+
+    badges.append(transportBadge, stateBadge);
+
+    if (isRunning) {
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "btn-mini is-danger relay-cancel-btn";
+      cancelBtn.dataset.relayCancel = task.task_id || "";
+      cancelBtn.textContent = "取消";
+      cancelBtn.disabled = relayCancellingTasks.has(task.task_id);
+      cancelBtn.onclick = () => cancelRelayTransfer(task.task_id, cancelBtn);
+      badges.append(cancelBtn);
+      if (focusedCancelId && focusedCancelId === task.task_id) {
+        cancelBtn.focus({ preventScroll: true });
+      }
+    }
+
+    head.append(titleWrap, badges);
+
+    const progress = formatRelayTransferProgress(task);
+    const bar = document.createElement("div");
+    bar.className = "relay-progress-bar";
+    bar.setAttribute("role", "progressbar");
+    bar.setAttribute("aria-valuemin", "0");
+    bar.setAttribute("aria-valuemax", "100");
+    if (!progress.isIndeterminate) {
+      bar.setAttribute("aria-valuenow", String(progress.pct));
+    }
+
+    const fill = document.createElement("div");
+    const fillTone =
+      task.state === "completed"
+        ? " is-ok"
+        : task.state === "cancelled"
+          ? " is-warn"
+          : task.state === "failed"
+            ? " is-danger"
+            : "";
+    fill.className = `relay-progress-fill${fillTone}${progress.isIndeterminate ? " is-indeterminate" : ""}`;
+    if (!progress.isIndeterminate) {
+      fill.style.width = `${progress.pct}%`;
+    }
+    bar.append(fill);
+
+    const meta = document.createElement("div");
+    meta.className = "relay-transfer-meta";
+    meta.textContent = progress.text;
+
+    row.append(head, bar, meta);
+
+    if (task.state === "failed" && task.error) {
+      const errEl = document.createElement("div");
+      errEl.className = "relay-transfer-error";
+      errEl.textContent = task.error;
+      row.append(errEl);
+    }
+
+    list.append(row);
+  }
+}
+
+async function pollRelayTransfers() {
+  if (!invoke) return;
+  if (relayTransferInFlight) {
+    relayTransferQueued = true;
+    return;
+  }
+  stopRelayTransferPolling();
+  relayTransferInFlight = true;
+  const trackedBeforePoll = new Set(relayTrackedRunning);
+  const cancellingBeforePoll = new Set(relayCancellingTasks);
+  try {
+    const res = await api("relay-transfer-status");
+    const tasks = Array.isArray(res?.tasks) ? res.tasks : [];
+    const seenIds = new Set();
+    let hasRunning = false;
+    const newlyFinished = [];
+
+    for (const task of tasks) {
+      if (!task?.task_id) continue;
+      seenIds.add(task.task_id);
+      if (task.state === "running") {
+        hasRunning = true;
+        relayTrackedRunning.add(task.task_id);
+      } else {
+        relayCancellingTasks.delete(task.task_id);
+        if (relayTrackedRunning.has(task.task_id)) {
+          relayTrackedRunning.delete(task.task_id);
+          newlyFinished.push(task);
+        }
+      }
+    }
+
+    for (const id of trackedBeforePoll) {
+      if (!seenIds.has(id)) relayTrackedRunning.delete(id);
+    }
+    for (const id of cancellingBeforePoll) {
+      if (!seenIds.has(id)) relayCancellingTasks.delete(id);
+    }
+
+    relayTransferFailures = 0;
+    renderRelayTransfers(tasks);
+    for (const task of newlyFinished) {
+      handleRelayTransferFinished(task);
+    }
+
+    if (hasRunning || relayTrackedRunning.size > 0) {
+      scheduleRelayTransferPolling();
+    } else {
+      stopRelayTransferPolling();
+    }
+  } catch {
+    if (relayTrackedRunning.size > 0 && relayTransferFailures < RELAY_TRANSFER_MAX_FAILURES) {
+      relayTransferFailures += 1;
+      scheduleRelayTransferPolling(RELAY_TRANSFER_RETRY_MS);
+    } else {
+      if (relayTrackedRunning.size > 0) {
+        setNotice("无法获取传输进度，请稍后刷新重试", "error");
+      }
+      relayTransferFailures = 0;
+      stopRelayTransferPolling();
+    }
+  } finally {
+    relayTransferInFlight = false;
+    if (relayTransferQueued) {
+      relayTransferQueued = false;
+      pollRelayTransfers();
+    }
+  }
 }
 
 // ================= LEXICON IMPORT =================
@@ -6287,6 +6617,7 @@ if (invoke) {
       pollEngineHealth(true).then(() => {
         evaluateSandbox({ input: $("#sandbox-input")?.value || "yongRustchongxie" });
         if (!engineConnected) return;
+        pollRelayTransfers();
         api("personalization-stats")
           .then(stats => {
             renderHabitStats(stats);

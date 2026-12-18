@@ -66,7 +66,6 @@ use crate::imp::{
     compile_lexicon_file, finalize_compiled_lexicon_sync_with_key, ImportReport, ImportedLexiconIndex,
     LexiconFormat, SyncContext,
 };
-use crate::lan::send_via_relay_with_config;
 #[cfg(feature = "experimental-extensions")]
 use crate::living::{CompositionSpan, SpanLock, SpanOrigin};
 #[cfg(feature = "experimental-extensions")]
@@ -779,6 +778,7 @@ pub struct CoreState {
     tier1_upload: Mutex<()>,
     lan_session: Mutex<Option<lan::DiscoverySession>>,
     relay_io: Mutex<()>,
+    relay_tasks: relay::TransferTasks,
     relay_inbox: Arc<Mutex<relay::RelayInbox>>,
     #[cfg(feature = "experimental-extensions")]
     memory_io: Mutex<()>,
@@ -997,6 +997,7 @@ impl VitralCore {
             tier1_upload: Mutex::new(()),
             lan_session: Mutex::new(None),
             relay_io: Mutex::new(()),
+            relay_tasks: relay::TransferTasks::default(),
             #[cfg(feature = "experimental-extensions")]
             memory_io: Mutex::new(()),
             ai: RwLock::new(Arc::new(ai)),
@@ -1429,7 +1430,7 @@ impl VitralCore {
                 (devices, inbox)
             };
             if inbox_due {
-                if let Err(error) = self.poll_relay_inbox_auto() {
+                if let Err(error) = self.start_background_poll() {
                     eprintln!("Vitral: relay inbox: {error}");
                 }
             }
@@ -1460,7 +1461,9 @@ impl VitralCore {
                 (s.dav_config.clone(), s.clipboard.referenced_cloud_blobs()?)
             };
             if let Some(cfg) = cfg.filter(|_| !self.is_pure_offline()) {
-                self.relay_cleanup_orphans()?;
+                if let Some(_io) = self.relay_io.try_lock() {
+                    self.track_cloud(cleanup_koofr_orphans_with_config(&self.offline_guard, Some(&cfg)))?;
+                }
                 self.track_cloud(dav::gc_clipboard_blobs(
                     &self.offline_guard,
                     &cfg,
@@ -5086,24 +5089,41 @@ impl VitralCore {
     }
 
     pub fn relay_poll_staged(&self) -> Result<Vec<sync::StagedRelayFile>, VitralError> {
-        let _io = self.relay_io.lock();
-        self.receive_staged().map(|(files, _)| files)
+        self.receive_staged(&relay::Transfer::new(&self.offline_guard)).map(|(files, _)| files)
     }
 
-    fn receive_staged(&self) -> Result<(Vec<sync::StagedRelayFile>, usize), VitralError> {
-        self.offline_guard.require_online("relay-poll-staged")?;
+    fn receive_staged(&self, task: &relay::Transfer) -> Result<(Vec<sync::StagedRelayFile>, usize), VitralError> {
+        let _io = loop {
+            task.check()?;
+            if let Some(lock) = self.relay_io.try_lock_for(std::time::Duration::from_millis(25)) {
+                break lock;
+            }
+        };
+        if !task.background_poll {
+            self.relay_inbox.lock().deferred_auto_downloads.clear();
+        }
         let (cfg, id) = {
             let sync = self.sync.lock();
             (sync.dav_config.clone(), sync.device_id.clone())
         };
         let (cloud, deleted) = if let Some(cfg) = cfg {
-            self.track_cloud(dav::poll_relay(
-                &self.offline_guard, Some(&cfg), &id, self.local_dir.as_deref(), Some(&self.relay_inbox),
-            ))?
+            let result = dav::poll_relay(
+                task, Some(&cfg), &id, self.local_dir.as_deref(), Some(&self.relay_inbox),
+            );
+            if result.is_err() { task.check()?; }
+            self.track_cloud(result)?
         } else {
             (Vec::new(), 0)
         };
         let mut files = std::mem::take(&mut self.relay_inbox.lock().pending_lan);
+        for file in &files {
+            if cloud.is_empty() {
+                task.receiving(&file.sender_device, &file.file_name);
+                task.begin("lan", file.size_bytes, 0);
+                task.advance(file.size_bytes, 0);
+            }
+            task.received();
+        }
         files.extend(cloud);
         Ok((files, deleted))
     }
@@ -5305,6 +5325,12 @@ impl VitralCore {
         payload_or_path: &str,
         is_file_path: bool,
     ) -> Result<RelaySendResult, VitralError> {
+        self.send_tracked(&relay::Transfer::new(&self.offline_guard), device_id, payload_or_path, is_file_path)
+    }
+
+    fn send_tracked(
+        &self, task: &relay::Transfer, device_id: &str, payload_or_path: &str, is_file_path: bool,
+    ) -> Result<RelaySendResult, VitralError> {
         let (mut devices, dav_cfg, local_id, local_name) = {
             let sync_st = self.sync.lock();
             (
@@ -5319,8 +5345,8 @@ impl VitralCore {
                 && device.effective_tier() == sync::DeviceTier::Lan
                 && device.localsend_url.is_some()
         });
-        let result = send_via_relay_with_config(
-            &self.offline_guard,
+        let result = lan::send_tracked(
+            task,
             &mut devices,
             device_id,
             payload_or_path,
@@ -5329,6 +5355,7 @@ impl VitralCore {
             &local_id,
             &local_name,
         );
+        if result.is_err() { task.check()?; }
         let lan_failed = use_lan && devices.iter().any(|d|
             d.device_id == device_id && d.lan_online == Some(false));
         let cloud = result.as_ref().is_ok_and(|r| r.transfer_status == TransferStatus::Delivered);
@@ -5371,11 +5398,24 @@ impl VitralCore {
     }
 
     pub fn relay_poll_inbox(&self) -> Result<RelayPollResult, VitralError> {
-        let _io = self.relay_io.lock();
-        let (files, deleted_count) = self.receive_staged()?;
+        use std::io::Read;
+        let task = relay::Transfer::new(&self.offline_guard);
+        let (files, deleted_count) = self.receive_staged(&task)?;
+        // This legacy ABI embeds bytes in JSON. Larger deliveries stay in the
+        // durable staged list and never expand into an unbounded IPC response.
+        let mut remaining = sync::RELAY_CHUNK_SIZE as u64;
         let mut result = RelayPollResult { received: vec![], received_items: vec![], deleted_count };
         for file in files {
-            let raw_bytes = std::fs::read(&file.local_path).map_err(|e| VitralError::Io(e.to_string()))?;
+            task.check()?;
+            if file.size_bytes > remaining {
+                result.received.push(file.protocol_id);
+                continue;
+            }
+            let mut raw_bytes = Vec::with_capacity(file.size_bytes as usize);
+            std::fs::File::open(&file.local_path)
+                .and_then(|f| f.take(file.size_bytes + 1).read_to_end(&mut raw_bytes))
+                .map_err(|e| VitralError::Io(e.to_string()))?;
+            remaining -= file.size_bytes;
             if sync::sha256_hex(&raw_bytes) != file.sha256 {
                 return Err(VitralError::Integrity("staged relay file changed".into()));
             }
@@ -9143,6 +9183,10 @@ mod m1c_tests {
         }
 
         fn start_with_put_gate(gate: Option<PutGate>) -> Self {
+            Self::start_with_options(gate, true)
+        }
+
+        fn start_with_options(gate: Option<PutGate>, recursive_delete: bool) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let addr = listener.local_addr().unwrap();
@@ -9198,7 +9242,7 @@ mod m1c_tests {
                             let pg = Arc::clone(&gate_bg);
                             let gg = Arc::clone(&get_gate_bg);
                             conn_joins.push(std::thread::spawn(move || {
-                                Self::handle_conn(&mut stream, &n, &l, &pg, &gg, &nm);
+                                Self::handle_conn(&mut stream, &n, &l, &pg, &gg, &nm, recursive_delete);
                             }));
                             let mut still_running = Vec::new();
                             for h in conn_joins.drain(..) {
@@ -9293,6 +9337,7 @@ mod m1c_tests {
             put_gate: &Arc<Mutex<Option<PutGate>>>,
             get_gate: &Arc<Mutex<Option<PathGate>>>,
             not_modified: &std::sync::atomic::AtomicUsize,
+            recursive_delete: bool,
         ) {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut req_line = String::new();
@@ -9441,6 +9486,14 @@ mod m1c_tests {
                     }
                 }
                 "DELETE" => {
+                    if map.get(&norm_path).is_some_and(|n| n.is_dir) {
+                        let prefix = format!("{norm_path}/");
+                        if !recursive_delete && map.keys().any(|k| k.starts_with(&prefix)) {
+                            let _ = stream.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                            return;
+                        }
+                        map.retain(|k, _| !k.starts_with(&prefix));
+                    }
                     if map.remove(&norm_path).is_some() {
                         let _ = stream.write_all(
                             b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -12394,14 +12447,260 @@ mod m1c_tests {
         assert_eq!(target.relay_list_staged().len(), 2);
     }
 
+    fn relay_command(core: &VitralCore, cmd: &str, args: serde_json::Value) -> serde_json::Value {
+        commands::execute(core, cmd, &args).unwrap()
+    }
+
+    fn wait_transfer(core: &VitralCore, start: &serde_json::Value) -> serde_json::Value {
+        let begin = std::time::Instant::now();
+        loop {
+            let status = relay_command(core, "relay-transfer-status", start.clone());
+            assert_eq!(status["tasks"].as_array().unwrap().len(), 1);
+            let task = &status["tasks"][0];
+            if task["state"] != "running" {
+                return task.clone();
+            }
+            assert!(begin.elapsed() < Duration::from_secs(180), "{task}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn relay_stream_multi_chunk_publish_cancel_reenter_and_receive() {
+        use serde_json::json;
+        let dir = state_dir_for_test("relay-stream");
+        let mock = InProcessWebDavMock::start();
+        let core = VitralCore::init(&json!({
+            "data_dir":dir.0, "device_id":"pc", "assets_dir":"/missing",
+            "koofr_endpoint":mock.koofr_endpoint(), "sync_key":"stream-key"
+        }).to_string()).unwrap();
+        await_sync_jobs(&core);
+        let file = dir.0.join("file.bin");
+        let mut source = std::fs::File::create(&file).unwrap();
+        source.set_len(sync::RELAY_CHUNK_SIZE as u64).unwrap();
+        std::io::Seek::seek(&mut source, std::io::SeekFrom::End(0)).unwrap();
+        source.write_all(b"tail").unwrap();
+        drop(source);
+        let send = relay_command(&core, "relay-send-start", json!({
+            "device_id":"pc", "path_or_text":file, "is_file":true
+        }));
+        assert_eq!(send["direction"], "upload");
+        assert_eq!(send["state"], "running");
+        let sent = wait_transfer(&core, &send);
+        assert_eq!(sent["state"], "completed", "{sent}");
+        assert_eq!(sent["transport"], "webdav");
+        assert_eq!(sent["bytes_done"], sync::RELAY_CHUNK_SIZE + 4);
+        assert_eq!(sent["chunks_done"], 2);
+        assert_eq!(sent["transfer_status"], "delivered");
+        let log: Vec<_> = mock.log().into_iter().filter(|(m,p)| m == "PUT" && p.contains("/relay/")).map(|(_,p)| p).collect();
+        assert_eq!(log.len(), 3);
+        let stem = log[2].strip_suffix(".meta.json").unwrap();
+        assert_eq!(log[0], format!("{stem}/000000.enc"));
+        assert_eq!(log[1], format!("{stem}/000001.enc"));
+        let id = stem.rsplit('/').next().unwrap();
+        let meta = &mock.nodes.lock()[&log[2]].data.clone();
+        let decoded = sync::decrypt_envelope_auto(meta, Some("stream-key"), "relay_meta", id).unwrap();
+        let manifest: dav::RelayMeta = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(manifest.format_version, 2);
+        assert_eq!(manifest.chunk_count, 2);
+        assert_eq!(manifest.plain_size, sync::RELAY_CHUNK_SIZE as u64 + 4);
+        let tail = mock.nodes.lock()[&log[1]].data.clone();
+        assert_eq!(sync::decrypt_envelope_auto(&tail, Some("stream-key"), "relay_chunk", &format!("{id}:1:2:1")).unwrap(), b"tail");
+        assert!(sync::decrypt_envelope_auto(&tail, Some("stream-key"), "relay_chunk", &format!("{id}:1:2:0")).is_err());
+        let root = dir.0.join("relay-staged");
+        let poll = || relay_command(&core, "relay-poll-start", json!({}));
+        for offline in [false, true] {
+            let (hit, resume) = mock.arm_get_gate(&format!("relay/{id}/000000.enc"));
+            let download = poll();
+            hit.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(download, poll());
+            assert_eq!(download["direction"], "download");
+            assert!(core.input.try_lock().is_some() && core.sync.try_lock().is_some());
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+            if offline {
+                core.set_pure_offline(true);
+                assert!(commands::execute(&core, "relay-poll-start", &json!({})).is_err());
+                core.set_pure_offline(false);
+            } else {
+                let cancel = || relay_command(&core, "relay-transfer-cancel", download.clone());
+                assert_eq!(cancel()["cancelled"], true);
+                assert_eq!(cancel()["cancelled"], false);
+            }
+            assert_eq!(wait_transfer(&core, &download)["state"], "cancelled");
+            resume.send(()).unwrap();
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+            assert_eq!(mock.list_files("relay/").len(), 3);
+            if !offline {
+                mock.clear_log();
+                let background = core.start_background_poll().unwrap();
+                let skipped = wait_transfer(&core, &background);
+                assert_eq!(skipped["state"], "completed", "{skipped}");
+                assert_eq!(skipped["received_count"], 0);
+                assert!(mock.log().iter().any(|(m, p)| m == "GET" && p == &log[2]));
+                assert!(!mock.log().iter().any(|(m, p)| m == "GET" && p.ends_with(".enc")));
+            }
+        }
+        // An authentic last chunk in position zero and a missing chunk both fail closed.
+        let first = mock.nodes.lock().remove(&log[0]).unwrap();
+        for replacement in [None, Some(tail)] {
+            if let Some(data) = replacement {
+                mock.nodes.lock().insert(log[0].clone(), MockDavNode { data, ..first.clone() });
+            }
+            // Going offline must leave the next *background* attempt eligible.
+            let failed = wait_transfer(&core, &core.start_background_poll().unwrap());
+            assert_eq!(failed["state"], "failed", "{failed}");
+            assert!(failed["error"].is_string());
+            assert!(core.relay_list_staged().is_empty());
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        }
+        mock.nodes.lock().insert(log[0].clone(), first);
+        let done = wait_transfer(&core, &poll());
+        assert_eq!(done["received_count"], 1, "{done}");
+        assert_eq!(done["transfer_status"], "received");
+        assert_eq!(done["chunks_done"], 2);
+        assert_eq!(done["bytes_done"], sent["bytes_total"]);
+        let files = core.relay_list_staged();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].sha256, manifest.plain_sha256);
+        assert_eq!(files[0].size_bytes, manifest.plain_size);
+        assert!(!mock.nodes.lock().keys().any(|k| k.starts_with(stem)));
+    }
+
+    #[test]
+    fn relay_stream_empty_and_expired_collections() {
+        let dir = state_dir_for_test("relay-empty");
+        let mock = InProcessWebDavMock::start();
+        let cfg = DavConfig { endpoint: mock.koofr_endpoint(), ..Default::default() };
+        let guard = OfflineGuard::new(false);
+        dav::upload_koofr_relay(&guard, &cfg, "a", "b", "empty", "zero", true, b"").unwrap();
+        assert_eq!(mock.list_files("relay/"), ["relay/empty.meta.json"]);
+        let files = dav::poll_koofr_relay_staged(&guard, Some(&cfg), "b", &dir.0).unwrap();
+        assert_eq!(files[0].sha256, sha256_hex(b""));
+        assert_eq!(files[0].size_bytes, 0);
+        assert!(!mock.nodes.lock().contains_key("/dav/Koofr/Vitral/relay/empty"));
+        let now = Utc::now().timestamp();
+        for (id, seconds, paired) in [("day", 86_460, false), ("fresh", 86_340, false),
+            ("week", 604_860, true), ("pending", 604_740, true)] {
+            let mtime = now - seconds;
+            mock.nodes.lock().insert(format!("/dav/Koofr/Vitral/relay/{id}"), MockDavNode {
+                is_dir: true, data: vec![], mtime_secs: mtime,
+            });
+            mock.write_file(&format!("relay/{id}/000000.enc"), b"chunk", mtime);
+            if paired { mock.write_file(&format!("relay/{id}.meta.json"), b"meta", mtime); }
+        }
+        mock.write_file("relay/alone.meta.json", b"meta", now - 86_460);
+        dav::cleanup_koofr_orphans_with_config(&guard, Some(&cfg)).unwrap();
+        assert_eq!(mock.list_files("relay/"), ["relay/fresh/000000.enc", "relay/pending.meta.json", "relay/pending/000000.enc"]);
+        for id in ["day", "week"] {
+            assert!(!mock.nodes.lock().contains_key(&format!("/dav/Koofr/Vitral/relay/{id}")));
+        }
+    }
+
+    #[test]
+    fn relay_stream_cancel_put_and_limit_and_history() {
+        use serde_json::json;
+        let dir = state_dir_for_test("relay-put-cancel");
+        let (hit, wait) = std::sync::mpsc::channel();
+        let (resume, blocked) = std::sync::mpsc::channel();
+        let mock = InProcessWebDavMock::start_with_put_gate(Some((hit, blocked)));
+        let core = VitralCore::init(r#"{"assets_dir":"/missing"}"#).unwrap();
+        let path = dir.0.join("sparse");
+        let args = json!({"device_id":"pc","path_or_text":path,"is_file":true});
+        assert!(commands::execute(&core, "relay-send-start", &args).is_err());
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(sync::MAX_RELAY_FILE_BYTES + 1).unwrap();
+        assert!(commands::execute(&core, "relay-send-start", &args).is_err());
+        file.set_len(16).unwrap();
+        drop(file);
+        core.sync.lock().dav_config = Some(DavConfig { endpoint: mock.koofr_endpoint(), ..Default::default() });
+        let upload = relay_command(&core, "relay-send-start", args);
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(relay_command(&core, "relay-transfer-cancel", upload.clone())["cancelled"], true);
+        resume.send(()).unwrap();
+        assert_eq!(wait_transfer(&core, &upload)["state"], "cancelled");
+        assert!(!mock.nodes.lock().keys().any(|k| k.contains("/relay/")));
+        let deletes: Vec<_> = mock.log().into_iter().filter(|(m, _)| m == "DELETE").collect();
+        assert_eq!(deletes.len(), 1, "{deletes:?}");
+        assert!(deletes[0].1.ends_with('/'));
+        core.sync.lock().dav_config = None;
+        let lock = core.relay_io.lock();
+        let active = relay_command(&core, "relay-poll-start", json!({}));
+        for _ in 0..34 {
+            let started = relay_command(&core, "relay-send-start", json!({
+                "device_id":"no-route", "path_or_text":"hello", "is_file":false
+            }));
+            assert_eq!(wait_transfer(&core, &started)["state"], "failed");
+        }
+        let all = relay_command(&core, "relay-transfer-status", json!({}));
+        assert_eq!(all["tasks"].as_array().unwrap().len(), 33);
+        assert_eq!(relay_command(&core, "relay-poll-start", json!({})), active);
+        assert_eq!(relay_command(&core, "relay-transfer-status", upload)["tasks"], json!([]));
+        drop(lock);
+        assert_eq!(wait_transfer(&core, &active)["state"], "completed");
+    }
+
+    #[test]
+    fn relay_stream_localsend_above_memory_limit() {
+        localsend_file_round_trip(lan::MAX_LOCALSEND_UPLOAD_BODY_BYTES as u64 + 1);
+    }
+
+    #[test]
+    #[ignore = "writes 2 GiB to the test volume"]
+    fn relay_stream_localsend_over_two_gib() {
+        localsend_file_round_trip(2 * 1024 * 1024 * 1024 + 1);
+    }
+
+    fn localsend_file_round_trip(size: u64) {
+        use serde_json::json;
+        let dir = state_dir_for_test("relay-large-lan");
+        let path = dir.0.join("large.bin");
+        std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+        let peer = LocalSendTransport::start_receiver(
+            &OfflineGuard::new(false), "127.0.0.1:0", LocalSendDeviceInfo::new("dest", "Dest", 0),
+        ).unwrap();
+        peer.stage_incoming_files(&dir.0);
+        let core = VitralCore::init(&json!({"assets_dir":"/missing",
+            "known_devices":[{"device_id":"dest","device_name":"dest","tier":"lan",
+                "lan_online":true,"localsend_url":peer.base_url()}]
+        }).to_string()).unwrap();
+        let upload = relay_command(&core, "relay-send-start", json!({
+            "device_id":"dest", "path_or_text":path, "is_file":true
+        }));
+        let done = wait_transfer(&core, &upload);
+        assert_eq!(done["state"], "completed", "{done}");
+        assert_eq!(done["transport"], "lan");
+        assert_eq!(done["transfer_status"], "received");
+        assert_eq!(done["bytes_done"], size);
+        assert!(peer.received().is_empty());
+        let files = peer.take_staged_files();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].size_bytes, size);
+        assert_eq!(std::fs::metadata(&files[0].local_path).unwrap().len(), size);
+    }
+
+    #[test]
+    fn relay_temp_reopens_and_rechecks_bytes_before_publication() {
+        let dir = state_dir_for_test("relay-temp-corrupt");
+        let mut temp = relay::RelayTemp::create(&dir.0).unwrap();
+        temp.write(b"good").unwrap();
+        let path = std::fs::read_dir(&dir.0).unwrap().next().unwrap().unwrap().path();
+        std::fs::write(&path, b"evil").unwrap();
+        let delivery = relay::Delivery {
+            protocol_id: "tx", file_name: "file.bin", is_file: true,
+            sha256: &sha256_hex(b"good"), sender: "phone", webdav_sha256: None,
+        };
+        assert!(matches!(temp.verify(4, delivery, || Ok(())), Err(VitralError::Integrity(_))));
+        assert!(!path.exists());
+    }
+
     #[test]
     fn relay_rename_failure_rolls_back_index() {
         let dir = state_dir_for_test("relay-rename");
         let mut indexed = false;
-        let result = sync::StagedRelayFile::stage(&dir.0, &relay::Delivery {
+        let result = relay::RelayTemp::from_bytes(&dir.0, b"text", relay::Delivery {
             protocol_id: "rename", file_name: "note.txt", is_file: true,
-            data: b"text", sha256: &sha256_hex(b"text"), sender: "phone", webdav_sha256: None,
-        }, |file| {
+            sha256: &sha256_hex(b"text"), sender: "phone", webdav_sha256: None,
+        }, || Ok(())).unwrap().commit(|file| {
             indexed = file.is_some();
             if let Some(file) = file {
                 std::fs::create_dir(&file.local_path).unwrap();
@@ -12418,10 +12717,11 @@ mod m1c_tests {
         let core = VitralCore::init(&serde_json::json!({
             "data_dir":dir.0, "assets_dir":"/missing"
         }).to_string()).unwrap();
-        let file = core.relay_inbox.lock().receive(&dir.0, relay::Delivery {
+        let temp = relay::RelayTemp::from_bytes(&dir.0.join("relay-staged"), b"text", relay::Delivery {
             protocol_id: "lan", file_name: "note.txt", is_file: true,
-            data: b"text", sha256: &sha256_hex(b"text"), sender: "phone", webdav_sha256: None,
-        }).unwrap().unwrap();
+            sha256: &sha256_hex(b"text"), sender: "phone", webdav_sha256: None,
+        }, || Ok(())).unwrap();
+        let file = core.relay_inbox.lock().receive_staged_temp(&dir.0, temp).unwrap().unwrap();
         core.sync.lock().dav_config = Some(dav::DavConfig {
             endpoint: "invalid".into(), username: None, password: None, root: None, sync_key: None,
         });
@@ -12434,8 +12734,8 @@ mod m1c_tests {
     #[test]
     fn relay_delete_retry_after_restart_or_discard_only_cleans_up() {
         let dir = state_dir_for_test("relay-delete-retry");
-        let mock = InProcessWebDavMock::start();
-        for (id, suffix) in [("first", "enc"), ("second", "meta.json")] {
+        let mock = InProcessWebDavMock::start_with_options(None, false);
+        for (id, suffix) in [("first", "/000000.enc"), ("second", ".meta.json")] {
             let root = dir.0.join(id);
             let config = serde_json::json!({
                 "device_id":"dest", "data_dir":root, "assets_dir":"/missing",
@@ -12449,7 +12749,7 @@ mod m1c_tests {
             let seq = core.sync_event_seq();
             let (hit, release) = std::sync::mpsc::channel();
             let (resume, blocked) = std::sync::mpsc::channel();
-            *mock.get_gate.lock() = Some((format!("DELETE /dav/Koofr/Vitral/relay/{id}.{suffix}"), (hit, blocked)));
+            *mock.get_gate.lock() = Some((format!("DELETE /dav/Koofr/Vitral/relay/{id}{suffix}"), (hit, blocked)));
             let files = std::thread::scope(|scope| {
                 let poll = scope.spawn(|| core.poll_relay_inbox_auto());
                 release.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -12469,8 +12769,8 @@ mod m1c_tests {
             assert_eq!(files.len(), 1);
             assert!(core.sync_event_seq() > seq);
             assert!(mock.exists(&format!("relay/{id}.meta.json")));
-            assert_eq!(mock.exists(&format!("relay/{id}.enc")), suffix == "enc");
-            if suffix == "enc" {
+            assert_eq!(mock.exists(&format!("relay/{id}/000000.enc")), suffix == "/000000.enc");
+            if suffix == "/000000.enc" {
                 assert!(core.relay_discard_staged(&files[0].transfer_id).unwrap());
             }
             drop(core);
@@ -12484,7 +12784,7 @@ mod m1c_tests {
             assert_eq!(receipts[0]["pending_remote_cleanup"], false);
             assert!(mock.list_files("relay/").is_empty());
             assert!(!mock.log().iter().any(|(method, path)| method == "GET" && path.ends_with(".enc")));
-            let count = usize::from(suffix != "enc");
+            let count = usize::from(suffix != "/000000.enc");
             assert_eq!(restarted.relay_list_staged().len(), count);
             assert_eq!(std::fs::read_dir(root.join("relay-staged")).unwrap().count(), count);
         }
@@ -12664,10 +12964,10 @@ mod m1c_tests {
     fn legacy_staging_collision_is_repaired_and_ambiguous_discard_is_rejected() {
         let dir = state_dir_for_test("legacy-id");
         let root = dir.0.join("relay-staged");
-        let stage = |data| sync::StagedRelayFile::stage(&root, &relay::Delivery {
+        let stage = |data| relay::RelayTemp::from_bytes(&root, data, relay::Delivery {
             protocol_id: "ls-sess-1-f1", file_name: "note.txt", is_file: true,
-            data, sha256: &sha256_hex(data), sender: "phone", webdav_sha256: None,
-        }, |_| Ok(())).unwrap();
+            sha256: &sha256_hex(data), sender: "phone", webdav_sha256: None,
+        }, || Ok(())).unwrap().commit(|_| Ok(())).unwrap();
         let mut files = vec![stage(b"first"),stage(b"second")];
         assert_ne!(files[0].transfer_id,files[1].transfer_id);
         assert_eq!(files[0].protocol_id,files[1].protocol_id);

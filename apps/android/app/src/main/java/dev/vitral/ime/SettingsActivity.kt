@@ -3,9 +3,13 @@ package dev.vitral.ime
 import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.inputmethod.InputMethodManager
@@ -27,6 +31,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
@@ -48,7 +53,12 @@ import dev.vitral.ime.core.*
 import dev.vitral.ime.theme.VitralTokens as T
 import dev.vitral.ime.ui.*
 import java.io.File
+import java.util.Collections
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import org.json.JSONArray
@@ -59,6 +69,73 @@ class SettingsActivity : ComponentActivity() {
         const val KEY_DESTINATION = "relay_destination"
         const val KEY_EXPORT_ITEM_ID = "relay_export_item_id"
         const val KEY_EXPORT_ITEM_PATH = "relay_export_item_path"
+        const val RELAY_STATUS_POLL_MS = 600L
+        const val UPLOAD_CLEANUP_WATCHDOG_MS = 1500L
+
+        val pendingUploadFolders = ConcurrentHashMap<String, File>()
+        val observedActiveTaskIds: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
+        val notifiedTerminalTaskIds: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
+        val userTriggeredDownloadTaskIds: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
+        val transferCopyExecutor =
+            Executors.newSingleThreadExecutor { runnable ->
+                Thread(runnable, "vitral-relay-copy").apply { isDaemon = true }
+            }
+        val cleanupHandler = Handler(Looper.getMainLooper())
+        val cleanupScheduled = AtomicBoolean(false)
+        val lastStatusPollElapsedMs = AtomicLong(0L)
+
+        fun cleanupFinishedUploadFolders(
+            tasks: List<RelayTransferTask>,
+            trackedSnapshot: Set<String>,
+        ) {
+            val ready = findCleanupReadyUploadTaskIds(tasks, trackedSnapshot)
+            for (taskId in ready) {
+                pendingUploadFolders.remove(taskId)?.deleteRecursively()
+            }
+        }
+
+        fun ensureBackgroundUploadCleanup(appContext: Context) {
+            if (pendingUploadFolders.isEmpty()) return
+            if (!cleanupScheduled.compareAndSet(false, true)) return
+            val app = appContext.applicationContext
+            cleanupHandler.postDelayed(
+                object : Runnable {
+                    override fun run() {
+                        if (pendingUploadFolders.isEmpty()) {
+                            cleanupScheduled.set(false)
+                            if (pendingUploadFolders.isNotEmpty()) ensureBackgroundUploadCleanup(app)
+                            return
+                        }
+                        val elapsedSincePoll = SystemClock.elapsedRealtime() - lastStatusPollElapsedMs.get()
+                        if (elapsedSincePoll < UPLOAD_CLEANUP_WATCHDOG_MS - 200L) {
+                            cleanupHandler.postDelayed(this, UPLOAD_CLEANUP_WATCHDOG_MS)
+                            return
+                        }
+                        Core.run(
+                            app,
+                            true,
+                            { handle ->
+                                val snapshotPending = pendingUploadFolders.keys.toSet()
+                                val payload =
+                                    unpack(PlatformCommands.execute(handle, "relay-transfer-status", "{}")) as JSONObject
+                                val tasks = parseRelayTransferTasks(payload)
+                                lastStatusPollElapsedMs.set(SystemClock.elapsedRealtime())
+                                cleanupFinishedUploadFolders(tasks, snapshotPending)
+                                tasks.size
+                            },
+                        ) {
+                            if (pendingUploadFolders.isNotEmpty()) {
+                                cleanupHandler.postDelayed(this, UPLOAD_CLEANUP_WATCHDOG_MS)
+                            } else {
+                                cleanupScheduled.set(false)
+                                if (pendingUploadFolders.isNotEmpty()) ensureBackgroundUploadCleanup(app)
+                            }
+                        }
+                    }
+                },
+                UPLOAD_CLEANUP_WATCHDOG_MS,
+            )
+        }
     }
 
     private var toastText by mutableStateOf("")
@@ -165,6 +242,10 @@ class SettingsActivity : ComponentActivity() {
     private val recorder = Microphone()
     private var recording by mutableStateOf(false)
     private var devices by mutableStateOf(listOf<JSONObject>())
+    private var transferTasks by mutableStateOf(listOf<RelayTransferTask>())
+    private var cancellingTaskIds by mutableStateOf(setOf<String>())
+    private val transferStatusInFlight = AtomicBoolean(false)
+    private val transferStatusRetryRequested = AtomicBoolean(false)
     private var destination = ""
     private data class InboxItem(
         val file: File,
@@ -234,32 +315,108 @@ class SettingsActivity : ComponentActivity() {
                 showToast("发送目标已失效，请重新选择设备")
                 return@registerForActivityResult
             }
-            busy = true
-            Core.run(
-                this,
-                true,
-                { handle ->
-                    val name =
-                        contentResolver
-                            .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                            ?.use { if (it.moveToFirst()) it.getString(0) else null }
-                    val folder =
-                        kotlin.io.path.createTempDirectory(cacheDir.toPath(), "transfer-").toFile()
-                    try {
-                        val file = File(folder, safeName(name))
-                        requireNotNull(contentResolver.openInputStream(uri)).use { input ->
-                            file.outputStream().use { input.copyTo(it) }
-                        }
-                        unpack(VitralNative.relaySend(handle, device, file.absolutePath, true))
-                    } finally {
-                        folder.deleteRecursively()
+            val appContext = applicationContext
+            showToast("正在准备发送文件…")
+            transferCopyExecutor.execute {
+                val meta =
+                    runCatching {
+                        appContext.contentResolver
+                            .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+                            ?.use { cursor ->
+                                if (cursor.moveToFirst()) {
+                                    val displayName = if (cursor.isNull(0)) null else cursor.getString(0)
+                                    val size = if (cursor.isNull(1)) null else cursor.getLong(1)
+                                    displayName to size
+                                } else {
+                                    null to null
+                                }
+                            }
+                    }.getOrNull() ?: (null to null)
+                val (name, reportedSize) = meta
+                if (reportedSize != null && reportedSize > MAX_RELAY_FILE_BYTES) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) showToast("发送失败：文件超过 8 GiB 上限")
                     }
-                },
-            ) { result ->
-                busy = false
-                val feedback = formatRelaySendFeedback(result)
-                showToast(feedback.message)
-                refreshRelayDevices(syncRemote = false, silent = true)
+                    return@execute
+                }
+                val folder =
+                    runCatching {
+                        kotlin.io.path.createTempDirectory(appContext.cacheDir.toPath(), "transfer-").toFile()
+                    }.getOrElse { err ->
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                showToast("发送失败：${err.message.orEmpty().ifBlank { "无法创建临时目录" }}")
+                            }
+                        }
+                        return@execute
+                    }
+                val file = File(folder, safeName(name))
+                val copyResult =
+                    runCatching {
+                        requireNotNull(appContext.contentResolver.openInputStream(uri)) { "无法读取所选文件" }.use { input ->
+                            file.outputStream().use { out ->
+                                val buf = ByteArray(64 * 1024)
+                                var copied = 0L
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    copied += n
+                                    if (copied > MAX_RELAY_FILE_BYTES) {
+                                        error("文件超过 8 GiB 上限")
+                                    }
+                                    out.write(buf, 0, n)
+                                }
+                            }
+                        }
+                    }
+                if (copyResult.isFailure) {
+                    folder.deleteRecursively()
+                    val reason = copyResult.exceptionOrNull()?.message.orEmpty().ifBlank { "无法读取所选文件" }
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) showToast("发送失败：$reason")
+                    }
+                    return@execute
+                }
+                val registered = AtomicBoolean(false)
+                Core.run(
+                    appContext,
+                    true,
+                    { handle ->
+                        try {
+                            val args =
+                                json(
+                                    "device_id" to device,
+                                    "path_or_text" to file.absolutePath,
+                                    "is_file" to true,
+                                )
+                            val started =
+                                unpack(PlatformCommands.execute(handle, "relay-send-start", args.toString())) as JSONObject
+                            val taskId = started.optString("task_id").trim()
+                            check(taskId.isNotEmpty()) { "启动传输失败：未返回任务 ID" }
+                            // Keep the staged temp folder intact until relay-transfer-status reports state != "running".
+                            pendingUploadFolders[taskId] = folder
+                            registered.set(true)
+                            observedActiveTaskIds.add(taskId)
+                            ensureBackgroundUploadCleanup(appContext)
+                            taskId
+                        } catch (t: Throwable) {
+                            if (!registered.get()) folder.deleteRecursively()
+                            throw t
+                        }
+                    },
+                ) { result ->
+                    if (result.isFailure && !registered.get()) {
+                        transferCopyExecutor.execute { folder.deleteRecursively() }
+                    }
+                    if (isFinishing || isDestroyed) return@run
+                    result.onSuccess {
+                        showToast("已开始流式发送，可在下方查看进度")
+                        pollRelayTransferStatus(force = true)
+                    }.onFailure { err ->
+                        val reason = err.message.orEmpty().ifBlank { "启动传输失败" }
+                        showToast("发送失败：$reason")
+                    }
+                }
             }
         }
 
@@ -462,14 +619,6 @@ class SettingsActivity : ComponentActivity() {
         name?.substringAfterLast('/')?.takeUnless { it.isBlank() || it == "." || it == ".." }
             ?: "Vitral.bin"
 
-    private fun formatBytes(bytes: Long): String =
-        when {
-            bytes <= 0 -> "0 B"
-            bytes < 1024 -> "$bytes B"
-            bytes < 1024 * 1024 -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
-            else -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
-        }
-
     private val inboxDir
         get() = File(noBackupFilesDir, "inbox")
 
@@ -517,6 +666,82 @@ class SettingsActivity : ComponentActivity() {
         }
     }
 
+    private fun pollRelayTransferStatus(force: Boolean = false) {
+        if (!transferStatusInFlight.compareAndSet(false, true)) {
+            if (force) transferStatusRetryRequested.set(true)
+            return
+        }
+        Core.run(
+            this,
+            true,
+            { handle ->
+                val snapshotPending = pendingUploadFolders.keys.toSet()
+                val payload =
+                    unpack(PlatformCommands.execute(handle, "relay-transfer-status", "{}")) as JSONObject
+                val parsed = parseRelayTransferTasks(payload)
+                lastStatusPollElapsedMs.set(SystemClock.elapsedRealtime())
+                cleanupFinishedUploadFolders(parsed, snapshotPending)
+                parsed
+            },
+        ) { result ->
+            transferStatusInFlight.set(false)
+            result.onSuccess { raw ->
+                val parsed = (raw as List<*>).filterIsInstance<RelayTransferTask>()
+                transferTasks = parsed
+                val runningIds = parsed.asSequence().filter { it.isRunning }.map { it.taskId }.toSet()
+                if (cancellingTaskIds.isNotEmpty()) {
+                    cancellingTaskIds = cancellingTaskIds.intersect(runningIds)
+                }
+                for (task in parsed) {
+                    if (task.isRunning) {
+                        observedActiveTaskIds.add(task.taskId)
+                    } else if (observedActiveTaskIds.contains(task.taskId) && notifiedTerminalTaskIds.add(task.taskId)) {
+                        if (task.isDownload) {
+                            if (task.state == "completed" || task.receivedCount > 0) {
+                                refreshInbox()
+                            }
+                            val showEmpty = userTriggeredDownloadTaskIds.remove(task.taskId)
+                            formatRelayTransferTerminalToast(task, showEmptyDownloadNotice = showEmpty)
+                                ?.let(::showToast)
+                        } else {
+                            formatRelayTransferTerminalToast(task)?.let(::showToast)
+                            refreshRelayDevices(syncRemote = false, silent = true)
+                        }
+                    } else {
+                        notifiedTerminalTaskIds.add(task.taskId)
+                        userTriggeredDownloadTaskIds.remove(task.taskId)
+                    }
+                }
+            }
+            if (transferStatusRetryRequested.getAndSet(false) && !isFinishing && !isDestroyed) {
+                pollRelayTransferStatus()
+            }
+        }
+    }
+
+    private fun cancelRelayTransfer(taskId: String) {
+        if (taskId.isBlank() || taskId in cancellingTaskIds) return
+        cancellingTaskIds = cancellingTaskIds + taskId
+        Core.call(
+            this,
+            "relay-transfer-cancel",
+            json("task_id" to taskId),
+            background = true,
+        ) { result ->
+            result.onSuccess { data ->
+                val cancelled = (data as? JSONObject)?.optBoolean("cancelled", false) == true
+                if (cancelled) {
+                    notifiedTerminalTaskIds.add(taskId)
+                    showToast("已取消传输")
+                }
+                pollRelayTransferStatus(force = true)
+            }.onFailure { err ->
+                cancellingTaskIds = cancellingTaskIds - taskId
+                showToast(err.message.orEmpty().ifBlank { "取消传输失败" })
+            }
+        }
+    }
+
     private fun readInbox(silent: Boolean = false) {
         val pureOffline = Core.settings(this).optBoolean("pure_offline", false)
         if (pureOffline) {
@@ -524,15 +749,17 @@ class SettingsActivity : ComponentActivity() {
             if (!silent) showToast("纯离线模式：仅展示本地暂存文件")
             return
         }
-        if (!silent) busy = true
-        Core.call(this, "relay-poll-auto", background = true) { result ->
-            if (!silent) busy = false
-            refreshInbox()
-            if (!silent) {
-                result.onSuccess {
-                    val count = (it as? JSONObject)?.optJSONArray("files")?.length() ?: 0
-                    showToast(if (count > 0) "新接收 $count 个文件" else "暂无新文件")
-                }.onFailure { showToast(it.message.orEmpty().ifBlank { "刷新收件箱失败" }) }
+        Core.call(this, "relay-poll-start", JSONObject(), background = true) { result ->
+            result.onSuccess { data ->
+                val taskId = (data as? JSONObject)?.optString("task_id").orEmpty().trim()
+                if (taskId.isNotEmpty()) {
+                    observedActiveTaskIds.add(taskId)
+                    if (!silent) userTriggeredDownloadTaskIds.add(taskId)
+                }
+                pollRelayTransferStatus(force = true)
+            }.onFailure { err ->
+                refreshInbox()
+                if (!silent) showToast(err.message.orEmpty().ifBlank { "刷新收件箱失败" })
             }
         }
     }
@@ -598,6 +825,7 @@ class SettingsActivity : ComponentActivity() {
         settingsRevision++
         refreshImeStatus()
         refreshInbox()
+        pollRelayTransferStatus(force = true)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -994,6 +1222,14 @@ class SettingsActivity : ComponentActivity() {
                     3 -> Core.call(this@SettingsActivity, "privacy-audit", background = true) { r ->
                         r.onSuccess { privacyAudit = it as? JSONObject }
                     }
+                }
+            }
+
+            val hasRunningTransfers = remember(transferTasks) { transferTasks.any { it.isRunning } }
+            LaunchedEffect(hasRunningTransfers) {
+                while (hasRunningTransfers) {
+                    delay(RELAY_STATUS_POLL_MS)
+                    pollRelayTransferStatus()
                 }
             }
 
@@ -2031,9 +2267,11 @@ class SettingsActivity : ComponentActivity() {
 
                                     // Air Transfer
                                     GlassPanel {
+                                        val visibleTransferTasks =
+                                            remember(transferTasks) { selectVisibleRelayTransferTasks(transferTasks) }
                                         GlassSectionHeader(
                                             "常驻设备与隔空闪传",
-                                            "自动同步已授权常驻设备，局域网直连优先、跨网自动云端投递与后台收件",
+                                            "支持最高 8 GiB 流式传输，同网局域网直连、跨网分片加密经云端投递与后台收件",
                                         )
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             GlassButton(
@@ -2052,7 +2290,7 @@ class SettingsActivity : ComponentActivity() {
                                                 onClick = { readInbox(silent = false) },
                                             )
                                         }
-                                        if (devices.isEmpty() && received.isEmpty()) {
+                                        if (devices.isEmpty() && visibleTransferTasks.isEmpty() && received.isEmpty()) {
                                             Spacer(Modifier.height(8.dp))
                                             Text(
                                                 if (offline) "纯离线模式下暂停设备同步与自动收件"
@@ -2061,7 +2299,7 @@ class SettingsActivity : ComponentActivity() {
                                                 color = palette.textSecondary,
                                             )
                                         }
-                                        if (devices.isNotEmpty() || received.isNotEmpty()) {
+                                        if (devices.isNotEmpty() || visibleTransferTasks.isNotEmpty() || received.isNotEmpty()) {
                                             Spacer(Modifier.height(10.dp))
                                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                                 devices.forEach { device ->
@@ -2108,6 +2346,126 @@ class SettingsActivity : ComponentActivity() {
                                                         }
                                                         Spacer(Modifier.width(8.dp))
                                                         GlassPillBadge("发送文件 ›", palette.accentText, palette.accentSoft)
+                                                    }
+                                                }
+                                                if (visibleTransferTasks.isNotEmpty()) {
+                                                    Text(
+                                                        "传输任务",
+                                                        fontSize = 12.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        color = palette.textSecondary,
+                                                    )
+                                                    visibleTransferTasks.forEach { task ->
+                                                        val progress = task.progressFraction
+                                                        val barColor =
+                                                            when (task.state) {
+                                                                "completed" -> palette.success
+                                                                "failed" -> palette.danger
+                                                                "cancelled" -> palette.warning
+                                                                else -> palette.accent
+                                                            }
+                                                        Column(
+                                                            Modifier.fillMaxWidth()
+                                                                .clip(RoundedCornerShape(12.dp))
+                                                                .background(palette.elevated)
+                                                                .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
+                                                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                                        ) {
+                                                            Row(
+                                                                Modifier.fillMaxWidth(),
+                                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                                verticalAlignment = Alignment.CenterVertically,
+                                                            ) {
+                                                                Text(
+                                                                    "${formatRelayTransferDirection(task)} · ${formatRelayTransferTitle(task)}",
+                                                                    fontWeight = FontWeight.Medium,
+                                                                    color = palette.textPrimary,
+                                                                    maxLines = 1,
+                                                                    overflow = TextOverflow.Ellipsis,
+                                                                    modifier = Modifier.weight(1f),
+                                                                )
+                                                                if (task.isRunning) {
+                                                                    GlassButton(
+                                                                        "取消",
+                                                                        style = GlassButtonStyle.DangerGhost,
+                                                                        compact = true,
+                                                                        enabled = task.taskId !in cancellingTaskIds,
+                                                                        onClick = { cancelRelayTransfer(task.taskId) },
+                                                                    )
+                                                                }
+                                                            }
+                                                            Row(
+                                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                                verticalAlignment = Alignment.CenterVertically,
+                                                            ) {
+                                                                GlassPillBadge(
+                                                                    formatRelayTransferTransport(task.transport),
+                                                                    when (task.transport) {
+                                                                        "lan" -> palette.success
+                                                                        "webdav" -> palette.accentText
+                                                                        else -> palette.textSecondary
+                                                                    },
+                                                                    when (task.transport) {
+                                                                        "lan" -> palette.successSoft
+                                                                        "webdav" -> palette.accentSoft
+                                                                        else -> palette.fieldBg
+                                                                    },
+                                                                )
+                                                                GlassPillBadge(
+                                                                    formatRelayTransferState(task.state),
+                                                                    when (task.state) {
+                                                                        "running" -> palette.accentText
+                                                                        "completed" -> palette.success
+                                                                        "cancelled" -> palette.warning
+                                                                        "failed" -> palette.danger
+                                                                        else -> palette.textSecondary
+                                                                    },
+                                                                    when (task.state) {
+                                                                        "running" -> palette.accentSoft
+                                                                        "completed" -> palette.successSoft
+                                                                        "cancelled" -> palette.warningSoft
+                                                                        "failed" -> palette.dangerSoft
+                                                                        else -> palette.fieldBg
+                                                                    },
+                                                                )
+                                                            }
+                                                            if (task.isRunning && progress == null) {
+                                                                LinearProgressIndicator(
+                                                                    modifier =
+                                                                        Modifier.fillMaxWidth()
+                                                                            .height(6.dp)
+                                                                            .clip(CircleShape),
+                                                                    color = barColor,
+                                                                    trackColor = palette.fieldBg,
+                                                                )
+                                                            } else {
+                                                                LinearProgressIndicator(
+                                                                    progress = { (progress ?: 0f).coerceIn(0f, 1f) },
+                                                                    modifier =
+                                                                        Modifier.fillMaxWidth()
+                                                                            .height(6.dp)
+                                                                            .clip(CircleShape),
+                                                                    color = barColor,
+                                                                    trackColor = palette.fieldBg,
+                                                                    gapSize = 0.dp,
+                                                                    drawStopIndicator = {},
+                                                                )
+                                                            }
+                                                            Text(
+                                                                formatRelayTransferProgress(task),
+                                                                fontSize = 11.5.sp,
+                                                                fontFamily = FontFamily.Monospace,
+                                                                color = palette.textSecondary,
+                                                            )
+                                                            if (task.state == "failed" && !task.error.isNullOrBlank()) {
+                                                                Text(
+                                                                    "失败原因：${summarizeNotice(task.error)}",
+                                                                    fontSize = 11.5.sp,
+                                                                    color = palette.danger,
+                                                                )
+                                                            }
+                                                        }
                                                     }
                                                 }
                                                 if (received.isNotEmpty()) {

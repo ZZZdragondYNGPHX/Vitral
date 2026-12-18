@@ -369,6 +369,12 @@ pub fn execute(core: &VitralCore, cmd: &str, v: &Value) -> Result<Value> {
             json!({"ok": true})
         }
         "relay-devices-mru" => to_value(core.relay_devices_mru())?,
+        "relay-send-start" => core.start_transfer(Some((
+            string(v, "device_id")?, string(v, "path_or_text")?, arg(v, "is_file")?,
+        )))?,
+        "relay-poll-start" => core.start_transfer(None)?,
+        "relay-transfer-status" => core.relay_tasks.status(optional::<String>(v, "task_id")?.as_deref()),
+        "relay-transfer-cancel" => json!({"cancelled":core.relay_tasks.cancel(string(v, "task_id")?)}),
         "relay-send" => {
             let data = string(v, "path_or_text")?;
             let is_file = v.get("is_file").and_then(Value::as_bool)

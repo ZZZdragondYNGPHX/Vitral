@@ -318,4 +318,187 @@ class DualBarStateTest {
             resolveSlowPollClipboardAction(succeeded = true, pureOffline = false, clipboardPaused = true),
         )
     }
+
+    @Test
+    fun parseRelayTransferTasksAndFormatProgress() {
+        val twoGb = 2L * 1024L * 1024L * 1024L
+        val mb128 = 128L * 1024L * 1024L
+        val payload =
+            json(
+                "tasks" to
+                    JSONArray()
+                        .put(
+                            json(
+                                "task_id" to "tr_upload_1",
+                                "direction" to "upload",
+                                "device_id" to "dev-pc",
+                                "file_name" to "archive.tar.zst",
+                                "transport" to "webdav",
+                                "state" to "running",
+                                "bytes_done" to mb128,
+                                "bytes_total" to twoGb,
+                                "chunks_done" to 16,
+                                "chunks_total" to 256,
+                                "transfer_status" to null,
+                                "received_count" to 0,
+                                "error" to null,
+                            )
+                        )
+                        .put(
+                            json(
+                                "task_id" to "tr_download_1",
+                                "direction" to "download",
+                                "device_id" to "dev-pc",
+                                "file_name" to "video.mp4",
+                                "transport" to "lan",
+                                "state" to "completed",
+                                "bytes_done" to 512L * 1024L,
+                                "bytes_total" to 512L * 1024L,
+                                "chunks_done" to 0,
+                                "chunks_total" to 0,
+                                "transfer_status" to "received",
+                                "received_count" to 2,
+                                "error" to null,
+                            )
+                        )
+                        .put(
+                            json(
+                                "task_id" to "",
+                                "direction" to "upload",
+                                "state" to "running",
+                            )
+                        ),
+            )
+
+        val tasks = parseRelayTransferTasks(payload)
+        assertEquals(2, tasks.size)
+
+        val upload = tasks[0]
+        assertEquals("tr_upload_1", upload.taskId)
+        assertTrue(upload.isUpload)
+        assertTrue(upload.isRunning)
+        assertNull(upload.transferStatus)
+        assertNull(upload.error)
+        assertEquals("发送", formatRelayTransferDirection(upload))
+        assertEquals("archive.tar.zst", formatRelayTransferTitle(upload))
+        assertEquals("WebDAV 云端", formatRelayTransferTransport(upload.transport))
+        assertEquals("传输中", formatRelayTransferState(upload.state))
+        assertEquals("128.0 MB / 2.0 GB · 分片 16/256", formatRelayTransferProgress(upload))
+        assertEquals(128f / 2048f, requireNotNull(upload.progressFraction), 0.0001f)
+        assertNull(formatRelayTransferTerminalToast(upload))
+
+        val download = tasks[1]
+        assertEquals("tr_download_1", download.taskId)
+        assertTrue(download.isDownload)
+        assertFalse(download.isRunning)
+        assertEquals("接收", formatRelayTransferDirection(download))
+        assertEquals("video.mp4", formatRelayTransferTitle(download))
+        assertEquals("局域网直连", formatRelayTransferTransport(download.transport))
+        assertEquals("已完成", formatRelayTransferState(download.state))
+        assertEquals("512.0 KB / 512.0 KB", formatRelayTransferProgress(download))
+        assertEquals(1f, requireNotNull(download.progressFraction), 0.0001f)
+        assertEquals("新接收 2 个文件", formatRelayTransferTerminalToast(download))
+
+        // Empty/unknown transport & state labels
+        assertEquals("准备传输", formatRelayTransferTransport(""))
+        assertEquals("已取消", formatRelayTransferState("cancelled"))
+        assertEquals("失败", formatRelayTransferState("failed"))
+        assertEquals("0 B", formatBytes(0L))
+        assertEquals("512 B", formatBytes(512L))
+        assertEquals("1.5 KB", formatBytes(1536L))
+        assertEquals("8.0 GB", formatBytes(MAX_RELAY_FILE_BYTES))
+    }
+
+    @Test
+    fun relayTransferTerminalToastsAndVisibilityFiltering() {
+        val uploadLanDone =
+            RelayTransferTask(
+                taskId = "tr_u_lan",
+                direction = "upload",
+                deviceId = "d1",
+                fileName = "a.bin",
+                transport = "lan",
+                state = "completed",
+                bytesDone = 100L,
+                bytesTotal = 100L,
+                chunksDone = 1,
+                chunksTotal = 1,
+                transferStatus = "received",
+                receivedCount = 0,
+                error = null,
+            )
+        assertEquals("对方已接收（局域网直连）", formatRelayTransferTerminalToast(uploadLanDone))
+
+        val uploadCloudDone = uploadLanDone.copy(taskId = "tr_u_dav", transport = "webdav", transferStatus = "delivered")
+        assertEquals(
+            "已投递至云端收件箱，对方上线后自动接收",
+            formatRelayTransferTerminalToast(uploadCloudDone),
+        )
+
+        val failed = uploadLanDone.copy(taskId = "tr_fail", state = "failed", error = "连接重置")
+        assertEquals("传输失败：连接重置", formatRelayTransferTerminalToast(failed))
+
+        val cancelled = uploadLanDone.copy(taskId = "tr_cancel", state = "cancelled")
+        assertEquals("已取消传输", formatRelayTransferTerminalToast(cancelled))
+
+        val emptyDownload =
+            RelayTransferTask(
+                taskId = "tr_dl_empty",
+                direction = "download",
+                deviceId = "",
+                fileName = "",
+                transport = "",
+                state = "completed",
+                bytesDone = 0L,
+                bytesTotal = 0L,
+                chunksDone = 0,
+                chunksTotal = 0,
+                transferStatus = null,
+                receivedCount = 0,
+                error = null,
+            )
+        assertEquals("暂无新收件", formatRelayTransferTerminalToast(emptyDownload, showEmptyDownloadNotice = true))
+        assertNull(formatRelayTransferTerminalToast(emptyDownload, showEmptyDownloadNotice = false))
+
+        val runningDownload = emptyDownload.copy(taskId = "tr_dl_run", state = "running")
+        assertEquals("检查收件箱", formatRelayTransferTitle(runningDownload))
+        assertNull(runningDownload.progressFraction)
+
+        val visible = selectVisibleRelayTransferTasks(listOf(uploadLanDone, emptyDownload, runningDownload, failed))
+        // Running tasks come first; trivial empty completed inbox checks are excluded
+        assertEquals(listOf("tr_dl_run", "tr_u_lan", "tr_fail"), visible.map { it.taskId })
+    }
+
+    @Test
+    fun cleanupReadyUploadTaskIdsNeverDeletesRunningTask() {
+        val runningUpload =
+            RelayTransferTask(
+                taskId = "tr_run",
+                direction = "upload",
+                deviceId = "d1",
+                fileName = "big.iso",
+                transport = "webdav",
+                state = "running",
+                bytesDone = 1024L,
+                bytesTotal = 4096L,
+                chunksDone = 1,
+                chunksTotal = 4,
+                transferStatus = null,
+                receivedCount = 0,
+                error = null,
+            )
+        val completedUpload = runningUpload.copy(taskId = "tr_done", state = "completed")
+        val failedUpload = runningUpload.copy(taskId = "tr_err", state = "failed", error = "timeout")
+        val cancelledUpload = runningUpload.copy(taskId = "tr_stop", state = "cancelled")
+
+        val tracked = setOf("tr_run", "tr_done", "tr_err", "tr_stop", "tr_evicted")
+        val ready =
+            findCleanupReadyUploadTaskIds(
+                tasks = listOf(runningUpload, completedUpload, failedUpload, cancelledUpload),
+                trackedTaskIds = tracked,
+            )
+
+        assertFalse("Running task folder must NEVER be cleaned up early", "tr_run" in ready)
+        assertEquals(setOf("tr_done", "tr_err", "tr_stop", "tr_evicted"), ready)
+    }
 }

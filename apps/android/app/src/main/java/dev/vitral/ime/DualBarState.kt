@@ -1,5 +1,6 @@
 package dev.vitral.ime
 
+import java.util.Locale
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -64,6 +65,43 @@ internal data class StagedInboxSummary(
     val sizeBytes: Long,
     val source: String,
 )
+
+internal const val MAX_RELAY_FILE_BYTES: Long = 8L * 1024L * 1024L * 1024L
+
+internal data class RelayTransferTask(
+    val taskId: String,
+    val direction: String,
+    val deviceId: String,
+    val fileName: String,
+    val transport: String,
+    val state: String,
+    val bytesDone: Long,
+    val bytesTotal: Long,
+    val chunksDone: Int,
+    val chunksTotal: Int,
+    val transferStatus: String?,
+    val receivedCount: Int,
+    val error: String?,
+) {
+    val isRunning: Boolean
+        get() = state == "running"
+
+    val isUpload: Boolean
+        get() = direction == "upload"
+
+    val isDownload: Boolean
+        get() = direction == "download"
+
+    /** Normalized progress in `[0f, 1f]`, or `null` when indeterminate. */
+    val progressFraction: Float?
+        get() =
+            when {
+                bytesTotal > 0L -> bytesDone.coerceIn(0L, bytesTotal).toFloat() / bytesTotal.toFloat()
+                chunksTotal > 0 -> chunksDone.coerceIn(0, chunksTotal).toFloat() / chunksTotal.toFloat()
+                state == "completed" -> 1f
+                else -> null
+            }
+}
 
 internal const val CANDIDATE_KIND_TYPING = "typing"
 internal const val CANDIDATE_KIND_IDIOM_SUGGESTION = "idiom_suggestion"
@@ -400,4 +438,163 @@ internal fun formatRelayDeviceChannel(
         else ->
             RelayDeviceChannel(label = "离线", lanAvailable = false, wanDeliverable = false)
     }
+}
+
+internal fun formatBytes(bytes: Long): String =
+    when {
+        bytes <= 0L -> "0 B"
+        bytes < 1024L -> "$bytes B"
+        bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+        bytes < 1024L * 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+        else -> String.format(Locale.US, "%.1f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+    }
+
+/** Parses `relay-transfer-status` JSON (`{"tasks":[...]}`) into typed task snapshots. */
+internal fun parseRelayTransferTasks(response: JSONObject?): List<RelayTransferTask> {
+    val arr = response?.optJSONArray("tasks") ?: return emptyList()
+    val out = ArrayList<RelayTransferTask>(arr.length())
+    for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: continue
+        val taskId = obj.optString("task_id").trim()
+        if (taskId.isEmpty()) continue
+        val transferStatus =
+            obj.optString("transfer_status")
+                .takeIf { !obj.isNull("transfer_status") && it.isNotBlank() }
+                ?.trim()
+                ?.lowercase(Locale.US)
+        val error =
+            obj.optString("error")
+                .takeIf { !obj.isNull("error") && it.isNotBlank() }
+                ?.trim()
+        out.add(
+            RelayTransferTask(
+                taskId = taskId,
+                direction = obj.optString("direction").trim().lowercase(Locale.US),
+                deviceId = obj.optString("device_id").trim(),
+                fileName = obj.optString("file_name").trim(),
+                transport = obj.optString("transport").trim().lowercase(Locale.US),
+                state = obj.optString("state").trim().lowercase(Locale.US),
+                bytesDone = obj.optLong("bytes_done", 0L).coerceAtLeast(0L),
+                bytesTotal = obj.optLong("bytes_total", 0L).coerceAtLeast(0L),
+                chunksDone = obj.optInt("chunks_done", 0).coerceAtLeast(0),
+                chunksTotal = obj.optInt("chunks_total", 0).coerceAtLeast(0),
+                transferStatus = transferStatus,
+                receivedCount = obj.optInt("received_count", 0).coerceAtLeast(0),
+                error = error,
+            )
+        )
+    }
+    return out
+}
+
+internal fun formatRelayTransferDirection(task: RelayTransferTask): String =
+    if (task.isDownload) "接收" else "发送"
+
+internal fun formatRelayTransferTitle(task: RelayTransferTask): String {
+    if (task.fileName.isNotBlank()) return task.fileName
+    if (task.isDownload) {
+        return when {
+            task.isRunning -> "检查收件箱"
+            task.state == "completed" && task.receivedCount > 0 -> "已接收 ${task.receivedCount} 个文件"
+            task.state == "completed" -> "收件箱检查"
+            else -> "收件箱"
+        }
+    }
+    return "未命名文件"
+}
+
+internal fun formatRelayTransferTransport(transport: String): String =
+    when (transport.trim().lowercase(Locale.US)) {
+        "lan" -> "局域网直连"
+        "webdav" -> "WebDAV 云端"
+        else -> "准备传输"
+    }
+
+internal fun formatRelayTransferState(state: String): String =
+    when (state.trim().lowercase(Locale.US)) {
+        "running" -> "传输中"
+        "completed" -> "已完成"
+        "cancelled" -> "已取消"
+        "failed" -> "失败"
+        else -> "准备中"
+    }
+
+internal fun formatRelayTransferProgress(task: RelayTransferTask): String {
+    val bytesPart =
+        when {
+            task.bytesTotal > 0L -> "${formatBytes(task.bytesDone)} / ${formatBytes(task.bytesTotal)}"
+            task.bytesDone > 0L -> formatBytes(task.bytesDone)
+            task.isDownload && task.state == "completed" ->
+                if (task.receivedCount > 0) "已接收 ${task.receivedCount} 个文件" else "暂无新收件"
+            else -> "准备中…"
+        }
+    val chunksPart = if (task.chunksTotal > 0) " · 分片 ${task.chunksDone}/${task.chunksTotal}" else ""
+    return bytesPart + chunksPart
+}
+
+internal fun formatRelayTransferTerminalToast(
+    task: RelayTransferTask,
+    showEmptyDownloadNotice: Boolean = true,
+): String? =
+    when (task.state) {
+        "running" -> null
+        "cancelled" -> "已取消传输"
+        "failed" -> "传输失败：${task.error.orEmpty().ifBlank { "传输未完成" }}"
+        "completed" ->
+            if (task.isDownload) {
+                when {
+                    task.receivedCount > 0 -> "新接收 ${task.receivedCount} 个文件"
+                    showEmptyDownloadNotice -> "暂无新收件"
+                    else -> null
+                }
+            } else {
+                when (task.transferStatus) {
+                    "received" -> "对方已接收（局域网直连）"
+                    "delivered" -> "已投递至云端收件箱，对方上线后自动接收"
+                    else -> "传输已完成"
+                }
+            }
+        else -> null
+    }
+
+/**
+ * Selects tasks to display in the Settings transfer card list:
+ * all running tasks first, followed by up to [maxRecentFinished] recent finished tasks
+ * (excluding trivial empty completed inbox checks).
+ */
+internal fun selectVisibleRelayTransferTasks(
+    tasks: List<RelayTransferTask>,
+    maxRecentFinished: Int = 5,
+): List<RelayTransferTask> {
+    if (tasks.isEmpty()) return emptyList()
+    val running = tasks.filter { it.isRunning }
+    val recentFinished =
+        tasks
+            .asSequence()
+            .filterNot { it.isRunning }
+            .filterNot {
+                it.isDownload &&
+                    it.state == "completed" &&
+                    it.receivedCount == 0 &&
+                    it.fileName.isBlank() &&
+                    it.bytesTotal == 0L
+            }
+            .take(maxRecentFinished.coerceAtLeast(0))
+            .toList()
+    return running + recentFinished
+}
+
+/**
+ * Returns tracked upload `task_id`s whose temporary staged folders are safe to delete
+ * (`state != "running"` or evicted after finishing).
+ *
+ * Core invariant: a `task_id` currently in `state == "running"` is NEVER returned.
+ */
+internal fun findCleanupReadyUploadTaskIds(
+    tasks: List<RelayTransferTask>,
+    trackedTaskIds: Set<String>,
+): Set<String> {
+    if (trackedTaskIds.isEmpty()) return emptySet()
+    val runningIds = tasks.asSequence().filter { it.isRunning }.map { it.taskId }.toSet()
+    return trackedTaskIds.filterTo(LinkedHashSet()) { it !in runningIds }
 }

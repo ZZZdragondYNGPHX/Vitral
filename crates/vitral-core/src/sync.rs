@@ -147,86 +147,8 @@ pub struct StagedRelayFile {
     pub source: String,
 }
 
-impl StagedRelayFile {
-    /// The remote name is display metadata only. Never let it select a local path.
-    pub(crate) fn stage(
-        dir: &std::path::Path,
-        delivery: &crate::relay::Delivery<'_>,
-        mut index: impl FnMut(Option<&Self>) -> Result<(), VitralError>,
-    ) -> Result<Self, VitralError> {
-        use std::fs::{self, File};
-        use std::io::Write;
-        let io = |e: std::io::Error| VitralError::Io(format!("relay staging: {e}"));
-        let mut random = [0u8; 16];
-        getrandom::getrandom(&mut random)
-            .map_err(|e| VitralError::Internal(format!("relay staging CSPRNG: {e}")))?;
-        let name = format!("{:032x}", u128::from_be_bytes(random));
-        let temp = dir.join(format!(".{name}.tmp"));
-        let path = dir.join(&name);
-        let local_path = path.to_str().ok_or_else(|| {
-            VitralError::InvalidArgument("staging path must be UTF-8".into())
-        })?;
-        let data = delivery.data;
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-            options.mode(0o600);
-            builder.mode(0o700);
-        }
-        builder.recursive(true).create(dir).map_err(io)?;
-        if !fs::symlink_metadata(dir).map_err(io)?.is_dir() {
-            return Err(VitralError::InvalidArgument("invalid relay staging directory".into()));
-        }
-        let mut file = options.open(&temp).map_err(io)?;
-        let mut published = false;
-        let mut indexed = false;
-        let result = (|| {
-            file.write_all(data).map_err(io)?;
-            file.sync_all().map_err(io)?;
-            drop(file);
-            let mut stored = File::open(&temp).map_err(io)?;
-            let mut hash = Sha256::new();
-            let size = std::io::copy(&mut stored, &mut hash).map_err(io)?;
-            if size != data.len() as u64 || format!("{:x}", hash.finalize()) != delivery.sha256 {
-                return Err(VitralError::Integrity("staged relay verification failed".into()));
-            }
-            drop(stored);
-            let staged = Self {
-                transfer_id: name,
-                protocol_id: delivery.protocol_id.into(),
-                is_file: delivery.is_file,
-                file_name: delivery.file_name.rsplit(['/', '\\']).next()
-                    .filter(|s| !matches!(*s, "" | "." | "..") && !s.contains('\0'))
-                    .unwrap_or("payload.bin").into(),
-                local_path: local_path.into(),
-                size_bytes: size,
-                sha256: delivery.sha256.into(),
-                sender_device: delivery.sender.into(),
-                received_at_ms: RetentionEngine::now_epoch_ms(),
-                source: if delivery.webdav_sha256.is_some() { "webdav" } else { "lan" }.into(),
-            };
-            // A crash can leave an index entry without a file (ignored on load),
-            // but never a visible file without its protocol ID.
-            index(Some(&staged))?;
-            indexed = true;
-            fs::rename(&temp, &path).map_err(io)?;
-            published = true;
-            #[cfg(unix)]
-            File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
-            Ok(staged)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(if published { path } else { temp });
-            if indexed {
-                index(None)?;
-            }
-        }
-        result
-    }
-}
+pub const MAX_RELAY_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+pub const RELAY_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelayPollResult {

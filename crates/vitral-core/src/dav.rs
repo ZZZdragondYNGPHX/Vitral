@@ -1,3 +1,7 @@
+mod chunks;
+
+use crate::relay::{RelayTemp, Source, Transfer};
+use crate::sync::RELAY_CHUNK_SIZE;
 use crate::clip::ClipboardEntry;
 use crate::eng::EngineConfig;
 use crate::error::VitralError;
@@ -324,6 +328,28 @@ fn dav_http_error(error: reqwest::Error) -> VitralError {
     VitralError::Io(error.without_url().to_string())
 }
 
+async fn read_bounded(
+    mut response: reqwest::Response, max: usize, progress: impl Fn(usize),
+) -> Result<Vec<u8>, VitralError> {
+    let too_large = || VitralError::InvalidArgument("WebDAV ciphertext exceeds size limit".into());
+    if response.content_length().is_some_and(|len| len > max as u64) {
+        return Err(too_large());
+    }
+    let mut data = Vec::with_capacity(response.content_length().unwrap_or(0) as usize);
+    while let Some(chunk) = tokio::time::timeout(chunks::IDLE_LIMIT, response.chunk())
+        .await
+        .map_err(|_| VitralError::Io("WebDAV body read timed out".into()))?
+        .map_err(dav_http_error)?
+    {
+        if chunk.len() > max - data.len() {
+            return Err(too_large());
+        }
+        data.extend_from_slice(&chunk);
+        progress(data.len());
+    }
+    Ok(data)
+}
+
 pub(crate) async fn read_http_metadata(
     mut response: reqwest::Response,
 ) -> Result<Vec<u8>, VitralError> {
@@ -544,11 +570,9 @@ impl KoofrDavClient {
         }
     }
 
-    fn read_bytes_opt_bounded(
-        &self,
-        rel_path: &str,
-        max_bytes: usize,
-    ) -> Result<Option<Vec<u8>>, VitralError> {
+    fn request(
+        &self, client: &reqwest::Client, method: reqwest::Method, rel_path: &str,
+    ) -> Result<reqwest::RequestBuilder, VitralError> {
         let rel = validate_rel_path(rel_path, false)?;
         let mut url = reqwest::Url::parse(self.cfg.endpoint.trim())
             .map_err(|e| VitralError::InvalidArgument(e.to_string()))?;
@@ -557,12 +581,20 @@ impl KoofrDavClient {
             .pop_if_empty()
             .extend(self.clean_root.split('/'))
             .extend(rel.split('/'));
-        let client = dav_http_client(true)?;
-        let mut request = client.get(url);
+        let mut request = client.request(method, url);
         if let Some(user) = self.cfg.username.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             request = request.basic_auth(user, self.cfg.password.as_deref()
                 .map(|s| s.trim_matches(['\r', '\n'])).filter(|s| !s.is_empty()));
         }
+        Ok(request)
+    }
+
+    fn read_bytes_opt_bounded(
+        &self,
+        rel_path: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, VitralError> {
+        let request = self.request(&dav_http_client(true)?, reqwest::Method::GET, rel_path)?;
         run_on_blocking_network_thread(|| {
             network_runtime()?.block_on(send_http(
                 &self.guard,
@@ -572,25 +604,7 @@ impl KoofrDavClient {
                     if response.status() == reqwest::StatusCode::NOT_FOUND {
                         return Ok(None);
                     }
-                    let mut response = response.error_for_status().map_err(dav_http_error)?;
-                    if response
-                        .content_length()
-                        .is_some_and(|len| len > max_bytes as u64)
-                    {
-                        return Err(VitralError::InvalidArgument(
-                            "clipboard blob ciphertext exceeds size limit".into(),
-                        ));
-                    }
-                    let mut data = Vec::with_capacity(max_bytes);
-                    while let Some(chunk) = response.chunk().await.map_err(dav_http_error)? {
-                        if chunk.len() > max_bytes - data.len() {
-                            return Err(VitralError::InvalidArgument(
-                                "clipboard blob ciphertext exceeds size limit".into(),
-                            ));
-                        }
-                        data.extend_from_slice(&chunk);
-                    }
-                    Ok(Some(data))
+                    read_bounded(response.error_for_status().map_err(dav_http_error)?, max_bytes, |_| {}).await.map(Some)
                 },
             ))
         })
@@ -667,7 +681,7 @@ impl KoofrDavClient {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RelayMeta {
     #[serde(default)]
     pub transfer_id: String,
@@ -684,7 +698,17 @@ pub struct RelayMeta {
     #[serde(default)]
     pub file_name: String,
     #[serde(default)]
-    pub size: usize,
+    pub size: u64,
+    #[serde(default)]
+    pub format_version: u8,
+    #[serde(default)]
+    pub chunk_count: u32,
+    #[serde(default)]
+    pub chunk_size: u32,
+    #[serde(default)]
+    pub plain_size: u64,
+    #[serde(default)]
+    pub plain_sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1330,54 +1354,76 @@ pub fn upload_koofr_relay(
     is_file: bool,
     payload_bytes: &[u8],
 ) -> Result<RelaySendResult, VitralError> {
-    guard.require_online("koofr_relay_send")?;
+    upload_relay(&Transfer::new(guard), cfg, source_device_id, target_device_id, transfer_id,
+        file_name, is_file, Source::Bytes(payload_bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn upload_relay(
+    task: &Transfer, cfg: &DavConfig, source_device_id: &str, target_device_id: &str,
+    transfer_id: &str, file_name: &str, is_file: bool, source: Source<'_>,
+) -> Result<RelaySendResult, VitralError> {
+    task.check()?;
     validate_safe_id("transfer_id", transfer_id)?;
-    let client = KoofrDavClient::connect(guard, cfg)?;
-    let utf8_text = std::str::from_utf8(payload_bytes).ok();
-    let content = utf8_text.filter(|_| !is_file).map(str::to_owned);
-    let payload_b64 = if is_file || utf8_text.is_none() {
-        Some(base64_encode(payload_bytes))
+    let client = KoofrDavClient::connect(&task.guard, cfg)?;
+    let mut meta = RelayMeta {
+        transfer_id: transfer_id.into(),
+        target_device_id: target_device_id.into(),
+        source_device_id: source_device_id.into(),
+        file_name: file_name.into(),
+        is_file,
+        ..Default::default()
+    };
+    if is_file {
+        chunks::upload(task, &client, source, &mut meta)?;
     } else {
-        None
-    };
-    let env = RelayPayloadEnvelope {
-        vitral_relay: 1,
-        is_file,
-        file_name: file_name.to_string(),
-        content,
-        payload_b64,
-    };
-    let plaintext = serde_json::to_vec(&env)
-        .map_err(|e| VitralError::Internal(format!("relay envelope encode failed: {e}")))?;
-    let enc_bytes = encrypt_envelope_v2(&plaintext, cfg.sync_key.as_deref(), "relay_payload", transfer_id)?;
-    let enc_sha256 = sha256_hex(&enc_bytes);
-
-    let meta = RelayMeta {
-        transfer_id: transfer_id.to_string(),
-        sha256: enc_sha256.clone(),
-        created_at_utc: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
-        target_device_id: target_device_id.to_string(),
-        source_device_id: source_device_id.to_string(),
-        is_file,
-        file_name: file_name.to_string(),
-        size: enc_bytes.len(),
-    };
-    let meta_bytes = serde_json::to_vec(&meta)
-        .map_err(|e| VitralError::Internal(format!("relay meta encode failed: {e}")))?;
-    let meta_bytes = encrypt_envelope_v2(&meta_bytes, cfg.sync_key.as_deref(), "relay_meta", transfer_id)?;
-
-    client.write_bytes(&format!("relay/{transfer_id}.enc"), &enc_bytes)?;
-    client.write_bytes(&format!("relay/{transfer_id}.meta.json"), &meta_bytes)?;
-
+        let Source::Bytes(bytes) = source else {
+            return Err(VitralError::InvalidArgument("expected a text message".into()));
+        };
+        task.begin("webdav", bytes.len() as u64, 0);
+        let text = std::str::from_utf8(bytes).ok();
+        let env = RelayPayloadEnvelope {
+            vitral_relay: 1, is_file, file_name: file_name.into(),
+            content: text.map(str::to_owned),
+            payload_b64: text.is_none().then(|| base64_encode(bytes)),
+        };
+        let plaintext = serde_json::to_vec(&env)
+            .map_err(|e| VitralError::Internal(format!("relay envelope encode failed: {e}")))?;
+        let enc = encrypt_envelope_v2(&plaintext, cfg.sync_key.as_deref(), "relay_payload", transfer_id)?;
+        if enc.len() > RELAY_CHUNK_SIZE * 2 {
+            return Err(VitralError::InvalidArgument("relay message too large".into()));
+        }
+        meta.sha256 = sha256_hex(&enc);
+        meta.size = enc.len() as u64;
+        client.write_bytes(&format!("relay/{transfer_id}.enc"), &enc)?;
+        publish_meta(&client, &mut meta)?;
+        task.advance(bytes.len() as u64, 0);
+    }
     Ok(RelaySendResult {
-        transfer_id: transfer_id.to_string(),
-        device_id: target_device_id.to_string(),
-        transport: "koofr_webdav_relay".to_string(),
-        sha256: enc_sha256,
+        transfer_id: transfer_id.into(),
+        device_id: target_device_id.into(),
+        transport: "koofr_webdav_relay".into(),
+        sha256: meta.sha256,
         status: "delivered".into(),
         transfer_status: crate::TransferStatus::Delivered,
         error: None,
     })
+}
+
+// A legacy 64 MiB binary file expands to ~85 MiB before encryption.
+const LEGACY_BODY_LIMIT: usize = 96 * 1024 * 1024;
+const META_LIMIT: usize = 64 * 1024;
+
+fn publish_meta(client: &KoofrDavClient, meta: &mut RelayMeta) -> Result<(), VitralError> {
+    let transfer_id = &meta.transfer_id;
+    meta.created_at_utc = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    let meta_bytes = serde_json::to_vec(meta)
+        .map_err(|e| VitralError::Internal(format!("relay meta encode failed: {e}")))?;
+    let meta_bytes = encrypt_envelope_v2(&meta_bytes, client.sync_key.as_deref(), "relay_meta", transfer_id)?;
+    if meta_bytes.len() > META_LIMIT {
+        return Err(VitralError::InvalidArgument("relay metadata too large".into()));
+    }
+    client.write_bytes(&format!("relay/{transfer_id}.meta.json"), &meta_bytes)
 }
 
 fn decode_relay_meta(
@@ -1400,10 +1446,19 @@ fn decode_relay_meta(
     if meta.transfer_id.is_empty() && !bytes.starts_with(V2_MAGIC) {
         meta.transfer_id = id.to_owned();
     }
-    if meta.transfer_id != id {
+    Ok(meta)
+}
+
+fn validate_relay_meta(meta: &RelayMeta, path: &str, authenticated: bool) -> Result<(), VitralError> {
+    if path != format!("relay/{}.meta.json", meta.transfer_id) {
         return Err(VitralError::Integrity("relay metadata ID mismatch".into()));
     }
-    Ok(meta)
+    match meta.format_version {
+        0 if meta.size <= LEGACY_BODY_LIMIT as u64 => {}
+        2 if authenticated => chunks::validate(meta)?,
+        _ => return Err(VitralError::Integrity("invalid relay version or size".into())),
+    }
+    Ok(())
 }
 
 fn decode_relay_item(
@@ -1417,7 +1472,7 @@ fn decode_relay_item(
         return Err(VitralError::Integrity(format!("relay meta missing sha256 for {id}")));
     }
     if !sha256_hex(encrypted).eq_ignore_ascii_case(meta.sha256.trim())
-        || (meta.size != 0 && meta.size != encrypted.len())
+        || (meta.size != 0 && meta.size != encrypted.len() as u64)
     {
         return Err(VitralError::Integrity(format!("relay SHA-256 mismatch for {id}")));
     }
@@ -1453,15 +1508,17 @@ fn decode_relay_item(
 }
 
 pub(crate) fn poll_relay(
-    guard: &OfflineGuard,
+    task: &Transfer,
     cfg: Option<&DavConfig>,
     local_device_id: &str,
     staging_dir: Option<&std::path::Path>,
     inbox: Option<&parking_lot::Mutex<crate::relay::RelayInbox>>,
 ) -> Result<(Vec<StagedRelayFile>, usize), VitralError> {
-    guard.require_online("koofr_relay_poll")?;
+    let guard = &task.guard;
+    task.check()?;
     let Some(cfg) = cfg else { return Ok((Vec::new(), 0)) };
     let client = KoofrDavClient::connect(guard, cfg)?;
+    task.begin("webdav", 0, 0);
     let mut paths: Vec<_> = client.list_dir("relay/")?.into_iter()
         .filter(|entry| !entry.metadata().is_dir())
         .map(|entry| entry.path().trim_start_matches('/').to_owned())
@@ -1473,36 +1530,65 @@ pub(crate) fn poll_relay(
     let mut deleted = 0;
     let mut first_error = None;
     for path in paths {
+        let mut downloading = None;
         let result = (|| {
-            let Some(bytes) = client.read_bytes_opt(&path)? else { return Ok(()) };
+            let Some(bytes) = client.read_bytes_opt_bounded(&path, META_LIMIT)? else { return Ok(()) };
             let meta = decode_relay_meta(&bytes, &path, key)?;
             if !meta.target_device_id.is_empty() && meta.target_device_id != local_device_id {
                 return Ok(());
             }
+            validate_relay_meta(&meta, &path, bytes.starts_with(V2_MAGIC))?;
             let enc_path = format!("relay/{}.enc", meta.transfer_id);
             let known = inbox.is_some_and(|state|
                 state.lock().received_webdav(&meta.transfer_id, &meta.sha256));
             let mut notify = None;
             if !known {
-                let Some(enc) = client.read_bytes_opt(&enc_path)? else { return Ok(()) };
-                let item = decode_relay_item(&enc, &meta, key, bytes.starts_with(V2_MAGIC))?;
-                let dir = staging_dir.ok_or_else(|| VitralError::InvalidArgument("暂存收件需要 data_dir".into()))?;
-                let name = item.file_name.as_deref().unwrap_or(if item.is_file { "payload.bin" } else { "note.txt" });
-                let delivery = crate::relay::Delivery {
-                    protocol_id: &item.transfer_id, file_name: name, is_file: item.is_file,
-                    data: &item.raw_bytes, sha256: &sha256_hex(&item.raw_bytes),
-                    sender: &meta.source_device_id, webdav_sha256: Some(&meta.sha256),
+                let identity = (meta.transfer_id.clone(), meta.sha256.clone());
+                if task.background_poll && inbox.is_some_and(|state|
+                    state.lock().deferred_auto_downloads.contains(&identity)) {
+                    return Ok(());
+                }
+                task.check()?;
+                downloading = Some(identity);
+                task.receiving(&meta.source_device_id, &meta.file_name);
+                let temp = if meta.format_version == 2 {
+                    chunks::download(task, &client, &meta, staging_dir)?
+                } else {
+                    let Some(enc) = client.read_bytes_opt_bounded(&enc_path, LEGACY_BODY_LIMIT)? else { return Ok(()) };
+                    let item = decode_relay_item(&enc, &meta, key, bytes.starts_with(V2_MAGIC))?;
+                    let dir = staging_dir.ok_or_else(|| VitralError::InvalidArgument("暂存收件需要 data_dir".into()))?;
+                    let name = item.file_name.as_deref().unwrap_or(if item.is_file { "payload.bin" } else { "note.txt" });
+                    let delivery = crate::relay::Delivery {
+                        protocol_id: &item.transfer_id, file_name: name, is_file: item.is_file,
+                        sha256: &sha256_hex(&item.raw_bytes),
+                        sender: &meta.source_device_id, webdav_sha256: Some(&meta.sha256),
+                    };
+                    let size = item.raw_bytes.len() as u64;
+                    task.begin("webdav", size, 0);
+                    let temp = RelayTemp::from_bytes(&dir.join("relay-staged"), &item.raw_bytes, delivery, || task.check())?;
+                    task.advance(size, 0);
+                    temp
                 };
+                let dir = staging_dir.ok_or(VitralError::NotInitialized)?;
                 let mut inbox = inbox.ok_or(VitralError::NotInitialized)?.lock();
-                if let Some(file) = inbox.receive(dir, delivery)? {
+                task.check()?;
+                if let Some(file) = inbox.receive_staged_temp(dir, temp)? {
+                    task.received();
                     received.push(file);
                     notify = Some(inbox.events.clone());
                 }
+                downloading = None;
             }
-            let cleanup = client.delete_file(&enc_path).and_then(|()| {
-                deleted += 1;
+            let cleanup = (|| {
+                if meta.format_version == 2 {
+                    chunks::remove_received(&client, &meta)?;
+                    deleted += meta.chunk_count as usize;
+                } else {
+                    client.delete_file(&enc_path)?;
+                    deleted += 1;
+                }
                 client.delete_file(&path)
-            });
+            })();
             // A failed cleanup still leaves a durable, usable receipt. Only the
             // first delivery wakes the host, after the DELETE attempt.
             if let Some(events) = notify { events.notify(); }
@@ -1514,9 +1600,13 @@ pub(crate) fn poll_relay(
             Ok(())
         })();
         if let Err(error) = result {
-            let offline = matches!(error, VitralError::PureOfflineViolation(_));
+            if task.is_user_cancelled() && !matches!(error, VitralError::PureOfflineViolation(_)) {
+                if let (Some(inbox), Some(identity)) = (inbox, downloading) {
+                    inbox.lock().defer_download(identity);
+                }
+            }
+            task.check()?;
             first_error.get_or_insert(error);
-            if offline { break; }
         }
     }
     if received.is_empty() {
@@ -1537,7 +1627,7 @@ pub fn poll_koofr_relay_staged(
     guard.require_online("koofr_relay_poll")?;
     let files = crate::VitralCore::load_staged_files(staging_dir)?;
     let inbox = parking_lot::Mutex::new(crate::relay::RelayInbox::load(staging_dir, files)?);
-    poll_relay(guard, cfg, local_device_id, Some(staging_dir), Some(&inbox)).map(|(files, _)| files)
+    poll_relay(&Transfer::new(guard), cfg, local_device_id, Some(staging_dir), Some(&inbox)).map(|(files, _)| files)
 }
 
 pub fn poll_koofr_relay_with_config(
@@ -1546,7 +1636,7 @@ pub fn poll_koofr_relay_with_config(
     local_device_id: &str,
 ) -> Result<RelayPollResult, VitralError> {
     // This legacy Rust entry has no staging directory. Never acknowledge a transfer here.
-    poll_relay(guard, cfg, local_device_id, None, None)?;
+    poll_relay(&Transfer::new(guard), cfg, local_device_id, None, None)?;
     Ok(RelayPollResult { received: vec![], received_items: vec![], deleted_count: 0 })
 }
 
@@ -1565,31 +1655,56 @@ pub fn cleanup_koofr_orphans_with_config(
     let mut groups = HashMap::<String, HashMap<String, Option<SystemTime>>>::new();
     for entry in entries {
         let path = entry.path().trim_start_matches('/');
-        if entry.metadata().is_dir() { continue; }
-        let Some(stem) = path.strip_suffix(".meta.json").or_else(|| path.strip_suffix(".enc"))
-        else { continue };
+        let stem = if entry.metadata().is_dir() {
+            path.trim_end_matches('/')
+        } else if let Some(stem) = path.strip_suffix(".meta.json").or_else(|| path.strip_suffix(".enc")) {
+            stem
+        } else { continue };
+        let Some(id) = stem.strip_prefix("relay/") else { continue };
+        if validate_safe_id("transfer_id", id).is_err() { continue; }
         let mut modified = match entry.metadata().last_modified() {
             Some(time) => Some(SystemTime::from(time)),
             None => client.try_stat_mtime(path)?,
         };
         if modified.is_none() && path.ends_with(".meta.json") {
-            modified = client.read_bytes_opt(path)?
-                .and_then(|bytes| decode_relay_meta(&bytes, path, client.sync_key.as_deref()).ok())
+            modified = client.read_bytes_opt_bounded(path, META_LIMIT)?
+                .and_then(|bytes| {
+                    let meta = decode_relay_meta(&bytes, path, client.sync_key.as_deref()).ok()?;
+                    validate_relay_meta(&meta, path, bytes.starts_with(V2_MAGIC)).ok()?;
+                    Some(meta)
+                })
                 .and_then(|meta| DateTime::parse_from_rfc3339(&meta.created_at_utc).ok())
                 .map(SystemTime::from);
         }
         groups.entry(stem.into()).or_default().insert(path.into(), modified);
     }
     let mut purged_count = 0;
-    for paths in groups.into_values() {
-        let lifetime = Duration::from_secs(if paths.len() == 2 { 604_800 } else { 86_400 });
-        if paths.values().all(|time| time.and_then(|t| now.duration_since(t).ok())
-            .is_some_and(|age| age > lifetime))
-        {
-            for path in paths.keys() {
-                client.delete_file(path)?;
-                purged_count += 1;
-            }
+    for (stem, paths) in groups {
+        let manifest = format!("{stem}.meta.json");
+        let folder = format!("{stem}/");
+        let paired = paths.contains_key(&manifest) && paths.len() >= 2;
+        let lifetime = Duration::from_secs(if paired { 604_800 } else { 86_400 });
+        let expired = |time: &Option<SystemTime>| time.and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > lifetime);
+        if !paths.values().all(expired) { continue; }
+        if paths.contains_key(&folder) {
+            let children = client.list_dir(&folder)?;
+            let chunks: Vec<_> = children.iter()
+                .filter(|e| e.path().trim_start_matches('/') != folder).collect();
+            // A stale collection mtime alone does not prove an upload has stopped.
+            if !chunks.iter().all(|e| {
+                let name = e.path().trim_start_matches('/').strip_prefix(&folder)
+                    .and_then(|p| p.strip_suffix(".enc"));
+                !e.metadata().is_dir()
+                    && name.is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_digit()))
+                    && expired(&e.metadata().last_modified().map(SystemTime::from))
+            }) { continue; }
+            chunks::remove(&client, &folder, chunks.iter().map(|chunk| chunk.path().to_owned()))?;
+            purged_count += chunks.len() + 1;
+        }
+        for path in paths.keys().filter(|p| **p != manifest && **p != folder).chain(paths.keys().filter(|p| **p == manifest)) {
+            client.delete_file(path)?;
+            purged_count += 1;
         }
     }
     Ok(CleanupResult { purged_count })
@@ -2265,7 +2380,11 @@ mod relay_tests {
                         }
                         "DELETE" => {
                             before_delete(&path);
-                            files.remove(&path);
+                            if path.ends_with('/') {
+                                files.retain(|name, _| !name.starts_with(&path));
+                            } else {
+                                files.remove(&path);
+                            }
                             (204,vec![])
                         }
                         "MKCOL" => (201, vec![]),
@@ -2346,7 +2465,7 @@ mod relay_tests {
         let dir = std::env::temp_dir().join(format!("vitral-staged-{}-{}",std::process::id(),crate::ret::RetentionEngine::now_epoch_ms()));
         let payload = b"\x00\xffbinary";
         with_dav(|path| {
-            assert!(path.starts_with("relay/b-ok."));
+            assert!(matches!(path, "relay/b-ok/000000.enc" | "relay/b-ok/" | "relay/b-ok.meta.json"));
             let files = fs::read_dir(dir.join("relay-staged")).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
             assert_eq!(files.len(),1);
             let landed = files[0].path();
@@ -2369,7 +2488,7 @@ mod relay_tests {
             fs::remove_file(&dir).unwrap();
             for id in ["a-bad","c-bad"] {
                 upload_koofr_relay(&guard,cfg,"sender","pc",id,"bad.bin",true,payload).unwrap();
-                objects.lock().get_mut(&format!("relay/{id}.enc")).unwrap()[24] ^= 1;
+                objects.lock().get_mut(&format!("relay/{id}/000000.enc")).unwrap()[24] ^= 1;
             }
             let items = poll_koofr_relay_staged(&guard, Some(cfg), "pc", &dir).unwrap();
             assert_eq!(items.len(),1);
@@ -2381,9 +2500,30 @@ mod relay_tests {
             assert_eq!(items[0].size_bytes,payload.len() as u64);
             assert_eq!(fs::read(&items[0].local_path).unwrap(),payload);
             assert_eq!(objects.lock().len(),4);
-            assert!(matches!(poll_koofr_relay_with_config(&guard, Some(cfg), "pc"),Err(VitralError::Integrity(_))));
+            assert!(matches!(poll_koofr_relay_staged(&guard, Some(cfg), "pc", &dir), Err(VitralError::Integrity(_))));
             fs::remove_dir_all(&dir).unwrap();
         });
+    }
+
+    #[test]
+    fn relay_filters_foreign_versions_and_oversize_before_validation() {
+        let guard = OfflineGuard::new(false);
+        with_dav(|_| panic!("no deletes"), |cfg, objects| {
+            for (version, size) in [(0, 96 * 1024 * 1024 + 1), (3, 0), (2, 0)] {
+                let meta = serde_json::json!({
+                    "transfer_id":"foreign", "target_device_id":"other",
+                    "format_version":version, "size":size
+                });
+                objects.lock().insert("relay/foreign.meta.json".into(), serde_json::to_vec(&meta).unwrap());
+                poll_koofr_relay_with_config(&guard, Some(cfg), "pc").unwrap();
+                assert!(matches!(poll_koofr_relay_with_config(&guard, Some(cfg), "other"),
+                    Err(VitralError::Integrity(_))));
+            }
+        });
+        let mut meta = RelayMeta { transfer_id: "old".into(), size: 96 * 1024 * 1024, ..Default::default() };
+        validate_relay_meta(&meta, "relay/old.meta.json", false).unwrap();
+        meta.size += 1;
+        assert!(validate_relay_meta(&meta, "relay/old.meta.json", false).is_err());
     }
 
     #[test]

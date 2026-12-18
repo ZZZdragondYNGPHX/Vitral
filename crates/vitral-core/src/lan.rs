@@ -1,11 +1,15 @@
 mod http;
+mod upload;
+
+use crate::relay::{Source, Transfer};
+use crate::sync::MAX_RELAY_FILE_BYTES;
 
 use crate::clip::{ClipboardEntry, ClipboardKind};
 use crate::clip_media::{is_valid_sha256, MAX_CLIPBOARD_IMAGE_BYTES};
 #[cfg(feature = "experimental-extensions")]
 use crate::continuum::{ContinuumManager, ContinuumPayload, DraftHandoff, PairedDeviceGrant, FRAME_LIMIT};
 use crate::dav::{
-    network_runtime, read_http_metadata, run_on_blocking_network_thread, upload_koofr_relay,
+    network_runtime, read_http_metadata, run_on_blocking_network_thread, upload_relay,
     DavConfig,
 };
 use crate::error::VitralError;
@@ -185,12 +189,12 @@ struct PrepareUploadRequest {
     files: HashMap<String, PrepareFileMeta>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PrepareFileMeta {
     #[serde(default)]
     file_name: String,
-    size: usize,
+    size: u64,
     #[serde(default)]
     sha256: Option<String>,
     #[serde(default)]
@@ -211,7 +215,8 @@ struct ServerSession {
     files: HashMap<String, PrepareFileMeta>,
     tokens: HashMap<String, String>,
     uploaded: HashSet<String>,
-    cancelled: bool,
+    uploading: HashSet<String>,
+    cancelled: Arc<AtomicBool>,
     last_active: Instant,
 }
 
@@ -221,7 +226,6 @@ struct StagedInbox {
     required: bool,
     inbox: Option<Arc<Mutex<crate::relay::RelayInbox>>>,
     dir: Option<std::path::PathBuf>,
-    files: Vec<StagedRelayFile>,
 }
 
 #[derive(Default)]
@@ -353,11 +357,16 @@ impl LocalSendReceiverHandle {
 
     /// Opt in to durable delivery before the LocalSend upload is acknowledged.
     pub fn stage_incoming_files(&self, dir: &Path) {
-        self.staged.lock().dir = Some(dir.to_owned());
+        let mut staged = self.staged.lock();
+        if staged.dir.as_deref() != Some(dir) {
+            staged.dir = Some(dir.to_owned());
+            staged.inbox = None;
+        }
     }
 
     pub fn take_staged_files(&self) -> Vec<StagedRelayFile> {
-        std::mem::take(&mut self.staged.lock().files)
+        let inbox = self.staged.lock().inbox.clone();
+        inbox.map(|inbox| std::mem::take(&mut inbox.lock().pending_lan)).unwrap_or_default()
     }
 
     pub fn base_url(&self) -> String {
@@ -660,8 +669,8 @@ impl ReceiverState<'_> {
                 }
                 let mut sessions = self.sessions.lock();
                 sessions.retain(|_, s| {
-                    !s.cancelled && s.uploaded.len() != s.files.len()
-                        && s.last_active.elapsed() < self.session_ttl
+                    !s.uploading.is_empty() || (!s.cancelled.load(Ordering::Acquire)
+                        && s.uploaded.len() != s.files.len() && s.last_active.elapsed() < self.session_ttl)
                 });
                 if sessions.len() >= 256 {
                     let _ = req.empty(503);
@@ -688,7 +697,8 @@ impl ReceiverState<'_> {
                         files: parsed.files,
                         tokens,
                         uploaded: HashSet::new(),
-                        cancelled: false,
+                        uploading: HashSet::new(),
+                        cancelled: Arc::default(),
                         last_active: Instant::now(),
                     },
                 );
@@ -696,137 +706,13 @@ impl ReceiverState<'_> {
                 let _ = req.json(200, &json);
             }
             ("POST", "upload") => {
-                let body = match req.body(MAX_LOCALSEND_UPLOAD_BODY_BYTES) {
-                    Ok(b) => b,
-                    Err(code) => {
-                        let msg = if code == 413 { "Payload Too Large" } else { "Bad Request" };
-                        let _ = req.text(code, msg);
-                        return;
-                    }
-                };
-                let sid = query.get("sessionId").map(String::as_str).unwrap_or("");
-                let fid = query.get("fileId").map(String::as_str).unwrap_or("");
-                let tok = query.get("token").map(String::as_str).unwrap_or("");
-                if sid.is_empty() || fid.is_empty() || tok.is_empty() {
-                    let _ = req.json(400, r#"{"message":"Missing params"}"#);
-                    return;
-                }
-                let mut sess_map = self.sessions.lock();
-                if sess_map.get(sid).is_some_and(|s| s.last_active.elapsed() >= self.session_ttl) {
-                    sess_map.remove(sid);
-                    let _ = req.json(403, r#"{"message":"Expired session"}"#);
-                    return;
-                }
-                let Some(sess) = sess_map.get_mut(sid) else {
-                    let _ = req.json(403, r#"{"message":"Invalid session"}"#);
-                    return;
-                };
-                if sess.cancelled || sess.tokens.get(fid).map(String::as_str) != Some(tok) {
-                    let _ = req.json(403, r#"{"message":"Invalid token"}"#);
-                    return;
-                }
-                if sess.uploaded.contains(fid) {
-                    let _ = req.json(409, r#"{"message":"Already uploaded"}"#);
-                    return;
-                }
-                let Some(meta) = sess.files.get(fid) else {
-                    let _ = req.json(400, r#"{"message":"Unknown fileId"}"#);
-                    return;
-                };
-                if body.len() != meta.size {
-                    let _ = req.json(400, r#"{"message":"Size mismatch"}"#);
-                    return;
-                }
-                use sha2::{Digest, Sha256};
-                let mut hash = Sha256::new();
-                for chunk in body.chunks(64 * 1024) {
-                    if req.stopped() {
-                        return;
-                    }
-                    hash.update(chunk);
-                }
-                let actual_sha = format!("{:x}", hash.finalize());
-                if let Some(ref exp_sha) = meta.sha256 {
-                    if !exp_sha.trim().is_empty()
-                        && actual_sha != exp_sha.trim().to_ascii_lowercase()
-                    {
-                        let _ = req.json(422, r#"{"message":"SHA-256 mismatch"}"#);
-                        return;
-                    }
-                }
-                sess.uploaded.insert(fid.to_string());
-                let file_name = if meta.file_name.is_empty() {
-                    fid.to_string()
-                } else {
-                    meta.file_name.clone()
-                };
-                let (dir, inbox, required) = {
-                    let staged = self.staged.lock();
-                    (staged.dir.clone(), staged.inbox.clone(), staged.required)
-                };
-                if let Some(dir) = dir {
-                    let sender = sess.sender.clone();
-                    let protocol_id = meta.transfer_id.clone().unwrap_or_else(|| format!("{sid}-{fid}"));
-                    let is_file = meta.is_file.unwrap_or(true);
-                    sess.last_active = Instant::now();
-                    drop(sess_map);
-                    let delivery = crate::relay::Delivery {
-                        protocol_id: &protocol_id, file_name: &file_name, is_file,
-                        data: &body, sha256: &actual_sha, sender: &sender, webdav_sha256: None,
-                    };
-                    let result = if let Some(inbox) = inbox {
-                        let mut inbox = inbox.lock();
-                        inbox.receive(&dir, delivery).map(|file| {
-                            if file.is_some() { inbox.events.notify(); }
-                        })
-                    } else {
-                        let mut staged = self.staged.lock();
-                        if staged.files.len() >= 128 {
-                            Err(VitralError::Io("LAN inbox full".into()))
-                        } else {
-                            StagedRelayFile::stage(&dir, &delivery, |_| Ok(()))
-                                .map(|item| {
-                                    staged.files.push(item);
-                                    if let Some(events) = &staged.events { events.notify(); }
-                                })
-                        }
-                    };
-                    if let Err(error) = result {
-                        eprintln!("Vitral: LAN inbox: {error}");
-                        if let Some(sess) = self.sessions.lock().get_mut(sid) { sess.uploaded.remove(fid); }
-                        let _ = req.empty(507);
-                        return;
-                    }
-                    let _ = req.empty(200);
-                    return;
-                }
-                if required {
-                    sess.uploaded.remove(fid);
-                    let _ = req.empty(507);
-                    return;
-                }
-                let mut inbox = self.received.lock();
-                if inbox.len() >= 128 || inbox.iter().map(|item| item.size).sum::<usize>()
-                    .saturating_add(body.len()) > MAX_LOCALSEND_UPLOAD_BODY_BYTES {
-                    sess.uploaded.remove(fid);
-                    let _ = req.empty(507);
-                    return;
-                }
-                inbox.push(ReceivedLocalSendTransfer {
-                    session_id: sid.to_string(),
-                    file_id: fid.to_string(),
-                    file_name,
-                    size: body.len(),
-                    sha256_actual: actual_sha,
-                    data: body,
-                });
-                sess.last_active = Instant::now();
-                let _ = req.empty(200);
+                let code = self.receive_upload(&mut req, &query).err().unwrap_or(200);
+                let _ = req.empty(code);
             }
             ("POST", "cancel") => {
                 let sid = query.get("sessionId").map(String::as_str).unwrap_or("");
                 if let Some(sess) = self.sessions.lock().get_mut(sid) {
-                    sess.cancelled = true;
+                    sess.cancelled.store(true, Ordering::Release);
                 }
                 let _ = req.empty(200);
             }
@@ -1239,18 +1125,19 @@ impl LocalSendTransport {
         file_name: &str,
         payload_bytes: &[u8],
     ) -> Result<(String, String), VitralError> {
-        Self::send_v2_delivery(guard, base_url, sender_id, sender_name, file_name, payload_bytes, None)
+        Self::send_v2_delivery(&Transfer::new(guard), base_url, sender_id, sender_name, file_name, Source::Bytes(payload_bytes), None)
     }
 
     fn send_v2_delivery(
-        guard: &OfflineGuard,
+        task: &Transfer,
         base_url: &str,
         sender_id: &str,
         sender_name: &str,
         file_name: &str,
-        payload_bytes: &[u8],
+        source: Source<'_>,
         delivery: Option<(&str, bool)>,
     ) -> Result<(String, String), VitralError> {
+        let guard = &task.guard;
         guard.require_online("localsend_v2_send")?;
         let clean_base = base_url.trim().trim_end_matches('/');
         if clean_base.is_empty() {
@@ -1271,9 +1158,13 @@ impl LocalSendTransport {
                 "invalid LocalSend base URL: {clean_base}"
             )));
         }
-        let sha256_hex_val = sha256_hex(payload_bytes);
+        let size = source.size()?;
+        task.begin("lan", size, 0);
+        let (actual, sha256_hex_val) = crate::relay::hash_reader(source.open()?, || task.check())?;
+        if actual != size {
+            return Err(VitralError::Integrity("relay file changed during hashing".into()));
+        }
         let file_id = "f1";
-        let size = payload_bytes.len();
         let mut prep_body = serde_json::json!({
             "info": {
                 "alias": sender_name,
@@ -1331,14 +1222,7 @@ impl LocalSendTransport {
             "{clean_base}/api/localsend/v2/upload?sessionId={}&fileId={file_id}&token={token}",
             prep_parsed.session_id
         );
-        let upload = client
-            .post(upload_url)
-            .header("Content-Type", "application/octet-stream")
-            .body(payload_bytes.to_vec());
-        let uploaded = run_localsend_http(guard, "localsend_v2_upload", async {
-            send_localsend_request(upload).await?;
-            Ok(())
-        });
+        let uploaded = upload::send_body(task, upload_url, source, size);
         // Before upload a failed prepare can fall back immediately. After upload
         // a lost acknowledgement is ambiguous, even if cancellation succeeds.
         if let Err(err) = uploaded {
@@ -1347,7 +1231,7 @@ impl LocalSendTransport {
                     "{clean_base}/api/localsend/v2/cancel?sessionId={}",
                     prep_parsed.session_id
                 );
-                let _ = run_localsend_http(guard, "localsend_v2_cancel", async {
+                let _ = run_localsend_http(&task.cleanup_guard, "localsend_v2_cancel", async {
                     send_localsend_request(client.post(cancel_url).timeout(Duration::from_secs(2))).await?;
                     Ok(())
                 });
@@ -1389,32 +1273,18 @@ pub fn send_via_relay_with_config(
     local_device_id: &str,
     local_device_name: &str,
 ) -> Result<RelaySendResult, VitralError> {
-    guard.require_online("relay_send")?;
-    if device_id.trim().is_empty() || payload_or_path.is_empty() {
-        return Err(VitralError::InvalidArgument(
-            "device_id and payload_or_path must be non-empty".into(),
-        ));
-    }
+    send_tracked(&Transfer::new(guard), devices, device_id, payload_or_path,
+        is_file_path, dav_cfg, local_device_id, local_device_name)
+}
 
-    let (payload_bytes, file_name) = if is_file_path {
-        let p = Path::new(payload_or_path);
-        let bytes = std::fs::read(p).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                VitralError::NotFound(format!("relay file not found: {payload_or_path}"))
-            } else {
-                VitralError::Io(format!("read relay file {payload_or_path} failed: {e}"))
-            }
-        })?;
-        let fname = p
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("payload.bin")
-            .to_string();
-        (bytes, fname)
-    } else {
-        (payload_or_path.as_bytes().to_vec(), "note.txt".to_string())
-    };
-
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_tracked(
+    task: &Transfer, devices: &mut [RelayDevice], device_id: &str, payload_or_path: &str,
+    is_file_path: bool, dav_cfg: Option<&DavConfig>, local_device_id: &str, local_device_name: &str,
+) -> Result<RelaySendResult, VitralError> {
+    task.check()?;
+    let (source, file_name) = Source::parse(device_id, payload_or_path, is_file_path)?;
+    source.size()?;
     use crate::TransferStatus;
     let transfer_id = random_id("tx")?;
     let target = devices.iter_mut().find(|d| d.device_id == device_id);
@@ -1422,7 +1292,7 @@ pub fn send_via_relay_with_config(
     if let Some(peer) = target.filter(|d| d.effective_tier() == DeviceTier::Lan) {
         if let Some(url) = &peer.localsend_url {
             match LocalSendTransport::send_v2_delivery(
-                guard, url, local_device_id, local_device_name, &file_name, &payload_bytes,
+                task, url, local_device_id, local_device_name, file_name, source,
                 Some((&transfer_id, is_file_path)),
             ) {
                 Ok((_, sha256)) => {
@@ -1438,6 +1308,7 @@ pub fn send_via_relay_with_config(
                 }
                 Err(error @ VitralError::PureOfflineViolation(_)) => return Err(error),
                 Err(error) => {
+                    task.check()?;
                     peer.lan_online = Some(false);
                     peer.wan_online = Some(dav_cfg.is_some());
                     peer.tier = peer.effective_tier();
@@ -1451,9 +1322,9 @@ pub fn send_via_relay_with_config(
     let result = if let Some(result) = result {
         result
     } else if let Some(cfg) = dav_cfg {
-        guard.require_online("relay fallback")?;
-        upload_koofr_relay(
-            guard, cfg, local_device_id, device_id, &transfer_id, &file_name, is_file_path, &payload_bytes,
+        task.check()?;
+        upload_relay(
+            task, cfg, local_device_id, device_id, &transfer_id, file_name, is_file_path, source,
         )?
     } else {
         return Err(VitralError::NotFound(format!(
@@ -2204,7 +2075,8 @@ mod continuum_tests {
         let file=&files[0];
         assert_eq!(file.sender_device,"phone");
         assert_eq!(std::fs::read(&file.local_path).unwrap(),b"hello");
-        std::fs::remove_file(&file.local_path).unwrap();
-        std::fs::remove_dir(&path).unwrap();
+        assert!(path.join("relay-receipts.json").is_file());
+        assert!(path.join("relay-staged.json").is_file());
+        std::fs::remove_dir_all(&path).unwrap();
     }
 }

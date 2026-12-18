@@ -16,11 +16,17 @@ struct Connection<'a> {
     guard: &'a OfflineGuard,
     idle_timeout: Duration,
     header_deadline: Option<Instant>,
+    cancelled: Option<std::sync::Arc<AtomicBool>>,
 }
 
 impl Connection<'_> {
     fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Acquire) || self.guard.is_pure_offline()
+        self.stop.load(Ordering::Acquire)
+            || self.guard.is_pure_offline()
+            || self
+                .cancelled
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
     fn send(&mut self, mut bytes: &[u8]) -> io::Result<()> {
@@ -81,7 +87,7 @@ pub(super) struct Request<'a> {
     pub method: String,
     pub url: String,
     reader: BufReader<Connection<'a>>,
-    length: Option<usize>,
+    pub(super) length: Option<u64>,
     chunked: bool,
     expect_continue: bool,
 }
@@ -112,6 +118,7 @@ impl<'a> Request<'a> {
             guard,
             idle_timeout,
             header_deadline: Some(header_deadline),
+            cancelled: None,
         });
         let start = line(&mut reader, MAX_HEADER_BYTES)?;
         let mut fields = start.split(' ');
@@ -163,7 +170,24 @@ impl<'a> Request<'a> {
         })
     }
 
+    pub fn watch_session(&mut self, cancelled: std::sync::Arc<AtomicBool>) {
+        self.reader.get_mut().cancelled = Some(cancelled);
+    }
+
     pub fn body(&mut self, limit: usize) -> Result<Vec<u8>, u16> {
+        let mut body = Vec::new();
+        self.stream(limit as u64, |part| {
+            body.extend_from_slice(part);
+            Ok(())
+        })?;
+        Ok(body)
+    }
+
+    pub fn stream(
+        &mut self,
+        limit: u64,
+        mut consume: impl FnMut(&[u8]) -> Result<(), u16>,
+    ) -> Result<u64, u16> {
         if self.length.is_some_and(|n| n > limit) {
             return Err(413);
         }
@@ -173,36 +197,39 @@ impl<'a> Request<'a> {
                 .send(b"HTTP/1.1 100 Continue\r\n\r\n")
                 .map_err(|_| 400u16)?;
         }
-        let mut body = Vec::new();
+        let mut total = 0;
+        let mut buf = [0; 64 * 1024];
         loop {
             let size = if self.chunked {
                 let header = line(&mut self.reader, MAX_HEADER_BYTES).map_err(|_| 400u16)?;
                 let size = header.split(';').next().unwrap_or("");
-                usize::from_str_radix(size, 16).map_err(|_| 400u16)?
+                u64::from_str_radix(size, 16).map_err(|_| 400u16)?
             } else {
                 self.length.unwrap_or(0)
             };
-            if size > limit - body.len() {
+            if size > limit - total {
                 return Err(413);
             }
-            let count = self
-                .reader
-                .by_ref()
-                .take(size as u64)
-                .read_to_end(&mut body)
-                .map_err(|_| 400u16)?;
-            if count != size {
-                return Err(400);
+            let mut left = size;
+            while left > 0 {
+                let len = left.min(buf.len() as u64) as usize;
+                let n = self.reader.read(&mut buf[..len]).map_err(|_| 400u16)?;
+                if n == 0 || self.stopped() {
+                    return Err(400);
+                }
+                consume(&buf[..n])?;
+                total += n as u64;
+                left -= n as u64;
             }
             if !self.chunked {
-                return Ok(body);
+                return Ok(total);
             }
             if size == 0 {
                 let mut remaining = MAX_HEADER_BYTES;
                 loop {
                     let trailer = line(&mut self.reader, remaining).map_err(|_| 400u16)?;
                     if trailer.is_empty() {
-                        return Ok(body);
+                        return Ok(total);
                     }
                     remaining -= trailer.len() + 2;
                 }
@@ -335,6 +362,7 @@ mod tests {
                         guard: guard_ref,
                         idle_timeout: IDLE_TIMEOUT,
                         header_deadline: None,
+                        cancelled: None,
                     });
                     assert!(!reader.fill_buf().unwrap().is_empty());
                     let mut request = Request {

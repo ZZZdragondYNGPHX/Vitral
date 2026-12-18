@@ -46,7 +46,10 @@ test("五大核心能力控制台命令契约均已接入 UI", () => {
   const requiredCommands = [
     "sandbox-eval",
     "clipboard-entities",
-    "relay-poll-staged",
+    "relay-send-start",
+    "relay-poll-start",
+    "relay-transfer-status",
+    "relay-transfer-cancel",
     "relay-list-staged",
     "relay-discard-staged",
     "memory-state",
@@ -77,6 +80,10 @@ test("五大核心能力控制台命令契约均已接入 UI", () => {
   }
   assert.match(uiSrc, /save_staged_relay_file/);
   assert.doesNotMatch(uiSrc, /destPath\s*:/, "save_staged_relay_file 调用不得传 destPath");
+  assert.match(indexHtml, /data-action="relay-poll-start"/);
+  assert.match(indexHtml, /id="relay-transfers-wrap"/);
+  assert.match(indexHtml, /id="relay-transfers"/);
+  assert.match(indexHtml, /支持最高 8 GiB 流式传输，同网局域网直连，跨网分片加密经云端投递。/);
   assert.doesNotMatch(uiSrc, /api\("continuum-cancel"\)/, "continuum-cancel 必须显式传递 session_id");
   assert.match(recorderSrc, /get_recording_rms/);
   assert.match(recorderSrc, /cancel_recording/);
@@ -423,5 +430,379 @@ test("Continuum 控制台渲染 active_sessions、精准取消 session_id 且票
   assert.deepEqual(JSON.parse(JSON.stringify(cancelCall)), {
     command: "continuum-cancel",
     payload: { session_id: "sess-bbb-222" },
+  });
+});
+
+test("多 GB 异步文件传输进度渲染、500ms 按需轮询、终态单次通知与取消链路正确", async () => {
+  const formatBytesSlice = uiSrc.slice(
+    uiSrc.indexOf("function formatBytes("),
+    uiSrc.indexOf("function formatTime("),
+  );
+  const transferSlice = uiSrc.slice(
+    uiSrc.indexOf("// ================= RELAY TRANSFERS ================="),
+    uiSrc.indexOf("// ================= LEXICON IMPORT ================="),
+  );
+
+  function makeEl(tag = "div", id = "") {
+    const attrs = new Map();
+    return {
+      tag,
+      id,
+      type: "",
+      textContent: "",
+      title: "",
+      hidden: false,
+      disabled: false,
+      className: "",
+      dataset: {},
+      style: {},
+      children: [],
+      append(...nodes) { this.children.push(...nodes); },
+      replaceChildren(...nodes) { this.children = [...nodes]; },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k); },
+      contains() { return false; },
+      focus() { this.focused = true; },
+    };
+  }
+
+  function findAll(root, pred, out = []) {
+    if (!root) return out;
+    if (pred(root)) out.push(root);
+    for (const ch of root.children || []) findAll(ch, pred, out);
+    return out;
+  }
+
+  const dom = {
+    "#relay-transfers-wrap": makeEl("div", "relay-transfers-wrap"),
+    "#relay-transfers": makeEl("ul", "relay-transfers"),
+    "#relay-transfers-count": makeEl("span", "relay-transfers-count"),
+  };
+  dom["#relay-transfers-wrap"].hidden = true;
+
+  const notices = [];
+  const apiCalls = [];
+  let stagedRefreshCount = 0;
+  let scheduledTimers = [];
+  let nextTimerId = 1;
+  let currentTasks = [];
+
+  const ctx = vm.createContext({
+    document: {
+      activeElement: null,
+      createElement: tag => makeEl(tag),
+    },
+    $: s => dom[s] || null,
+    invoke: async () => ({}),
+    setTimeout: (fn, ms) => {
+      const id = nextTimerId++;
+      scheduledTimers.push({ id, fn, ms, cleared: false });
+      return id;
+    },
+    clearTimeout: id => {
+      const t = scheduledTimers.find(item => item.id === id);
+      if (t) t.cleared = true;
+    },
+    setNotice: (text, tone) => notices.push({ text, tone }),
+    loadStagedRelayFiles: async explicit => {
+      if (explicit) stagedRefreshCount += 1;
+    },
+    api: async (command, payload) => {
+      apiCalls.push({ command, payload });
+      if (command === "relay-transfer-status") {
+        return { tasks: currentTasks };
+      }
+      if (command === "relay-transfer-cancel") {
+        currentTasks = currentTasks.map(t =>
+          t.task_id === payload.task_id ? { ...t, state: "cancelled" } : t
+        );
+        return { cancelled: true };
+      }
+      return {};
+    },
+  });
+
+  vm.runInContext(`${formatBytesSlice}\n${transferSlice}`, ctx);
+
+  // 1. Pre-existing terminal task on first poll should render but NOT fire stale notice or start timer
+  currentTasks = [
+    {
+      task_id: "tr_old",
+      direction: "upload",
+      device_id: "dev-1",
+      file_name: "old.zip",
+      transport: "lan",
+      state: "completed",
+      bytes_done: 1024,
+      bytes_total: 1024,
+      chunks_done: 0,
+      chunks_total: 0,
+      transfer_status: "received",
+      received_count: 0,
+      error: null,
+    },
+  ];
+  await ctx.pollRelayTransfers();
+  assert.equal(dom["#relay-transfers-wrap"].hidden, false);
+  assert.equal(notices.length, 0, "初始化读到的历史终态任务不应重复弹窗");
+  assert.equal(scheduledTimers.filter(t => !t.cleared).length, 0, "无运行中任务时不得启动轮询定时器");
+
+  // 2. Active 2 GiB WebDAV upload + indeterminate download poll
+  currentTasks = [
+    {
+      task_id: "tr_big",
+      direction: "upload",
+      device_id: "dev-2",
+      file_name: "archive.tar.zst",
+      transport: "webdav",
+      state: "running",
+      bytes_done: 128 * 1024 * 1024,
+      bytes_total: 2 * 1024 * 1024 * 1024,
+      chunks_done: 16,
+      chunks_total: 256,
+      transfer_status: null,
+      received_count: 0,
+      error: null,
+    },
+    {
+      task_id: "tr_dl",
+      direction: "download",
+      device_id: "",
+      file_name: "",
+      transport: "",
+      state: "running",
+      bytes_done: 0,
+      bytes_total: 0,
+      chunks_done: 0,
+      chunks_total: 0,
+      transfer_status: null,
+      received_count: 0,
+      error: null,
+    },
+  ];
+  await ctx.pollRelayTransfers();
+  const activeTimers = scheduledTimers.filter(t => !t.cleared);
+  assert.equal(activeTimers.length, 1);
+  assert.equal(activeTimers[0].ms, 500, "运行中任务应按 500ms 轮询");
+
+  const rows = dom["#relay-transfers"].children;
+  assert.equal(rows.length, 2);
+
+  // Verify upload row details
+  const uploadMeta = findAll(rows[0], el => el.className === "relay-transfer-meta")[0];
+  assert.equal(uploadMeta.textContent, "128.0 MiB / 2.00 GiB (6%) · 分片 16/256");
+  const uploadFill = findAll(rows[0], el => el.className.includes("relay-progress-fill"))[0];
+  assert.equal(uploadFill.style.width, "6%");
+  const uploadBadges = findAll(rows[0], el => el.tag === "span" && el.className.split(" ").includes("badge")).map(b => b.textContent);
+  assert.deepEqual(uploadBadges, ["WebDAV 云端", "传输中"]);
+  const uploadCancelBtn = findAll(rows[0], el => el.tag === "button" && el.textContent === "取消")[0];
+  assert.ok(uploadCancelBtn, "running 任务应展示取消按钮");
+
+  // Verify indeterminate download row details
+  const dlFill = findAll(rows[1], el => el.className.includes("relay-progress-fill"))[0];
+  assert.match(dlFill.className, /is-indeterminate/);
+  const dlBadges = findAll(rows[1], el => el.tag === "span" && el.className.split(" ").includes("badge")).map(b => b.textContent);
+  assert.deepEqual(dlBadges, ["准备传输", "传输中"]);
+
+  // 3. Cancel upload task via button -> calls relay-transfer-cancel, refreshes, fires single cancel notice
+  await uploadCancelBtn.onclick();
+  const cancelCall = apiCalls.find(c => c.command === "relay-transfer-cancel");
+  assert.deepEqual(JSON.parse(JSON.stringify(cancelCall)), {
+    command: "relay-transfer-cancel",
+    payload: { task_id: "tr_big" },
+  });
+  assert.deepEqual(notices.at(-1), { text: "已取消传输", tone: "ok" });
+  const cancelledRowButtons = findAll(dom["#relay-transfers"].children[0], el => el.tag === "button");
+  assert.equal(cancelledRowButtons.length, 0, "非 running 任务不得显示取消按钮");
+
+  // 4. Download task finishes with 2 files -> calls loadStagedRelayFiles(true), fires notice once, stops polling
+  currentTasks = [
+    { ...currentTasks[0], state: "cancelled" },
+    { ...currentTasks[1], state: "completed", transport: "lan", received_count: 2 },
+  ];
+  await ctx.pollRelayTransfers();
+  assert.equal(stagedRefreshCount, 1);
+  assert.deepEqual(notices.at(-1), { text: "新接收 2 个文件", tone: "ok" });
+  assert.equal(scheduledTimers.filter(t => !t.cleared).length, 0, "全部任务结束后必须自动停止轮询");
+
+  // Subsequent poll must NOT repeat notices
+  const noticeCountAfterDone = notices.length;
+  await ctx.pollRelayTransfers();
+  assert.equal(notices.length, noticeCountAfterDone, "终态任务不得重复弹窗");
+
+  // 5. Fast tasks registered via trackRelayTransferTask that complete before first poll
+  ctx.trackRelayTransferTask("tr_fast_received");
+  ctx.trackRelayTransferTask("tr_fast_delivered");
+  ctx.trackRelayTransferTask("tr_fast_dl_empty");
+  ctx.trackRelayTransferTask("tr_fast_failed");
+  currentTasks = [
+    {
+      task_id: "tr_fast_received",
+      direction: "upload",
+      device_id: "dev-3",
+      file_name: "lan.bin",
+      transport: "lan",
+      state: "completed",
+      bytes_done: 2048,
+      bytes_total: 2048,
+      chunks_done: 0,
+      chunks_total: 0,
+      transfer_status: "received",
+      received_count: 0,
+      error: null,
+    },
+    {
+      task_id: "tr_fast_delivered",
+      direction: "upload",
+      device_id: "dev-3",
+      file_name: "notes.pdf",
+      transport: "webdav",
+      state: "completed",
+      bytes_done: 4096,
+      bytes_total: 4096,
+      chunks_done: 1,
+      chunks_total: 1,
+      transfer_status: "delivered",
+      received_count: 0,
+      error: null,
+    },
+    {
+      task_id: "tr_fast_dl_empty",
+      direction: "download",
+      device_id: "",
+      file_name: "",
+      transport: "webdav",
+      state: "completed",
+      bytes_done: 0,
+      bytes_total: 0,
+      chunks_done: 0,
+      chunks_total: 0,
+      transfer_status: null,
+      received_count: 0,
+      error: null,
+    },
+    {
+      task_id: "tr_fast_failed",
+      direction: "upload",
+      device_id: "dev-3",
+      file_name: "broken.bin",
+      transport: "lan",
+      state: "failed",
+      bytes_done: 0,
+      bytes_total: 1024,
+      chunks_done: 0,
+      chunks_total: 0,
+      transfer_status: null,
+      received_count: 0,
+      error: "连接超时",
+    },
+  ];
+  await ctx.pollRelayTransfers();
+  assert.deepEqual(notices.slice(-4), [
+    { text: "对方已接收（局域网直连）", tone: "ok" },
+    { text: "已投递至云端收件箱，对方上线后自动接收", tone: "ok" },
+    { text: "暂无新收件", tone: "ok" },
+    { text: "传输失败：连接超时", tone: "error" },
+  ]);
+  assert.equal(stagedRefreshCount, 2);
+
+  // 6. Empty task list hides #relay-transfers-wrap
+  currentTasks = [];
+  await ctx.pollRelayTransfers();
+  assert.equal(dom["#relay-transfers-wrap"].hidden, true);
+
+  // 7. Transient status poll failure retries with backoff instead of permanently halting polling
+  let failOnce = true;
+  const origApi = ctx.api;
+  ctx.api = async (cmd, payload) => {
+    if (cmd === "relay-transfer-status" && failOnce) {
+      failOnce = false;
+      throw new Error("transient ipc error");
+    }
+    return origApi(cmd, payload);
+  };
+  ctx.trackRelayTransferTask("tr_retry_1");
+  currentTasks = [
+    {
+      task_id: "tr_retry_1",
+      direction: "upload",
+      device_id: "dev-9",
+      file_name: "big.bin",
+      transport: "webdav",
+      state: "completed",
+      bytes_done: 1024,
+      bytes_total: 1024,
+      chunks_done: 1,
+      chunks_total: 1,
+      transfer_status: "delivered",
+      received_count: 0,
+      error: null,
+    },
+  ];
+  await ctx.pollRelayTransfers();
+  const activeRetryTimers = scheduledTimers.filter(t => !t.cleared);
+  assert.equal(activeRetryTimers.length, 1, "单次轮询失败后应对活跃任务安排退避重试");
+  assert.equal(activeRetryTimers[0].ms, 1500);
+  activeRetryTimers[0].cleared = true;
+  activeRetryTimers[0].fn();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(scheduledTimers.filter(t => !t.cleared).length, 0, "恢复并完成后应停止轮询");
+  assert.deepEqual(notices.at(-1), {
+    text: "已投递至云端收件箱，对方上线后自动接收",
+    tone: "ok",
+  });
+
+  // 8. Stale empty status response must NOT drop a newly tracked task, even if the queued poll fails once
+  let releaseStale;
+  let staleStage = 0;
+  ctx.api = async (cmd, payload) => {
+    if (cmd === "relay-transfer-status") {
+      staleStage += 1;
+      if (staleStage === 1) {
+        return new Promise(resolve => {
+          releaseStale = () => resolve({ tasks: [] });
+        });
+      }
+      if (staleStage === 2) {
+        throw new Error("transient ipc error on queued poll");
+      }
+      return { tasks: currentTasks };
+    }
+    return origApi(cmd, payload);
+  };
+  currentTasks = [
+    {
+      task_id: "tr_raced_1",
+      direction: "upload",
+      device_id: "dev-10",
+      file_name: "race.apk",
+      transport: "webdav",
+      state: "completed",
+      bytes_done: 2048,
+      bytes_total: 2048,
+      chunks_done: 1,
+      chunks_total: 1,
+      transfer_status: "delivered",
+      received_count: 0,
+      error: null,
+    },
+  ];
+  const stalePoll = ctx.pollRelayTransfers();
+  // While the old status poll is in flight, a new task starts and queues a follow-up poll
+  ctx.trackRelayTransferTask("tr_raced_1");
+  ctx.pollRelayTransfers();
+  releaseStale();
+  await stalePoll;
+  await new Promise(resolve => setImmediate(resolve));
+  const retryAfterRace = scheduledTimers.filter(t => !t.cleared);
+  assert.equal(retryAfterRace.length, 1, "迟到空响应后排队查询失败一次，仍应对新任务安排退避重试");
+  assert.equal(retryAfterRace[0].ms, 1500);
+  retryAfterRace[0].cleared = true;
+  retryAfterRace[0].fn();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(scheduledTimers.filter(t => !t.cleared).length, 0);
+  assert.deepEqual(notices.at(-1), {
+    text: "已投递至云端收件箱，对方上线后自动接收",
+    tone: "ok",
   });
 });

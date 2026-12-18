@@ -15,6 +15,7 @@ native-voice = ["dep:ort", "dep:kaldi-fbank"]
 vitral-protocol = { path = "../vitral-protocol" }
 image.workspace = true
 bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 http-body = "1"
 kaldi-fbank = { version = "0.3", optional = true }
 vitral-tokens = { path = "../vitral-tokens" }
@@ -28,7 +29,7 @@ ciborium.workspace = true
 memmap2.workspace = true
 opendal = { workspace = true, features = ["services-webdav", "executors-tokio", "blocking", "layers-retry", "layers-timeout"] }
 opendal-http-transport-reqwest = { workspace = true, features = ["rustls-no-provider"] }
-reqwest = { workspace = true, features = ["rustls-no-provider", "http2", "charset"] }
+reqwest = { workspace = true, features = ["rustls-no-provider", "http2", "charset", "stream"] }
 rustls = { workspace = true, features = ["ring", "std", "tls12"] }
 webpki-roots.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "time", "sync"] }

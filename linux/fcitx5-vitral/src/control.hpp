@@ -67,7 +67,9 @@ private:
           command == "import-lexicon" || command == "clipboard-ocr-image";
       if (fullSync || asyncNetworkOrHeavy || waitEvent || fastClipboard ||
           command == "sync-event-seq" || command == "relay-list-staged" ||
-          command == "relay-devices-mru" ||
+          command == "relay-devices-mru" || command == "relay-send-start" ||
+          command == "relay-poll-start" || command == "relay-transfer-status" ||
+          command == "relay-transfer-cancel" ||
           command == "clipboard-entities" || command == "clipboard-poll-current" || command == "clipboard-push" ||
           command == "clipboard-push-image" || command == "clipboard-delete" ||
           command == "clipboard-edit" || command == "clipboard-set-group" ||

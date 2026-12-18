@@ -1,8 +1,14 @@
+mod staging;
+mod transfer;
+
+pub(crate) use staging::{hash_reader, RelayTemp, VerifiedTemp};
+pub(crate) use transfer::{Source, Transfer, TransferTasks};
+
 use crate::error::VitralError;
 use crate::local;
 use crate::sync::{StagedRelayFile, SyncEvents};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -25,7 +31,10 @@ fn pending_by_default() -> bool {
 }
 
 fn trim_completed(receipts: &mut VecDeque<Receipt>) {
-    let completed = receipts.iter().filter(|r| !r.pending_remote_cleanup).count();
+    let completed = receipts
+        .iter()
+        .filter(|r| !r.pending_remote_cleanup)
+        .count();
     let mut excess = completed.saturating_sub(RECENT_RECEIPTS);
     receipts.retain(|r| {
         if r.pending_remote_cleanup || excess == 0 {
@@ -40,7 +49,6 @@ pub(crate) struct Delivery<'a> {
     pub protocol_id: &'a str,
     pub file_name: &'a str,
     pub is_file: bool,
-    pub data: &'a [u8],
     pub sha256: &'a str,
     pub sender: &'a str,
     pub webdav_sha256: Option<&'a str>,
@@ -53,6 +61,8 @@ pub(crate) struct RelayInbox {
     pub staged_relay_files: Vec<StagedRelayFile>,
     pub pending_lan: Vec<StagedRelayFile>,
     receipts: VecDeque<Receipt>,
+    // A manual poll or a process restart makes these transfers eligible again.
+    pub deferred_auto_downloads: HashSet<(String, String)>,
     pub events: Arc<SyncEvents>,
 }
 
@@ -72,6 +82,16 @@ impl RelayInbox {
         })
     }
 
+    pub fn defer_download(&mut self, key: (String, String)) {
+        let deferred = &mut self.deferred_auto_downloads;
+        if deferred.len() >= 256 && !deferred.contains(&key) {
+            if let Some(old) = deferred.iter().next().cloned() {
+                deferred.remove(&old);
+            }
+        }
+        deferred.insert(key);
+    }
+
     pub fn received_webdav(&self, id: &str, encrypted_hash: &str) -> bool {
         self.receipts
             .iter()
@@ -80,10 +100,13 @@ impl RelayInbox {
 
     pub fn finish_cleanup(&mut self, dir: &Path, id: &str, hash: &str) -> Result<(), VitralError> {
         let mut receipts = self.receipts.clone();
-        let Some(receipt) = receipts.iter_mut().find(|r| {
-            r.protocol_id == id && r.webdav_sha256.as_deref() == Some(hash)
-        }) else {
-            return Err(VitralError::Integrity("missing relay cleanup receipt".into()));
+        let Some(receipt) = receipts
+            .iter_mut()
+            .find(|r| r.protocol_id == id && r.webdav_sha256.as_deref() == Some(hash))
+        else {
+            return Err(VitralError::Integrity(
+                "missing relay cleanup receipt".into(),
+            ));
         };
         receipt.pending_remote_cleanup = false;
         trim_completed(&mut receipts);
@@ -92,17 +115,14 @@ impl RelayInbox {
         Ok(())
     }
 
-    pub fn receive(
+    pub fn receive_staged_temp(
         &mut self,
         dir: &Path,
-        delivery: Delivery<'_>,
+        temp: VerifiedTemp,
     ) -> Result<Option<StagedRelayFile>, VitralError> {
-        let Delivery {
-            protocol_id,
-            sha256,
-            webdav_sha256,
-            ..
-        } = delivery;
+        let webdav_sha256 = temp.webdav_sha256.clone();
+        let protocol_id = temp.file.protocol_id.clone();
+        let sha256 = temp.file.sha256.clone();
         let previous = self
             .receipts
             .iter()
@@ -121,15 +141,11 @@ impl RelayInbox {
             if lan && self.pending_lan.len() >= 128 {
                 return Err(VitralError::Io("LAN inbox full".into()));
             }
-            Some(StagedRelayFile::stage(
-                &dir.join("relay-staged"),
-                &delivery,
-                |file| {
-                    let mut files: Vec<_> = self.staged_relay_files.iter().collect();
-                    files.extend(file);
-                    local::save(dir, "relay-staged.json", &files).map_err(io)
-                },
-            )?)
+            Some(temp.commit(|file| {
+                let mut files: Vec<_> = self.staged_relay_files.iter().collect();
+                files.extend(file);
+                local::save(dir, "relay-staged.json", &files).map_err(io)
+            })?)
         };
 
         let mut receipts = self.receipts.clone();
@@ -137,9 +153,9 @@ impl RelayInbox {
             receipts.remove(index);
         }
         receipts.push_back(Receipt {
-            protocol_id: protocol_id.into(),
-            sha256: sha256.into(),
-            webdav_sha256: webdav_sha256.map(str::to_owned),
+            protocol_id,
+            sha256,
+            webdav_sha256,
             pending_remote_cleanup: true,
         });
         let commit = local::save(dir, "relay-receipts.json", &receipts);
@@ -175,7 +191,10 @@ mod tests {
 
     #[test]
     fn pending_cleanup_survives_completed_receipt_eviction() {
-        let old: Receipt = serde_json::from_str(r#"{"protocol_id":"old","sha256":"plain","webdav_sha256":"encrypted"}"#).unwrap();
+        let old: Receipt = serde_json::from_str(
+            r#"{"protocol_id":"old","sha256":"plain","webdav_sha256":"encrypted"}"#,
+        )
+        .unwrap();
         let mut receipts = VecDeque::from([old.clone()]);
         receipts.extend((0..=RECENT_RECEIPTS).map(|i| Receipt {
             protocol_id: i.to_string(),
