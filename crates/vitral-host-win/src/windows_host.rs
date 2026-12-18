@@ -911,6 +911,7 @@ mod tests {
             "models-refresh-catalog", "clipboard-push", "clipboard-consume", "storage", "sync-now",
             "memory-state", "template-upsert", "continuum-pair-accept", "continuum-pair-challenge",
             "continuum-send", "continuum-state", "relay-poll-staged", "relay-discard-staged", "relay-list-staged",
+            "relay-devices-mru", "relay-local-device", "relay-remove-device",
             "relay-send-start", "relay-poll-start", "relay-transfer-status", "relay-transfer-cancel"] {
             assert!(!restricted_input_command("42-0", 42, command));
         }

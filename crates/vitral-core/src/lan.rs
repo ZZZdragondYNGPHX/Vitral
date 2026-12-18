@@ -157,13 +157,23 @@ fn default_localsend_protocol() -> String {
     "http".to_string()
 }
 
+const LOCAL_DEVICE_TYPE: &str = if cfg!(target_os = "android") { "mobile" } else { "desktop" };
+
+fn localsend_platform(device_type: Option<&str>) -> &'static str {
+    match device_type {
+        Some("mobile") => "android",
+        Some("desktop") => "desktop",
+        _ => "",
+    }
+}
+
 impl LocalSendDeviceInfo {
     pub fn new(device_id: &str, device_name: &str, port: u16) -> Self {
         Self {
             alias: device_name.to_string(),
             version: "2.1".to_string(),
             device_model: "Vitral".to_string(),
-            device_type: "desktop".to_string(),
+            device_type: LOCAL_DEVICE_TYPE.to_string(),
             fingerprint: device_id.to_string(),
             port,
             protocol: "http".to_string(),
@@ -1028,6 +1038,7 @@ impl LocalSendTransport {
             ("alias", info.alias.as_str()),
             ("version", info.version.as_str()),
             ("fingerprint", info.fingerprint.as_str()),
+            ("deviceType", info.device_type.as_str()),
             ("protocol", info.protocol.as_str()),
         ];
         let svc = ServiceInfo::new(
@@ -1098,6 +1109,7 @@ impl LocalSendTransport {
                     peers.push(RelayDevice {
                         device_id: fp,
                         device_name: alias,
+                        platform: localsend_platform(resolved.get_property_val_str("deviceType")).into(),
                         tier: DeviceTier::Lan,
                         usage_count: 0,
                         last_used_ms: 0,
@@ -1170,7 +1182,7 @@ impl LocalSendTransport {
                 "alias": sender_name,
                 "version": "2.1",
                 "deviceModel": "Vitral",
-                "deviceType": "desktop",
+                "deviceType": LOCAL_DEVICE_TYPE,
                 "fingerprint": sender_id,
                 "protocol": "http"
             },
@@ -1428,6 +1440,13 @@ mod tests {
             shortcut_code: None,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn localsend_device_types_map_to_relay_platforms() {
+        assert_eq!(localsend_platform(Some("mobile")), "android");
+        assert_eq!(localsend_platform(Some("desktop")), "desktop");
+        assert_eq!(localsend_platform(None), "");
     }
 
     #[test]

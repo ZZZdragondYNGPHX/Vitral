@@ -68,6 +68,7 @@ private:
       if (fullSync || asyncNetworkOrHeavy || waitEvent || fastClipboard ||
           command == "sync-event-seq" || command == "relay-list-staged" ||
           command == "relay-devices-mru" || command == "relay-send-start" ||
+          command == "relay-local-device" || command == "relay-remove-device" ||
           command == "relay-poll-start" || command == "relay-transfer-status" ||
           command == "relay-transfer-cancel" ||
           command == "clipboard-entities" || command == "clipboard-poll-current" || command == "clipboard-push" ||

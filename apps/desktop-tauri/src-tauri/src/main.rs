@@ -455,14 +455,38 @@ fn get_settings(settings: State<Settings>) -> Result<Value, String> {
 }
 
 #[cfg(target_os = "linux")]
+fn engine_bus_error(error: zbus::Error) -> String {
+    let unavailable = match &error {
+        zbus::Error::MethodError(name, message, _) if name.as_str() == "dev.vitral.IME.Error" => {
+            return message.clone().unwrap_or_else(|| error.to_string());
+        }
+        zbus::Error::MethodError(name, _, _) => matches!(
+            name.as_str(),
+            "org.freedesktop.DBus.Error.ServiceUnknown"
+                | "org.freedesktop.DBus.Error.NameHasNoOwner"
+                | "org.freedesktop.DBus.Error.Disconnected"
+                | "org.freedesktop.DBus.Error.NoServer"
+        ),
+        zbus::Error::Connection(..) | zbus::Error::InputOutput(_) | zbus::Error::Handshake(_)
+        | zbus::Error::Address(_) => true,
+        _ => false,
+    };
+    if unavailable {
+        format!("请确认已在 Fcitx5 中启用 Vitral。{error}")
+    } else {
+        error.to_string()
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn call_engine(command: &str, payload: &Value) -> Result<Value, String> {
-    let bus = zbus::blocking::Connection::session().map_err(|e| e.to_string())?;
+    let bus = zbus::blocking::Connection::session().map_err(engine_bus_error)?;
     let proxy =
         zbus::blocking::Proxy::new(&bus, "dev.vitral.IME", "/dev/vitral/IME", "dev.vitral.IME")
-            .map_err(|e| e.to_string())?;
+            .map_err(engine_bus_error)?;
     let reply: String = proxy
         .call("Command", &(command, payload.to_string()))
-        .map_err(|e| format!("请确认已在 Fcitx5 中启用 Vitral。{e}"))?;
+        .map_err(engine_bus_error)?;
     serde_json::from_str(&reply).map_err(|e| e.to_string())
 }
 
@@ -1536,6 +1560,23 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn engine_errors_distinguish_business_failures_from_unavailable_services() {
+        let call = zbus::Message::method_call("/dev/vitral/IME", "Command").unwrap().build(&()).unwrap();
+        let render = |name: &'static str| engine_bus_error(zbus::Error::MethodError(
+            name.try_into().unwrap(), Some("invalid envelope".into()), call.clone(),
+        ));
+        assert_eq!(render("dev.vitral.IME.Error"), "invalid envelope");
+        for name in ["ServiceUnknown", "NameHasNoOwner"] {
+            let error = zbus::Error::MethodError(
+                format!("org.freedesktop.DBus.Error.{name}").try_into().unwrap(), None, call.clone(),
+            );
+            assert!(engine_bus_error(error).starts_with("请确认已在 Fcitx5 中启用 Vitral。"));
+        }
+        assert!(!render("org.freedesktop.DBus.Error.InvalidArgs").contains("Fcitx5"));
+    }
 
     #[test]
     fn inbox_launch_page() {

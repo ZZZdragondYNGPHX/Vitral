@@ -242,6 +242,8 @@ class SettingsActivity : ComponentActivity() {
     private val recorder = Microphone()
     private var recording by mutableStateOf(false)
     private var devices by mutableStateOf(listOf<JSONObject>())
+    private var localRelayDevice by mutableStateOf<JSONObject?>(null)
+    private var removingDeviceIds by mutableStateOf(setOf<String>())
     private var transferTasks by mutableStateOf(listOf<RelayTransferTask>())
     private var cancellingTaskIds by mutableStateOf(setOf<String>())
     private val transferStatusInFlight = AtomicBoolean(false)
@@ -622,7 +624,44 @@ class SettingsActivity : ComponentActivity() {
     private val inboxDir
         get() = File(noBackupFilesDir, "inbox")
 
+    private fun refreshLocalRelayDevice() {
+        Core.call(this, "relay-local-device", JSONObject(), background = true) { result ->
+            result.onSuccess { value ->
+                val obj = value as? JSONObject ?: return@onSuccess
+                if (obj.optString("device_id").isNotBlank() || obj.optString("device_name").isNotBlank()) {
+                    localRelayDevice = obj
+                }
+            }
+        }
+    }
+
+    private fun removeRelayDevice(deviceId: String) {
+        if (deviceId.isBlank() || deviceId in removingDeviceIds) return
+        removingDeviceIds = removingDeviceIds + deviceId
+        Core.call(
+            this,
+            "relay-remove-device",
+            json("device_id" to deviceId),
+            background = true,
+        ) { result ->
+            removingDeviceIds = removingDeviceIds - deviceId
+            result.onSuccess { data ->
+                val removed = (data as? JSONObject)?.optBoolean("removed", false) == true
+                if (removed) {
+                    devices = devices.filterNot { it.optString("device_id") == deviceId }
+                    showToast("已移除设备")
+                    refreshRelayDevices(syncRemote = false, silent = true)
+                } else {
+                    showToast("未找到可移除的设备")
+                }
+            }.onFailure { err ->
+                showToast(err.message.orEmpty().ifBlank { "移除设备失败" })
+            }
+        }
+    }
+
     private fun refreshRelayDevices(syncRemote: Boolean, silent: Boolean = true) {
+        refreshLocalRelayDevice()
         Core.call(this, "relay-devices-mru", background = true) { mruResult ->
             mruResult.onSuccess { value ->
                 val entries = value as? JSONArray ?: return@onSuccess
@@ -825,6 +864,7 @@ class SettingsActivity : ComponentActivity() {
         settingsRevision++
         refreshImeStatus()
         refreshInbox()
+        refreshLocalRelayDevice()
         pollRelayTransferStatus(force = true)
     }
 
@@ -1216,7 +1256,8 @@ class SettingsActivity : ComponentActivity() {
                     1 -> {
                         refreshClipboard()
                         refreshRelayDevices(syncRemote = !offline, silent = true)
-                        readInbox(silent = true)
+                        refreshInbox()
+                        pollRelayTransferStatus()
                     }
                     2 -> refreshModels(true)
                     3 -> Core.call(this@SettingsActivity, "privacy-audit", background = true) { r ->
@@ -1226,9 +1267,9 @@ class SettingsActivity : ComponentActivity() {
             }
 
             val hasRunningTransfers = remember(transferTasks) { transferTasks.any { it.isRunning } }
-            LaunchedEffect(hasRunningTransfers) {
-                while (hasRunningTransfers) {
-                    delay(RELAY_STATUS_POLL_MS)
+            LaunchedEffect(tab, offline, hasRunningTransfers) {
+                while (hasRunningTransfers || (tab == 1 && !offline)) {
+                    delay(if (hasRunningTransfers) RELAY_STATUS_POLL_MS else 3_000L)
                     pollRelayTransferStatus()
                 }
             }
@@ -2273,6 +2314,30 @@ class SettingsActivity : ComponentActivity() {
                                             "常驻设备与隔空闪传",
                                             "支持最高 8 GiB 流式传输，同网局域网直连、跨网分片加密经云端投递与后台收件",
                                         )
+                                        localRelayDevice?.let { local ->
+                                            val localSummary =
+                                                formatLocalRelayDeviceSummary(
+                                                    deviceName = local.optString("device_name"),
+                                                    platform = local.optString("platform"),
+                                                    deviceId = local.optString("device_id"),
+                                                )
+                                            Box(
+                                                Modifier.fillMaxWidth()
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(palette.fieldBg)
+                                                    .border(1.dp, palette.hairline, RoundedCornerShape(10.dp))
+                                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                            ) {
+                                                Text(
+                                                    localSummary,
+                                                    fontSize = 12.sp,
+                                                    color = palette.textSecondary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            Spacer(Modifier.height(8.dp))
+                                        }
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             GlassButton(
                                                 "刷新设备",
@@ -2310,42 +2375,99 @@ class SettingsActivity : ComponentActivity() {
                                                                     config.optString("koofr_username").isNotBlank()))
                                                     val channel =
                                                         formatRelayDeviceChannel(device, cloudConfigured = cloudConfigured)
+                                                    val deviceId = device.optString("device_id")
+                                                    val shortId = formatRelayShortDeviceId(deviceId)
+                                                    val platformLabel =
+                                                        formatRelayPlatformLabel(device.optString("platform"))
+                                                    val removing = deviceId in removingDeviceIds
+                                                    val canSend = !busy && !offline && !removing && deviceId.isNotBlank()
+                                                    val triggerSend: () -> Unit = {
+                                                        destination = deviceId
+                                                        transfer.launch(arrayOf("*/*"))
+                                                    }
                                                     Row(
                                                         Modifier.fillMaxWidth()
                                                             .clip(RoundedCornerShape(12.dp))
                                                             .background(palette.elevated)
                                                             .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
-                                                            .clickable(enabled = !busy && !offline) {
-                                                                destination = device.getString("device_id")
-                                                                transfer.launch(arrayOf("*/*"))
-                                                            }
-                                                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                                                         verticalAlignment = Alignment.CenterVertically,
                                                     ) {
-                                                        Column(modifier = Modifier.weight(1f)) {
-                                                            Text(
-                                                                device.optString("device_name").ifBlank { device.optString("device_id") },
-                                                                fontWeight = FontWeight.Medium,
-                                                                color = palette.textPrimary,
-                                                            )
-                                                            Spacer(Modifier.height(4.dp))
+                                                        Column(
+                                                            modifier =
+                                                                Modifier.weight(1f)
+                                                                    .clip(RoundedCornerShape(8.dp))
+                                                                    .clickable(enabled = canSend, onClick = triggerSend)
+                                                                    .padding(vertical = 2.dp),
+                                                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                                                        ) {
+                                                            Row(
+                                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                                verticalAlignment = Alignment.CenterVertically,
+                                                            ) {
+                                                                Text(
+                                                                    device.optString("device_name")
+                                                                        .ifBlank { shortId.ifBlank { deviceId } },
+                                                                    fontWeight = FontWeight.Medium,
+                                                                    color = palette.textPrimary,
+                                                                    maxLines = 1,
+                                                                    overflow = TextOverflow.Ellipsis,
+                                                                    modifier = Modifier.weight(1f, fill = false),
+                                                                )
+                                                                GlassPillBadge(
+                                                                    platformLabel,
+                                                                    palette.textSecondary,
+                                                                    palette.fieldBg,
+                                                                )
+                                                            }
+                                                            Row(
+                                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                                verticalAlignment = Alignment.CenterVertically,
+                                                            ) {
+                                                                GlassPillBadge(
+                                                                    channel.label,
+                                                                    when {
+                                                                        channel.lanAvailable -> palette.success
+                                                                        channel.wanDeliverable -> palette.accentText
+                                                                        else -> palette.textSecondary
+                                                                    },
+                                                                    when {
+                                                                        channel.lanAvailable -> palette.successSoft
+                                                                        channel.wanDeliverable -> palette.accentSoft
+                                                                        else -> palette.fieldBg
+                                                                    },
+                                                                )
+                                                                if (shortId.isNotEmpty()) {
+                                                                    Text(
+                                                                        "ID $shortId",
+                                                                        fontSize = 11.sp,
+                                                                        color = palette.textSecondary,
+                                                                        fontFamily = FontFamily.Monospace,
+                                                                        maxLines = 1,
+                                                                        overflow = TextOverflow.Ellipsis,
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+                                                        Column(
+                                                            horizontalAlignment = Alignment.End,
+                                                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                                                        ) {
                                                             GlassPillBadge(
-                                                                channel.label,
-                                                                when {
-                                                                    channel.lanAvailable -> palette.success
-                                                                    channel.wanDeliverable -> palette.accentText
-                                                                    else -> palette.textSecondary
-                                                                },
-                                                                when {
-                                                                    channel.lanAvailable -> palette.successSoft
-                                                                    channel.wanDeliverable -> palette.accentSoft
-                                                                    else -> palette.fieldBg
-                                                                },
+                                                                "发送文件 ›",
+                                                                palette.accentText,
+                                                                palette.accentSoft,
+                                                                modifier = Modifier.clickable(enabled = canSend, onClick = triggerSend),
+                                                            )
+                                                            GlassButton(
+                                                                "移除",
+                                                                style = GlassButtonStyle.DangerGhost,
+                                                                compact = true,
+                                                                enabled = !busy && !removing && deviceId.isNotBlank(),
+                                                                onClick = { removeRelayDevice(deviceId) },
                                                             )
                                                         }
-                                                        Spacer(Modifier.width(8.dp))
-                                                        GlassPillBadge("发送文件 ›", palette.accentText, palette.accentSoft)
                                                     }
                                                 }
                                                 if (visibleTransferTasks.isNotEmpty()) {

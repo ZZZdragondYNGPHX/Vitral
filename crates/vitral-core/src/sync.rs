@@ -67,6 +67,8 @@ pub struct RelayDevice {
     #[serde(alias = "id")]
     pub device_id: String,
     pub device_name: String,
+    #[serde(default)]
+    pub platform: String,
     pub tier: DeviceTier,
     #[serde(default, alias = "transfer_count")]
     pub usage_count: u64,
@@ -83,9 +85,12 @@ pub struct RelayDevice {
 impl RelayDevice {
     // The configured fields are independent overrides. Discovery can still
     // supply a missing address for a device with a manually assigned name.
-    pub(crate) fn merge_discovery(&mut self, name: String, lan_url: Option<String>, manual: Option<&Self>) {
+    pub(crate) fn merge_discovery(&mut self, name: String, platform: String, lan_url: Option<String>, manual: Option<&Self>) {
         if manual.is_none_or(|d| d.device_name.trim().is_empty()) {
             self.device_name = name;
+        }
+        if !platform.trim().is_empty() && (lan_url.is_none() || self.platform.is_empty() || self.platform == "desktop") {
+            self.platform = platform;
         }
         if let Some(url) = lan_url {
             if manual.and_then(|d| d.localsend_url.as_deref()).is_none_or(|url| url.trim().is_empty()) {

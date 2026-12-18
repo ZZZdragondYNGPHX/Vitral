@@ -685,10 +685,13 @@ function switchTab(tabId) {
   }
   if (tabId === "cloud" && invoke) {
     api("sync-status").then(renderSyncHealth).catch(() => {});
+    loadRelayLocalDevice();
     refreshRelayDevices();
     pollRelayTransfers();
     loadStagedRelayFiles();
     loadContinuumState(true);
+  } else if (relayTrackedRunning.size === 0) {
+    stopRelayTransferPolling();
   }
   if (tabId === "models") {
     loadModels(true);
@@ -2579,6 +2582,50 @@ function renderUsage(data) {
   }
 }
 
+function relayPlatformLabel(platform) {
+  const key = String(platform || "").trim().toLowerCase();
+  if (key === "linux") return "Linux";
+  if (key === "android") return "Android";
+  if (key === "windows") return "Windows";
+  if (key === "macos") return "macOS";
+  if (key === "mobile" || key === "phone") return "手机";
+  if (key === "desktop") return "桌面";
+  return "设备";
+}
+
+function formatShortDeviceId(deviceId) {
+  const trimmed = String(deviceId || "").trim();
+  return trimmed.length > 8 ? trimmed.slice(0, 8) : trimmed;
+}
+
+function renderRelayLocalDevice(info) {
+  const bar = $("#relay-local-device");
+  if (!bar) return;
+  const deviceId = String(info?.device_id || "").trim();
+  const name = String(info?.device_name || deviceId || "").trim();
+  if (!name && !deviceId) {
+    bar.hidden = true;
+    bar.textContent = "";
+    bar.title = "";
+    return;
+  }
+  const platformLabel = relayPlatformLabel(info?.platform);
+  const shortId = formatShortDeviceId(deviceId);
+  bar.textContent = `本机：${name} · ${platformLabel} · ID ${shortId}`;
+  bar.title = deviceId || name;
+  bar.hidden = false;
+}
+
+async function loadRelayLocalDevice() {
+  if (!invoke) return;
+  try {
+    const info = await api("relay-local-device", {});
+    renderRelayLocalDevice(info);
+  } catch {
+    // Keep existing or hidden state when engine is unavailable
+  }
+}
+
 async function refreshRelayDevices(manual = false) {
   if (!invoke || refreshingDevices) return;
   refreshingDevices = true;
@@ -2586,6 +2633,7 @@ async function refreshRelayDevices(manual = false) {
   button.disabled = true;
   button.textContent = "刷新中…";
   $("#devices-empty").textContent = "正在读取设备列表…";
+  loadRelayLocalDevice();
   try {
     const devices = isOnlineBlocked()
       ? await api("relay-devices-mru")
@@ -2612,26 +2660,42 @@ function renderDevices(list) {
 
     const top = document.createElement("div");
     top.className = "device-top";
+
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "device-title";
+
     const name = document.createElement("span");
     name.className = "device-name";
     name.textContent = d.device_name || d.device_id;
     name.title = name.textContent;
+
+    const platformBadge = document.createElement("span");
+    platformBadge.className = "device-platform";
+    platformBadge.textContent = relayPlatformLabel(d.platform);
+
+    titleWrap.append(name, platformBadge);
 
     const dot = document.createElement("span");
     const lan = d.lan_online ?? (d.tier === "lan");
     const wan = d.wan_online ?? (d.tier === "wan");
     const transport = lan ? "lan" : wan ? "wan" : "off";
     dot.className = `device-dot ${transport}`;
-    top.append(name, dot);
+    top.append(titleWrap, dot);
 
     const sub = document.createElement("div");
     sub.className = "device-sub";
-    sub.textContent =
+    const channelText =
       transport === "lan"
         ? "同网局域网直连"
         : transport === "wan"
           ? "云端可投递"
           : "离线可投递";
+    const shortId = formatShortDeviceId(d.device_id);
+    sub.textContent = `${channelText} · ID ${shortId}`;
+    sub.title = String(d.device_id || "");
+
+    const actions = document.createElement("div");
+    actions.className = "device-actions";
 
     const sendBtn = document.createElement("button");
     sendBtn.type = "button";
@@ -2663,7 +2727,26 @@ function renderDevices(list) {
         { scope: "relay", controls: [sendBtn], busyText: "正在准备发送文件…" }
       );
 
-    li.append(top, sub, sendBtn);
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "btn-danger-ghost device-remove-btn";
+    removeBtn.textContent = "移除";
+    removeBtn.onclick = () =>
+      run(
+        async () => {
+          const res = await api("relay-remove-device", { device_id: d.device_id });
+          if (res && res.removed === false) {
+            throw new Error("未能移除该设备");
+          }
+          const latest = await api("relay-devices-mru");
+          renderDevices(Array.isArray(latest) ? latest : []);
+          setNotice("已移除设备", "ok");
+        },
+        { scope: "relay", controls: [removeBtn, sendBtn], busyText: "正在移除设备…" }
+      );
+
+    actions.append(sendBtn, removeBtn);
+    li.append(top, sub, actions);
     container.append(li);
   }
 }
@@ -3040,8 +3123,16 @@ if (invoke) {
 
 // ================= RELAY TRANSFERS =================
 const RELAY_TRANSFER_POLL_MS = 500;
+const RELAY_TRANSFER_IDLE_POLL_MS = 3000;
 const RELAY_TRANSFER_RETRY_MS = 1500;
 const RELAY_TRANSFER_MAX_FAILURES = 10;
+
+function isCloudTransferViewVisible() {
+  const section = $("#cloud");
+  if (!section || section.hidden) return false;
+  if (typeof document !== "undefined" && document.visibilityState === "hidden") return false;
+  return true;
+}
 let relayTransferTimer = null;
 let relayTransferInFlight = false;
 let relayTransferQueued = false;
@@ -3178,11 +3269,22 @@ async function cancelRelayTransfer(taskId, btn) {
   }
 }
 
+function isEmptyRelayCheckTask(task) {
+  return (
+    Boolean(task) &&
+    task.direction === "download" &&
+    task.state === "completed" &&
+    Number(task.received_count || 0) === 0 &&
+    Number(task.bytes_total || 0) === 0
+  );
+}
+
 function renderRelayTransfers(tasks) {
   const wrap = $("#relay-transfers-wrap");
   const list = $("#relay-transfers");
   if (!wrap || !list) return;
-  const items = Array.isArray(tasks) ? tasks : [];
+  const rawItems = Array.isArray(tasks) ? tasks : [];
+  const items = rawItems.filter(task => !isEmptyRelayCheckTask(task));
   const snapshot = JSON.stringify({ items, cancelling: [...relayCancellingTasks].sort() });
   if (snapshot === relayTransferSnapshot) return;
   relayTransferSnapshot = snapshot;
@@ -3340,7 +3442,9 @@ async function pollRelayTransfers() {
     }
 
     if (hasRunning || relayTrackedRunning.size > 0) {
-      scheduleRelayTransferPolling();
+      scheduleRelayTransferPolling(RELAY_TRANSFER_POLL_MS);
+    } else if (isCloudTransferViewVisible()) {
+      scheduleRelayTransferPolling(RELAY_TRANSFER_IDLE_POLL_MS);
     } else {
       stopRelayTransferPolling();
     }
@@ -3353,7 +3457,11 @@ async function pollRelayTransfers() {
         setNotice("无法获取传输进度，请稍后刷新重试", "error");
       }
       relayTransferFailures = 0;
-      stopRelayTransferPolling();
+      if (isCloudTransferViewVisible()) {
+        scheduleRelayTransferPolling(RELAY_TRANSFER_IDLE_POLL_MS);
+      } else {
+        stopRelayTransferPolling();
+      }
     }
   } finally {
     relayTransferInFlight = false;
@@ -6608,7 +6716,10 @@ async function pollEngineHealth(force = false) {
 if (invoke) {
   setInterval(() => pollEngineHealth(false), 3000);
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) pollEngineHealth(false);
+    if (!document.hidden) {
+      pollEngineHealth(false);
+      if (isCloudTransferViewVisible() || relayTrackedRunning.size > 0) pollRelayTransfers();
+    }
   });
   window.addEventListener("focus", () => pollEngineHealth(false));
   invoke("get_settings")
@@ -6617,6 +6728,7 @@ if (invoke) {
       pollEngineHealth(true).then(() => {
         evaluateSandbox({ input: $("#sandbox-input")?.value || "yongRustchongxie" });
         if (!engineConnected) return;
+        loadRelayLocalDevice();
         pollRelayTransfers();
         api("personalization-stats")
           .then(stats => {

@@ -405,6 +405,35 @@ internal fun formatRelaySendObject(payload: JSONObject): RelaySendFeedback {
     }
 }
 
+/** Maps a relay device `platform` string to its localized display label. */
+internal fun formatRelayPlatformLabel(platform: String): String =
+    when (platform.trim().lowercase(Locale.US)) {
+        "linux" -> "Linux"
+        "android" -> "Android"
+        "windows" -> "Windows"
+        "macos" -> "macOS"
+        "mobile", "phone" -> "手机"
+        "desktop" -> "桌面"
+        else -> "设备"
+    }
+
+/** Formats a relay `device_id` into a short identifier (up to 8 characters). */
+internal fun formatRelayShortDeviceId(deviceId: String): String {
+    val trimmed = deviceId.trim()
+    return if (trimmed.length > 8) trimmed.substring(0, 8) else trimmed
+}
+
+/** Formats the local device identity summary bar text. */
+internal fun formatLocalRelayDeviceSummary(
+    deviceName: String,
+    platform: String,
+    deviceId: String,
+): String {
+    val shortId = formatRelayShortDeviceId(deviceId)
+    val displayName = deviceName.trim().ifEmpty { shortId }
+    return "本机：$displayName · ${formatRelayPlatformLabel(platform)} · ID $shortId"
+}
+
 /** Maps a `RelayDevice` JSON object to its channel reachability label. */
 internal fun formatRelayDeviceChannel(
     device: JSONObject,
@@ -573,10 +602,9 @@ internal fun selectVisibleRelayTransferTasks(
             .asSequence()
             .filterNot { it.isRunning }
             .filterNot {
-                it.isDownload &&
+                it.direction == "download" &&
                     it.state == "completed" &&
                     it.receivedCount == 0 &&
-                    it.fileName.isBlank() &&
                     it.bytesTotal == 0L
             }
             .take(maxRecentFinished.coerceAtLeast(0))

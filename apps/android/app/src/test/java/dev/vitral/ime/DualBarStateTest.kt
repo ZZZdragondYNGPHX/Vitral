@@ -457,16 +457,75 @@ class DualBarStateTest {
                 receivedCount = 0,
                 error = null,
             )
+        val namedEmptyDownload = emptyDownload.copy(taskId = "tr_dl_empty_named", fileName = "检查新收件")
         assertEquals("暂无新收件", formatRelayTransferTerminalToast(emptyDownload, showEmptyDownloadNotice = true))
+        assertEquals("暂无新收件", formatRelayTransferTerminalToast(namedEmptyDownload, showEmptyDownloadNotice = true))
         assertNull(formatRelayTransferTerminalToast(emptyDownload, showEmptyDownloadNotice = false))
 
+        val completedDownloadWithFile =
+            emptyDownload.copy(
+                taskId = "tr_dl_file",
+                fileName = "photo.jpg",
+                bytesDone = 4096L,
+                bytesTotal = 4096L,
+                receivedCount = 1,
+            )
         val runningDownload = emptyDownload.copy(taskId = "tr_dl_run", state = "running")
+        val failedDownload = emptyDownload.copy(taskId = "tr_dl_fail", state = "failed", error = "超时")
+        val cancelledDownload = emptyDownload.copy(taskId = "tr_dl_cancel", state = "cancelled")
         assertEquals("检查收件箱", formatRelayTransferTitle(runningDownload))
         assertNull(runningDownload.progressFraction)
 
-        val visible = selectVisibleRelayTransferTasks(listOf(uploadLanDone, emptyDownload, runningDownload, failed))
-        // Running tasks come first; trivial empty completed inbox checks are excluded
-        assertEquals(listOf("tr_dl_run", "tr_u_lan", "tr_fail"), visible.map { it.taskId })
+        val visible =
+            selectVisibleRelayTransferTasks(
+                listOf(
+                    uploadLanDone,
+                    emptyDownload,
+                    namedEmptyDownload,
+                    completedDownloadWithFile,
+                    runningDownload,
+                    failedDownload,
+                    cancelledDownload,
+                )
+            )
+        // Running tasks come first; empty completed inbox checks (blank or named) are excluded;
+        // completed downloads with files, failed, cancelled, and upload tasks are preserved.
+        assertEquals(
+            listOf("tr_dl_run", "tr_u_lan", "tr_dl_file", "tr_dl_fail", "tr_dl_cancel"),
+            visible.map { it.taskId },
+        )
+    }
+
+    @Test
+    fun relayPlatformAndDeviceIdentityFormatting() {
+        assertEquals("Linux", formatRelayPlatformLabel("linux"))
+        assertEquals("Linux", formatRelayPlatformLabel("  LINUX "))
+        assertEquals("Android", formatRelayPlatformLabel("Android"))
+        assertEquals("Windows", formatRelayPlatformLabel("WINDOWS"))
+        assertEquals("macOS", formatRelayPlatformLabel("macOS"))
+        assertEquals("手机", formatRelayPlatformLabel("mobile"))
+        assertEquals("手机", formatRelayPlatformLabel("Phone"))
+        assertEquals("桌面", formatRelayPlatformLabel("desktop"))
+        assertEquals("设备", formatRelayPlatformLabel(""))
+        assertEquals("设备", formatRelayPlatformLabel("unknown-os"))
+
+        assertEquals("12345678", formatRelayShortDeviceId("  123456789abcdef  "))
+        assertEquals("abcd1234", formatRelayShortDeviceId("abcd1234"))
+        assertEquals("dev-1", formatRelayShortDeviceId(" dev-1 "))
+        assertEquals("", formatRelayShortDeviceId("   "))
+
+        assertEquals(
+            "本机：Pixel 9 · Android · ID 9f8e7d6c",
+            formatLocalRelayDeviceSummary("Pixel 9", "android", "9f8e7d6c5b4a3210"),
+        )
+        assertEquals(
+            "本机：9f8e7d6c · Linux · ID 9f8e7d6c",
+            formatLocalRelayDeviceSummary("   ", "linux", "9f8e7d6c5b4a3210"),
+        )
+        assertEquals(
+            "本机：Workstation · 设备 · ID dev-42",
+            formatLocalRelayDeviceSummary(" Workstation ", "", "dev-42"),
+        )
     }
 
     @Test

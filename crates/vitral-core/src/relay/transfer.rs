@@ -79,6 +79,8 @@ impl<'a> Source<'a> {
 
 #[derive(Default, Serialize)]
 struct Progress {
+    #[serde(skip)]
+    background_auto: bool,
     device_id: String,
     file_name: String,
     transport: &'static str,
@@ -97,7 +99,6 @@ struct Progress {
 pub(crate) struct Transfer {
     id: String,
     direction: &'static str,
-    pub background_poll: bool,
     pub guard: OfflineGuard,
     // Cleanup can ignore user cancellation, never the physical offline gate.
     pub cleanup_guard: OfflineGuard,
@@ -111,7 +112,6 @@ impl Transfer {
         Self {
             id: String::new(),
             direction: "",
-            background_poll: false,
             guard: guard.scoped(cancelled.clone()),
             cleanup_guard: guard.clone(),
             cancelled,
@@ -124,6 +124,10 @@ impl Transfer {
 
     pub fn is_user_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn is_background_poll(&self) -> bool {
+        self.progress.lock().background_auto
     }
 
     pub fn check(&self) -> Result<(), VitralError> {
@@ -183,8 +187,16 @@ impl TransferTasks {
             .iter()
             .rev()
             .filter(|t| id.is_none_or(|id| t.id == id))
-            .map(|t| {
+            .filter_map(|t| {
                 let progress = t.progress.lock();
+                if id.is_none()
+                    && progress.background_auto
+                    && progress.state == "running"
+                    && progress.bytes_total == 0
+                    && progress.file_name.is_empty()
+                {
+                    return None;
+                }
                 let mut value = json!(*progress);
                 if let Some(counter) = &progress.in_flight {
                     let sent = counter
@@ -195,7 +207,7 @@ impl TransferTasks {
                 }
                 value["task_id"] = json!(t.id);
                 value["direction"] = json!(t.direction);
-                value
+                Some(value)
             })
             .collect();
         json!({"tasks":tasks})
@@ -211,6 +223,8 @@ impl TransferTasks {
 
     fn finish(&self, task: &Arc<Transfer>, result: Result<Option<TransferStatus>, VitralError>) {
         let mut tasks = self.0.lock();
+        // Order history by completion, even when a long upload finishes last.
+        tasks.retain(|other| !Arc::ptr_eq(other, task));
         {
             let mut p = task.progress.lock();
             p.in_flight = None;
@@ -218,6 +232,9 @@ impl TransferTasks {
                 Ok(status) => {
                     p.state = "completed";
                     p.transfer_status = status.or(p.transfer_status);
+                    if p.background_auto && p.received_count == 0 && p.bytes_total == 0 {
+                        return;
+                    }
                 }
                 Err(error)
                     if task.is_user_cancelled()
@@ -231,8 +248,6 @@ impl TransferTasks {
                 }
             }
         }
-        // Order history by completion, even when a long upload finishes last.
-        tasks.retain(|other| !Arc::ptr_eq(other, task));
         tasks.push_back(task.clone());
         let mut done = tasks
             .iter()
@@ -262,7 +277,7 @@ impl VitralCore {
         background_poll: bool,
     ) -> Result<Value, VitralError> {
         let mut transfer = Transfer::new(&self.offline_guard);
-        transfer.background_poll = background_poll;
+        transfer.progress.get_mut().background_auto = background_poll;
         transfer.check()?;
         let send = if let Some((device, data, is_file)) = send {
             let (source, name) = Source::parse(device, data, is_file)?;
@@ -278,14 +293,18 @@ impl VitralCore {
         if send.is_none() {
             let retry_deferred =
                 !background_poll && !self.relay_inbox.lock().deferred_auto_downloads.is_empty();
-            if let Some(t) = tasks.iter().rev().find(|t| {
-                t.direction == "download"
-                        && t.progress.lock().state == "running"
-                        // Queue an explicit retry behind a cancelling task or a
-                        // background poll that may already have skipped files.
-                        && (background_poll || (!t.is_user_cancelled()
-                            && (!t.background_poll || !retry_deferred)))
-            }) {
+            for t in tasks.iter().rev().filter(|t| t.direction == "download") {
+                let mut p = t.progress.lock();
+                if p.state != "running" {
+                    continue;
+                }
+                if !background_poll {
+                    // A cancelling poll or one that skipped deferred files needs a fresh retry.
+                    if t.is_user_cancelled() || (p.background_auto && retry_deferred) {
+                        continue;
+                    }
+                    p.background_auto = false;
+                }
                 return Ok(t.started());
             }
         }

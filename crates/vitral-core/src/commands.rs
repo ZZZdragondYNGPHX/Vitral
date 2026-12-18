@@ -369,6 +369,8 @@ pub fn execute(core: &VitralCore, cmd: &str, v: &Value) -> Result<Value> {
             json!({"ok": true})
         }
         "relay-devices-mru" => to_value(core.relay_devices_mru())?,
+        "relay-local-device" => core.relay_local_device(),
+        "relay-remove-device" => json!({"removed":core.relay_remove_device(string(v, "device_id")?)?}),
         "relay-send-start" => core.start_transfer(Some((
             string(v, "device_id")?, string(v, "path_or_text")?, arg(v, "is_file")?,
         )))?,

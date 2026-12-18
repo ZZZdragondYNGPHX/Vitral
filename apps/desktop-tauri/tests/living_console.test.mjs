@@ -46,6 +46,8 @@ test("五大核心能力控制台命令契约均已接入 UI", () => {
   const requiredCommands = [
     "sandbox-eval",
     "clipboard-entities",
+    "relay-local-device",
+    "relay-remove-device",
     "relay-send-start",
     "relay-poll-start",
     "relay-transfer-status",
@@ -81,6 +83,7 @@ test("五大核心能力控制台命令契约均已接入 UI", () => {
   assert.match(uiSrc, /save_staged_relay_file/);
   assert.doesNotMatch(uiSrc, /destPath\s*:/, "save_staged_relay_file 调用不得传 destPath");
   assert.match(indexHtml, /data-action="relay-poll-start"/);
+  assert.match(indexHtml, /id="relay-local-device"/);
   assert.match(indexHtml, /id="relay-transfers-wrap"/);
   assert.match(indexHtml, /id="relay-transfers"/);
   assert.match(indexHtml, /支持最高 8 GiB 流式传输，同网局域网直连，跨网分片加密经云端投递。/);
@@ -704,7 +707,43 @@ test("多 GB 异步文件传输进度渲染、500ms 按需轮询、终态单次�
     { text: "暂无新收件", tone: "ok" },
     { text: "传输失败：连接超时", tone: "error" },
   ]);
+  assert.equal(
+    dom["#relay-transfers"].children.length,
+    3,
+    "已完成且无文件的空检查任务不应渲染为传输卡片"
+  );
+  assert.equal(dom["#relay-transfers-count"].textContent, "3");
   assert.equal(stagedRefreshCount, 2);
+
+  // 5b. Only empty check completed task -> hides #relay-transfers-wrap, count = 0, still fires single "暂无新收件"
+  ctx.trackRelayTransferTask("tr_only_empty_check");
+  currentTasks = [
+    {
+      task_id: "tr_only_empty_check",
+      direction: "download",
+      device_id: "",
+      file_name: "",
+      transport: "webdav",
+      state: "completed",
+      bytes_done: 0,
+      bytes_total: 0,
+      chunks_done: 0,
+      chunks_total: 0,
+      transfer_status: null,
+      received_count: 0,
+      error: null,
+    },
+  ];
+  const beforeEmptyNoticeCount = notices.length;
+  await ctx.pollRelayTransfers();
+  assert.equal(dom["#relay-transfers-wrap"].hidden, true, "过滤后无任务时应隐藏传输任务区");
+  assert.equal(dom["#relay-transfers-count"].textContent, "0");
+  assert.equal(dom["#relay-transfers"].children.length, 0);
+  assert.equal(notices.length, beforeEmptyNoticeCount + 1);
+  assert.deepEqual(notices.at(-1), { text: "暂无新收件", tone: "ok" });
+  // Repeated poll does not re-notify
+  await ctx.pollRelayTransfers();
+  assert.equal(notices.length, beforeEmptyNoticeCount + 1, "空检查终态不得重复弹窗");
 
   // 6. Empty task list hides #relay-transfers-wrap
   currentTasks = [];
@@ -805,4 +844,150 @@ test("多 GB 异步文件传输进度渲染、500ms 按需轮询、终态单次�
     text: "已投递至云端收件箱，对方上线后自动接收",
     tone: "ok",
   });
+});
+
+test("本机设备标识栏、平台映射、短 ID 格式化与对端设备移除链路正确", async () => {
+  const relayDeviceSlice = uiSrc.slice(
+    uiSrc.indexOf("function relayPlatformLabel("),
+    uiSrc.indexOf("// Mouse wheel horizontal scrolling for device strip"),
+  );
+
+  function makeEl(tag = "div", id = "") {
+    return {
+      tag,
+      id,
+      type: "",
+      textContent: "",
+      title: "",
+      hidden: false,
+      disabled: false,
+      className: "",
+      dataset: {},
+      children: [],
+      append(...nodes) { this.children.push(...nodes); },
+      replaceChildren(...nodes) { this.children = [...nodes]; },
+    };
+  }
+
+  function findAll(root, pred, out = []) {
+    if (!root) return out;
+    if (pred(root)) out.push(root);
+    for (const ch of root.children || []) findAll(ch, pred, out);
+    return out;
+  }
+
+  const dom = {
+    "#relay-local-device": makeEl("div", "relay-local-device"),
+    "#devices": makeEl("ul", "devices"),
+    "#devices-empty": makeEl("div", "devices-empty"),
+    '[data-action="relay-sync-devices"]': makeEl("button", "relay-sync-btn"),
+  };
+  dom["#relay-local-device"].hidden = true;
+
+  const apiCalls = [];
+  const notices = [];
+  let peerList = [
+    {
+      device_id: "android-1234567890",
+      device_name: "Pixel 9",
+      platform: "android",
+      lan_online: true,
+      wan_online: false,
+    },
+    {
+      device_id: "win-88",
+      device_name: "Work PC",
+      platform: "windows",
+      lan_online: false,
+      wan_online: true,
+    },
+  ];
+
+  const ctx = vm.createContext({
+    document: { createElement: tag => makeEl(tag) },
+    $: s => dom[s] || null,
+    invoke: async () => ({}),
+    refreshingDevices: false,
+    isOnlineBlocked: () => false,
+    syncOfflineUi: () => {},
+    run: fn => fn(),
+    setNotice: (text, tone) => notices.push({ text, tone }),
+    trackRelayTransferTask: () => {},
+    pollRelayTransfers: async () => {},
+    api: async (command, payload) => {
+      apiCalls.push({ command, payload });
+      if (command === "relay-local-device") {
+        return {
+          device_id: "  linux-abcdef9999  ",
+          device_name: "ThinkPad",
+          platform: "linux",
+        };
+      }
+      if (command === "relay-sync-devices" || command === "relay-devices-mru") {
+        return peerList;
+      }
+      if (command === "relay-remove-device") {
+        peerList = peerList.filter(d => d.device_id !== payload.device_id);
+        return { removed: true };
+      }
+      return {};
+    },
+  });
+
+  vm.runInContext(relayDeviceSlice, ctx);
+
+  // 1. Platform label mapping
+  assert.equal(ctx.relayPlatformLabel("linux"), "Linux");
+  assert.equal(ctx.relayPlatformLabel("ANDROID"), "Android");
+  assert.equal(ctx.relayPlatformLabel("windows"), "Windows");
+  assert.equal(ctx.relayPlatformLabel("macOS"), "macOS");
+  assert.equal(ctx.relayPlatformLabel("mobile"), "手机");
+  assert.equal(ctx.relayPlatformLabel("phone"), "手机");
+  assert.equal(ctx.relayPlatformLabel("desktop"), "桌面");
+  assert.equal(ctx.relayPlatformLabel(""), "设备");
+  assert.equal(ctx.relayPlatformLabel("unknown-os"), "设备");
+
+  // 2. Short ID formatting
+  assert.equal(ctx.formatShortDeviceId("  abcdef123456  "), "abcdef12");
+  assert.equal(ctx.formatShortDeviceId("  abc123  "), "abc123");
+  assert.equal(ctx.formatShortDeviceId("12345678"), "12345678");
+  assert.equal(ctx.formatShortDeviceId(""), "");
+
+  // 3. Load local device & refresh peer devices
+  await ctx.refreshRelayDevices(false);
+  assert.equal(dom["#relay-local-device"].hidden, false);
+  assert.equal(dom["#relay-local-device"].textContent, "本机：ThinkPad · Linux · ID linux-ab");
+  assert.equal(dom["#devices"].children.length, 2);
+
+  const firstCard = dom["#devices"].children[0];
+  const firstPlatform = findAll(firstCard, el => el.className === "device-platform")[0];
+  const firstSub = findAll(firstCard, el => el.className === "device-sub")[0];
+  assert.equal(firstPlatform.textContent, "Android");
+  assert.equal(firstSub.textContent, "同网局域网直连 · ID android-");
+  assert.equal(firstSub.title, "android-1234567890");
+
+  const secondCard = dom["#devices"].children[1];
+  const secondPlatform = findAll(secondCard, el => el.className === "device-platform")[0];
+  const secondSub = findAll(secondCard, el => el.className === "device-sub")[0];
+  assert.equal(secondPlatform.textContent, "Windows");
+  assert.equal(secondSub.textContent, "云端可投递 · ID win-88");
+  assert.equal(secondSub.title, "win-88");
+
+  // 4. Remove stale peer device (must refresh via relay-devices-mru, not relay-sync-devices)
+  const syncCountBeforeRemove = apiCalls.filter(c => c.command === "relay-sync-devices").length;
+  const removeBtn = findAll(firstCard, el => el.tag === "button" && el.textContent === "移除")[0];
+  assert.ok(removeBtn, "设备卡片应提供移除按钮");
+  await removeBtn.onclick();
+  const removeCall = apiCalls.find(c => c.command === "relay-remove-device");
+  assert.deepEqual(JSON.parse(JSON.stringify(removeCall)), {
+    command: "relay-remove-device",
+    payload: { device_id: "android-1234567890" },
+  });
+  assert.equal(
+    apiCalls.filter(c => c.command === "relay-sync-devices").length,
+    syncCountBeforeRemove,
+    "移除设备后不应立即触发云端重同步以免旧名片闪回",
+  );
+  assert.equal(dom["#devices"].children.length, 1, "移除后应立即刷新设备列表");
+  assert.deepEqual(notices.at(-1), { text: "已移除设备", tone: "ok" });
 });

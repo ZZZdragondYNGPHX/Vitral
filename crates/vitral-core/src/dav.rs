@@ -102,8 +102,17 @@ impl std::fmt::Debug for DavConfig {
 }
 
 impl DavConfig {
-    pub(crate) fn device_card_key(&self) -> Option<&str> {
-        self.sync_key.as_deref().map(str::trim).filter(|key| !key.is_empty())
+    pub(crate) fn device_card_key(&self) -> Option<String> {
+        if let Some(key) = self.sync_key.as_deref().map(str::trim).filter(|key| !key.is_empty()) {
+            return Some(key.to_owned());
+        }
+        let user = self.username.as_deref()?.trim();
+        let pass = self.password.as_deref()?.trim_matches(['\r', '\n']);
+        if user.is_empty() || pass.is_empty() {
+            return None;
+        }
+        let endpoint = self.endpoint.trim().trim_end_matches('/');
+        Some(sha256_hex(format!("vitral-webdav-account-card-v1\0{endpoint}\0{user}\0{pass}").as_bytes()))
     }
 
     pub fn from_engine_config(cfg: &EngineConfig) -> Option<Self> {
@@ -812,6 +821,9 @@ fn read_clipboard_ring(
     let Some(enc) = client.read_bytes_opt("clipboard/history_ring.jsonl.enc")? else {
         return Ok(None);
     };
+    if enc.is_empty() {
+        return Ok(None);
+    }
     let (mut ring, _) = decode_valid_clipboard_ring(&decrypt_envelope(&enc, key)?)?;
     if let Some(blob) = client.read_bytes_opt(TOMBSTONES)? {
         let deleted = decode_tombstones(&blob, key)?;
@@ -879,20 +891,40 @@ pub(crate) fn merge_clipboard_ring(
                 })
                 .await?;
                 let missing = enc.is_none();
+                // Decrypt non-empty ciphertext before ETag checks so corrupt payloads always fail with Integrity.
+                // An interrupted write can leave a 0-byte object: preserve already-uploaded cloud images and keep its ETag for If-Match.
+                let (cloud, deletions) = match enc.as_deref() {
+                    Some(bytes) if !bytes.is_empty() => decode_valid_clipboard_ring(&decrypt_envelope(
+                        bytes,
+                        cfg.sync_key.as_deref(),
+                    )?)?,
+                    Some(_) => (
+                        local
+                            .iter()
+                            .filter(|entry| {
+                                entry.kind != crate::clip::ClipboardKind::Image
+                                    || entry
+                                        .media
+                                        .as_ref()
+                                        .and_then(|m| m.cloud_blob.as_deref())
+                                        .is_some()
+                            })
+                            .cloned()
+                            .collect(),
+                        HistoryDeletions::default(),
+                    ),
+                    None => (
+                        local
+                            .iter()
+                            .filter(|entry| entry.kind != crate::clip::ClipboardKind::Image)
+                            .cloned()
+                            .collect(),
+                        HistoryDeletions::default(),
+                    ),
+                };
                 if !missing && tag.is_none() {
                     return Err(VitralError::Io("WebDAV clipboard history response is missing ETag".into()));
                 }
-                let (cloud, deletions) = match enc {
-                    Some(enc) => decode_valid_clipboard_ring(&decrypt_envelope(
-                        &enc,
-                        cfg.sync_key.as_deref(),
-                    )?)?,
-                    None => (local
-                        .iter()
-                        .filter(|entry| entry.kind != crate::clip::ClipboardKind::Image)
-                        .cloned()
-                        .collect(), HistoryDeletions::default()),
-                };
                 // Publish deletions first. A crash between PUTs must fail closed on every reader.
                 let (mut remote, tomb_tag, missing_tombs) = send_http(guard, "read clipboard deletions", async {
                     let reply = request(reqwest::Method::GET, &tombstones_url).send().await.map_err(dav_http_error)?;
@@ -1233,8 +1265,23 @@ pub fn gc_clipboard_blobs(
     referenced: &std::collections::HashSet<String>,
 ) -> Result<(), VitralError> {
     let client = KoofrDavClient::connect(guard, cfg)?;
+    // Skip GC while a 0-byte history object is awaiting self-heal so cloud blobs are never pruned against an empty set.
+    let raw_ring = client.read_bytes_opt("clipboard/history_ring.jsonl.enc")?;
+    if raw_ring.as_deref().is_some_and(|enc| enc.is_empty()) {
+        return Ok(());
+    }
     // Any read/decrypt/parse failure aborts before the first deletion.
-    let cloud_ring = read_clipboard_ring(&client, cfg.sync_key.as_deref())?.unwrap_or_default();
+    let cloud_ring = match raw_ring {
+        Some(enc) => {
+            let (mut ring, _) = decode_valid_clipboard_ring(&decrypt_envelope(&enc, cfg.sync_key.as_deref())?)?;
+            if let Some(blob) = client.read_bytes_opt(TOMBSTONES)? {
+                let deleted = decode_tombstones(&blob, cfg.sync_key.as_deref())?;
+                ring.retain(|entry| !deleted.deleted_tombstones.contains_key(&entry.id));
+            }
+            ring
+        }
+        None => Vec::new(),
+    };
     let cloud_current = client
         .read_bytes_opt("clipboard/current.json.enc")?
         .map(|enc| {
@@ -1319,8 +1366,8 @@ pub(crate) fn sync_device_cards(
     guard.require_online("relay-sync-devices")?;
     let Some(secret) = cfg.device_card_key() else { return Ok(Vec::new()) };
     let client = KoofrDavClient::connect(guard, cfg)?;
-    let key = Some(secret);
-    let own = local.path(secret);
+    let key = Some(secret.as_str());
+    let own = local.path(&secret);
     let data = serde_json::to_vec(local).map_err(|e| VitralError::Internal(e.to_string()))?;
     client.write_bytes(&own, &encrypt_envelope_v2(&data, key, "device_card", &own)?)?;
     let mut cards = Vec::new();
@@ -1336,7 +1383,7 @@ pub(crate) fn sync_device_cards(
         // Cards from an older key or another sync group are not authorized.
         let Ok(plain) = decrypt_envelope_auto(&blob, key, "device_card", path) else { continue };
         let Ok(card) = serde_json::from_slice::<DeviceCard>(&plain) else { continue };
-        if !card.device_id.trim().is_empty() && card.path(secret) == path && card.device_id != local.device_id {
+        if !card.device_id.trim().is_empty() && card.path(&secret) == path && card.device_id != local.device_id {
             cards.push(card);
         }
     }
@@ -1544,7 +1591,7 @@ pub(crate) fn poll_relay(
             let mut notify = None;
             if !known {
                 let identity = (meta.transfer_id.clone(), meta.sha256.clone());
-                if task.background_poll && inbox.is_some_and(|state|
+                if task.is_background_poll() && inbox.is_some_and(|state|
                     state.lock().deferred_auto_downloads.contains(&identity)) {
                     return Ok(());
                 }
@@ -1913,6 +1960,39 @@ fn decode_lexicon_import(
 #[cfg(test)]
 mod device_tests {
     use super::*;
+
+    #[test]
+    fn device_card_key_prefers_sync_group_then_complete_account() {
+        let mut cfg = DavConfig {
+            endpoint: " https://example.org/dav/ ".into(),
+            username: Some(" alice ".into()),
+            password: Some(" secret ".into()),
+            sync_key: Some(" group ".into()),
+            ..Default::default()
+        };
+        assert_eq!(cfg.device_card_key().as_deref(), Some("group"));
+        cfg.sync_key = Some(" ".into());
+        let key = cfg.device_card_key().unwrap();
+        cfg.endpoint = "https://example.org/dav".into();
+        cfg.username = Some("alice".into());
+        cfg.sync_key = None;
+        assert_eq!(cfg.device_card_key().unwrap(), key);
+        for other in [
+            DavConfig { username: Some("bob".into()), ..cfg.clone() },
+            DavConfig { password: Some("secret".into()), ..cfg.clone() },
+            DavConfig { endpoint: "https://other.org/dav".into(), ..cfg.clone() },
+        ] {
+            assert_ne!(other.device_card_key().unwrap(), key);
+        }
+        for anonymous in [
+            DavConfig::default(),
+            DavConfig { username: None, ..cfg.clone() },
+            DavConfig { password: None, ..cfg.clone() },
+            DavConfig { password: Some(String::new()), ..cfg },
+        ] {
+            assert!(anonymous.device_card_key().is_none());
+        }
+    }
 
     #[test]
     fn credentials_and_error_summaries() {
@@ -2375,6 +2455,10 @@ mod relay_tests {
                             None => (404, vec![]),
                         },
                         "PUT" => {
+                            if path == "clipboard/history_ring.jsonl.enc" && files.get(&path).is_some_and(Vec::is_empty) {
+                                assert!(req.headers().iter().any(|h|
+                                    h.field.equiv("If-Match") && h.value.as_str() == "\"v1\""));
+                            }
                             files.insert(path, body);
                             (201, vec![])
                         }
@@ -2543,6 +2627,30 @@ mod relay_tests {
             assert_eq!(std::fs::read(&received[0].local_path).unwrap(), b"old text");
             std::fs::remove_dir_all(dir).unwrap();
             assert_eq!(objects.lock().len(),2);
+        });
+    }
+
+    #[test]
+    fn clipboard_empty_object_repairs_conditionally_but_corruption_is_never_overwritten() {
+        let guard = OfflineGuard::new(false);
+        let path = "clipboard/history_ring.jsonl.enc";
+        let entry = ClipboardEntry {
+            id: "local".into(), content: "copy".into(), timestamp_ms: 123, ..Default::default()
+        };
+        with_dav(|_| panic!("no deletes"), |cfg, objects| {
+            let local = std::slice::from_ref(&entry);
+            let merge = || merge_clipboard_ring(&guard, cfg, &Default::default(), local, 10, &Default::default());
+            objects.lock().insert(path.into(), Vec::new());
+            assert!(download_clipboard_ring(&guard, cfg).unwrap().is_none());
+            assert_eq!(merge().unwrap(), local);
+            assert_eq!(download_clipboard_ring(&guard, cfg).unwrap().unwrap(), local);
+
+            for blob in [vec![0], encrypt_envelope(b"", Some("wrong-key")).unwrap()] {
+                objects.lock().insert(path.into(), blob.clone());
+                assert!(matches!(download_clipboard_ring(&guard, cfg), Err(VitralError::Integrity(_))));
+                assert!(matches!(merge(), Err(VitralError::Integrity(_))));
+                assert_eq!(objects.lock()[path], blob);
+            }
         });
     }
 
