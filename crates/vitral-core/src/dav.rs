@@ -287,26 +287,69 @@ fn dav_error_summary(message: &str) -> String {
         Some("403") => "WebDAV 权限被拒 (403)".into(),
         Some("404") => "WebDAV 路径不存在 (404)".into(),
         _ => {
-            let end = [
-                "headers",
-                "Headers",
-                "response",
-                "Response",
-                "report-to",
-                "body",
-            ]
-            .iter()
-            .filter_map(|marker| head.find(marker))
-            .min()
-            .unwrap_or(head.len());
-            let summary = &head[..end];
-            let summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
-            format!(
-                "WebDAV 操作失败：{}",
-                summary.chars().take(160).collect::<String>()
-            )
+            // A source marker inside a response is untrusted, even if it looks like a network error.
+            let lower = head.to_ascii_lowercase();
+            let end = ["headers", "response", "report-to", "body", "authorization"]
+                .iter()
+                .filter_map(|marker| lower.find(marker))
+                .min()
+                .unwrap_or(head.len());
+            let safe = head[..end]
+                .split_whitespace()
+                .filter(|word| !word.contains("://") && !word.contains('@'))
+                .collect::<Vec<_>>()
+                .join(" ")
+                .replace("error sending request for url", "error sending request");
+            let summary = safe
+                .rsplit_once("Source:")
+                .or_else(|| safe.rsplit_once("source:"))
+                .map_or(safe.as_str(), |(_, source)| source.trim());
+            let summary = summary
+                .strip_prefix("error sending request")
+                .map(|rest| rest.trim_start_matches([' ', ':', ',']))
+                .filter(|reason| !reason.is_empty())
+                .unwrap_or(summary);
+            let summary: String = summary.chars().take(160).collect();
+            if summary.is_empty() {
+                "WebDAV 操作失败".into()
+            } else {
+                format!("WebDAV 操作失败：{summary}")
+            }
         }
     }
+}
+
+fn dav_operation_error(error: opendal::Error) -> VitralError {
+    use std::error::Error;
+
+    // OpenDAL displays only the outer reqwest error ("error sending request"), and
+    // messages like "read data from http response" contain "response". Extract the
+    // structured reqwest cause chain first when present so network reasons survive.
+    if let Some(request) = error
+        .source()
+        .and_then(|e| e.downcast_ref::<reqwest::Error>())
+    {
+        let mut causes = Vec::new();
+        let mut source = request.source();
+        while let Some(cause) = source {
+            let text = cause.to_string();
+            if !text.trim().is_empty() {
+                causes.push(text);
+            }
+            source = cause.source();
+        }
+        if !causes.is_empty() {
+            return VitralError::Io(dav_error_summary(&format!(
+                "source: {}",
+                causes.join(": ")
+            )));
+        }
+        let cleaned = request.to_string();
+        if !cleaned.trim().is_empty() {
+            return VitralError::Io(dav_error_summary(&format!("source: {cleaned}")));
+        }
+    }
+    VitralError::Io(dav_error_summary(&error.to_string()))
 }
 
 fn dav_http_client(follow_redirects: bool) -> Result<reqwest::Client, VitralError> {
@@ -324,9 +367,9 @@ fn dav_http_client(follow_redirects: bool) -> Result<reqwest::Client, VitralErro
         } else {
             reqwest::redirect::Policy::none()
         })
-        .connect_timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(25))
         .pool_idle_timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| VitralError::Io(format!("reqwest client build failed: {e}")))?;
@@ -406,9 +449,9 @@ impl KoofrDavClient {
             ));
         }
         if !trimmed_ep.starts_with("http://") && !trimmed_ep.starts_with("https://") {
-            return Err(VitralError::InvalidArgument(format!(
-                "unsupported WebDAV endpoint URL scheme: {trimmed_ep}"
-            )));
+            return Err(VitralError::InvalidArgument(
+                "unsupported WebDAV endpoint URL scheme".into(),
+            ));
         }
 
         let clean_root = validate_clean_root(cfg.root.as_deref())?;
@@ -442,8 +485,8 @@ impl KoofrDavClient {
             .map_err(|e| VitralError::Io(format!("OpenDAL WebDAV builder failed: {e}")))?
             .layer(
                 TimeoutLayer::new()
-                    .with_timeout(Duration::from_secs(20))
-                    .with_io_timeout(Duration::from_secs(20)),
+                    .with_timeout(Duration::from_secs(25))
+                    .with_io_timeout(Duration::from_secs(25)),
             );
         let ctx = base_op.base_context().with_http_transport(transport);
         Ok((base_op.with_context(ctx), clean_root))
@@ -558,13 +601,13 @@ impl KoofrDavClient {
                     return self
                         .run_operation("dav_write", direct_op.write(&rel, data.to_vec()))?
                         .map(|_| ())
-                        .map_err(|e| VitralError::Io(dav_error_summary(&e.to_string())));
+                        .map_err(dav_operation_error);
                 }
                 let parent_dir = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
                 self.ensure_collections(parent_dir)?;
                 self.run_operation("dav_write", self.op.write(&rel, data.to_vec()))?
                     .map(|_| ())
-                    .map_err(|e| VitralError::Io(dav_error_summary(&e.to_string())))
+                    .map_err(dav_operation_error)
             }
         }
     }
@@ -575,7 +618,7 @@ impl KoofrDavClient {
         match self.run_operation("dav_read", self.op.read(&rel))? {
             Ok(buf) => Ok(Some(buf.to_vec())),
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(VitralError::Io(dav_error_summary(&e.to_string()))),
+            Err(e) => Err(dav_operation_error(e)),
         }
     }
 
@@ -624,7 +667,7 @@ impl KoofrDavClient {
         let rel = validate_rel_path(rel_path, false)?;
         self.run_operation("dav_read", self.op.read(&rel))?
             .map(|b| b.to_vec())
-            .map_err(|e| VitralError::Io(dav_error_summary(&e.to_string())))
+            .map_err(dav_operation_error)
     }
 
     pub fn list_dir(&self, rel_dir: &str) -> Result<Vec<opendal::Entry>, VitralError> {
@@ -638,7 +681,7 @@ impl KoofrDavClient {
         match self.run_operation("dav_list", self.op.list(&dir))? {
             Ok(entries) => Ok(entries),
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(VitralError::Io(dav_error_summary(&e.to_string()))),
+            Err(e) => Err(dav_operation_error(e)),
         }
     }
 
@@ -685,7 +728,7 @@ impl KoofrDavClient {
         match self.run_operation("dav_delete", self.op.delete(&rel))? {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(VitralError::Io(dav_error_summary(&e.to_string()))),
+            Err(e) => Err(dav_operation_error(e)),
         }
     }
 }
@@ -1992,6 +2035,68 @@ mod device_tests {
         ] {
             assert!(anonymous.device_card_key().is_none());
         }
+    }
+
+    #[test]
+    fn dav_error_summary_prefers_transport_cause_and_removes_urls() {
+        let url = "https://alice:private@example.org/dav/relay/?token=secret";
+        let context = format!(
+            "Unexpected (temporary) at list, context: {{ url: {url}, called: reqwest::send, \
+             service: webdav, path: relay/, listed: 0 }} => send http request"
+        );
+        for (marker, reason) in [
+            ("Source:", "operation timed out"),
+            ("source:", "dns error: failed to lookup address information"),
+            ("Source:", "TLS handshake failed"),
+            ("source:", "Connection refused (os error 111)"),
+        ] {
+            let message = format!(
+                "{context}, {marker}\n error sending request for url ({url}): {reason} \
+                 Headers: {{report-to: private}} body: <html>secret</html>"
+            );
+            assert_eq!(dav_error_summary(&message), format!("WebDAV 操作失败：{reason}"));
+        }
+        let summary = dav_error_summary(&format!("{context}, source: {}", "断".repeat(200)));
+        assert_eq!(summary, format!("WebDAV 操作失败：{}", "断".repeat(160)));
+    }
+
+    #[test]
+    fn dav_error_summary_never_reads_sources_from_sensitive_sections() {
+        for marker in ["headers", "Headers", "response", "Response", "report-to", "body", "<html>"] {
+            let message = format!("Unexpected https://alice:private@example.org/ {marker}: Source: secret");
+            assert_eq!(dav_error_summary(&message), "WebDAV 操作失败：Unexpected");
+        }
+        assert_eq!(
+            dav_error_summary("Response { status: 403, headers: { Source: secret } }"),
+            "WebDAV 权限被拒 (403)"
+        );
+    }
+
+    #[test]
+    fn dav_error_summary_follows_reqwest_timeout_source() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let error = network_runtime().unwrap().block_on(async {
+            dav_http_client(true).unwrap()
+                .get(format!("http://{}/?token=secret", server.server_addr()))
+                .timeout(Duration::from_millis(100))
+                .send().await.unwrap_err()
+        });
+        assert!(error.is_timeout());
+        let error = opendal::Error::new(opendal::ErrorKind::Unexpected, "read data from http response")
+            .set_source(error);
+        let VitralError::Io(summary) = dav_operation_error(error) else { panic!() };
+        assert_eq!(summary, "WebDAV 操作失败：operation timed out");
+        assert_eq!(dav_error_summary("response: {}"), "WebDAV 操作失败");
+        let scheme_err = KoofrDavClient::build_operator(
+            &DavConfig {
+                endpoint: "ftp://alice:secret@example.org/?token=xyz".into(),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!scheme_err.contains("alice") && !scheme_err.contains("secret") && !scheme_err.contains("xyz"));
     }
 
     #[test]

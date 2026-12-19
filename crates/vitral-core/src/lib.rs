@@ -12562,6 +12562,67 @@ mod m1c_tests {
     }
 
     #[test]
+    fn relay_background_poll_hides_only_unclaimed_failures_and_offline_cancellation() {
+        use serde_json::json;
+        let dir = state_dir_for_test("relay-poll-errors");
+        let core = VitralCore::init(&json!({
+            "data_dir":dir.0, "device_id":"pc", "assets_dir":"/missing"
+        }).to_string()).unwrap();
+        await_sync_jobs(&core);
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        core.sync.lock().dav_config = Some(DavConfig {
+            endpoint: format!("http://{}", server.server_addr()),
+            ..Default::default()
+        });
+        let request = || {
+            let req = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            assert_eq!(req.method().as_str(), "PROPFIND");
+            assert!(req.url().ends_with("/relay/"));
+            req
+        };
+        let list = || relay_command(&core, "relay-transfer-status", json!({}))["tasks"].clone();
+        let wait_removed = |start: &serde_json::Value| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let status = relay_command(&core, "relay-transfer-status", start.clone());
+                if status["tasks"] == json!([]) { break; }
+                assert_eq!(status["tasks"][0]["state"], "running", "{status}");
+                assert!(std::time::Instant::now() < deadline, "{status}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        let auto = core.start_background_poll().unwrap();
+        request().respond(tiny_http::Response::empty(403)).unwrap();
+        wait_removed(&auto);
+        assert_eq!(list(), json!([]));
+        let error = core.sync_status().last_cloud_error.unwrap();
+        assert!(error.contains("403"), "{error}");
+
+        let manual = || relay_command(&core, "relay-poll-start", json!({}));
+        for promote in [false, true] {
+            let start = if promote { core.start_background_poll().unwrap() } else { manual() };
+            let req = request();
+            if promote {
+                assert_eq!(manual(), start);
+            }
+            req.respond(tiny_http::Response::empty(403)).unwrap();
+            let failed = wait_transfer(&core, &start);
+            assert_eq!(failed["state"], "failed");
+            assert_eq!(failed["error"], error);
+            assert_eq!(list()[0], failed);
+        }
+
+        let history = list();
+        let auto = core.start_background_poll().unwrap();
+        let _pending = request();
+        core.set_pure_offline(true);
+        wait_removed(&auto);
+        assert_eq!(list(), history);
+        assert_eq!(core.sync_status().last_cloud_error.as_deref(), Some(error.as_str()));
+    }
+
+    #[test]
     fn relay_stream_multi_chunk_publish_cancel_reenter_and_receive() {
         use serde_json::json;
         let dir = state_dir_for_test("relay-stream");

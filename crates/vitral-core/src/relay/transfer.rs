@@ -81,6 +81,8 @@ impl<'a> Source<'a> {
 struct Progress {
     #[serde(skip)]
     background_auto: bool,
+    #[serde(skip)]
+    receiving_file: bool,
     device_id: String,
     file_name: String,
     transport: &'static str,
@@ -94,6 +96,16 @@ struct Progress {
     transfer_status: Option<TransferStatus>,
     received_count: usize,
     error: Option<String>,
+}
+
+impl Progress {
+    fn is_silent_background_poll(&self) -> bool {
+        self.background_auto
+            && !self.receiving_file
+            && self.received_count == 0
+            && self.bytes_total == 0
+            && self.file_name.is_empty()
+    }
 }
 
 pub(crate) struct Transfer {
@@ -146,6 +158,7 @@ impl Transfer {
 
     pub fn receiving(&self, device: &str, name: &str) {
         let mut p = self.progress.lock();
+        p.receiving_file = true;
         p.device_id = device.into();
         p.file_name = name.into();
     }
@@ -190,10 +203,8 @@ impl TransferTasks {
             .filter_map(|t| {
                 let progress = t.progress.lock();
                 if id.is_none()
-                    && progress.background_auto
                     && progress.state == "running"
-                    && progress.bytes_total == 0
-                    && progress.file_name.is_empty()
+                    && progress.is_silent_background_poll()
                 {
                     return None;
                 }
@@ -228,6 +239,8 @@ impl TransferTasks {
         {
             let mut p = task.progress.lock();
             p.in_flight = None;
+            let cancelled = task.is_user_cancelled()
+                || matches!(result, Err(VitralError::PureOfflineViolation(_)));
             match result {
                 Ok(status) => {
                     p.state = "completed";
@@ -236,15 +249,20 @@ impl TransferTasks {
                         return;
                     }
                 }
-                Err(error)
-                    if task.is_user_cancelled()
-                        || matches!(error, VitralError::PureOfflineViolation(_)) =>
-                {
+                Err(_) if cancelled => {
                     p.state = "cancelled";
+                    if p.is_silent_background_poll() {
+                        return;
+                    }
                 }
                 Err(error) => {
                     p.state = "failed";
-                    p.error = Some(error.to_string());
+                    let message = error.to_string();
+                    if p.is_silent_background_poll() {
+                        eprintln!("Vitral: relay background poll: {message}");
+                        return;
+                    }
+                    p.error = Some(message);
                 }
             }
         }
