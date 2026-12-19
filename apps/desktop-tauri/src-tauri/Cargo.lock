@@ -5169,7 +5169,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vitral-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "bytes",
  "chacha20poly1305",
@@ -5204,7 +5204,7 @@ dependencies = [
 
 [[package]]
 name = "vitral-desktop"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "base64 0.23.1",
  "gtk",
@@ -5222,7 +5222,7 @@ dependencies = [
 
 [[package]]
 name = "vitral-host-win"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "getrandom 0.2.17",
  "image",
@@ -5235,14 +5235,14 @@ dependencies = [
 
 [[package]]
 name = "vitral-protocol"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "vitral-tokens"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "serde",
  "serde_json",
