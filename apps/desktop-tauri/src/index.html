@@ -323,10 +323,13 @@
           <div class="row">
             <div class="row-copy">
               <label for="prediction-shortcut">预测快捷键</label>
-              <p class="help">两种模式下都可唤起一次预测。可填写 F8 或 Ctrl+Alt+Space 等组合键。</p>
+              <p class="help">点击录制后按下 F8 或 Ctrl+Alt+Space 等快捷键。按 Esc 取消录制。</p>
             </div>
             <div class="row-ctrl">
-              <input id="prediction-shortcut" name="prediction_shortcut" type="text" value="Ctrl+Alt+Space" spellcheck="false" autocomplete="off">
+              <div class="shortcut-key-controls">
+                <input id="prediction-shortcut" name="prediction_shortcut" type="text" value="Ctrl+Alt+Space" readonly>
+                <button type="button" class="btn-mini" id="record-prediction" aria-label="录制预测快捷键">录制</button>
+              </div>
             </div>
           </div>
 

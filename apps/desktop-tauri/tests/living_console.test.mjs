@@ -9,6 +9,34 @@ const indexHtml = readFileSync(new URL("../src/index.html", import.meta.url), "u
 const styleCss = readFileSync(new URL("../src/style.css", import.meta.url), "utf8");
 const recorderHtml = readFileSync(new URL("../src/recorder.html", import.meta.url), "utf8");
 
+test("预测快捷键通过录制更新独立字段，取消和无效按键保留原值", () => {
+  assert.match(indexHtml, /id="prediction-shortcut"[^>]*readonly/);
+  const input = { value: "Ctrl+Alt+Space", closest: () => ({ classList: { add() {}, remove() {} } }) };
+  const button = { focus() {} };
+  const handlers = {};
+  const changes = [];
+  vm.runInNewContext(uiSrc.slice(uiSrc.indexOf("function recordPredictionShortcut("),
+    uiSrc.indexOf("// ================= MODEL CENTER")), {
+    window: { addEventListener: (name, fn) => { handlers[name] = fn; } },
+    $: id => id === "#prediction-shortcut" ? input : button,
+    recordingShortcut: null, dirty: false, setNotice() {},
+    markDirty: field => changes.push(field), checkShortcutConflicts: () => [],
+  });
+  const press = (key, mods) => handlers.keydown({ key, ...mods, preventDefault() {}, stopPropagation() {} });
+  button.onclick();
+  press("a");
+  press("Escape");
+  assert.equal(input.value, "Ctrl+Alt+Space");
+  assert.deepEqual(changes, []);
+  input.onclick();
+  press("F8");
+  assert.equal(input.value, "F8");
+  button.onclick();
+  press(" ", { ctrlKey: true, altKey: true });
+  assert.equal(input.value, "Ctrl+Alt+Space");
+  assert.deepEqual(changes, ["prediction_shortcut", "prediction_shortcut"]);
+});
+
 test("已彻底移除全局 busy 锁死、3 字分词正则与 JSON 字节数组下载反模式", () => {
   assert.doesNotMatch(uiSrc, /\blet\s+busy\s*=/, "不应再存在全局 busy 变量");
   assert.doesNotMatch(uiSrc, /all\("main button"\)/, "不得批量禁用 main button");
@@ -361,7 +389,8 @@ test("Continuum 控制台渲染 active_sessions、精准取消 session_id 且票
     Date,
     run: fn => fn(),
     setNotice: () => {},
-    updateScopeControls: () => {},
+    isScopePending: () => false,
+    isOnlineBlocked: () => false,
     copyClipboardPlainText: t => copiedTexts.push(t),
     CONTINUUM_CAP_LABELS: {
       voice_mic: "无线麦",
@@ -408,9 +437,16 @@ test("Continuum 控制台渲染 active_sessions、精准取消 session_id 且票
       return {};
     },
   });
+  vm.runInContext(uiSrc.slice(uiSrc.indexOf("function syncScopeControls("),
+    uiSrc.indexOf("function syncAppearanceApplyStatus(")), ctx);
   vm.runInContext(contBlock, ctx);
 
+  ctx.syncContinuumOpenSelectors([]);
+  assert.equal(dom["#btn-continuum-open"].disabled, true);
+  dom["#cont-open-device"].value = "phone-1";
+
   await ctx.loadContinuumState(true);
+  assert.equal(dom["#btn-continuum-open"].disabled, false);
   assert.equal(dom["#continuum-sessions-count"].textContent, "2");
   assert.equal(dom["#continuum-active-sessions-list"].children.length, 2);
 

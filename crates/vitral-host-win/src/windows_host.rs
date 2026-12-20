@@ -846,9 +846,16 @@ pub fn serve() -> Result<()> {
                         }
                         active.clear();
                     }
+                    // Already-running applications may still have an older TSF DLL loaded.
+                    if cmd == "predict-request" && args["trigger"] != "manual"
+                        && core.profile_state()["prediction_trigger_mode"] != "auto"
+                    {
+                        return Ok(serde_json::to_value(core.predict_cancel())?);
+                    }
                     if caller.restricted && cmd == "profile-state" {
                         let state = core.profile_state();
                         return Ok(json!({"prediction_enabled": state["prediction_enabled"],
+                            "prediction_trigger_mode": state["prediction_trigger_mode"],
                             "prediction_delay_ms": state["prediction_delay_ms"]}));
                     }
                     if cmd == "clipboard-push" {
@@ -857,6 +864,10 @@ pub fn serve() -> Result<()> {
                     }
                     if cmd == "shortcuts-state" {
                         let mut state = commands::execute(&core, &cmd, &args)?;
+                        let profile = core.profile_state();
+                        if profile["prediction_enabled"] == true {
+                            state["prediction_shortcut"] = profile["prediction_shortcut"].clone();
+                        }
                         if let Ok(raw) = settings_path().and_then(|p| fs::read(p).map_err(Into::into)) {
                             if let Ok(saved) = serde_json::from_slice::<Value>(&raw) {
                                 if let Some(theme) = saved.get("theme").filter(|v| v.is_string()) {

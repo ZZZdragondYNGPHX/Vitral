@@ -1026,7 +1026,8 @@ if (fuzzyMaster) {
 
 async function saveAll(onlyFields = null) {
   if (recordingShortcut) finishShortcut(null);
-  const conflicts = !onlyFields || onlyFields.has("shortcuts") ? checkShortcutConflicts() : [];
+  const conflicts = !onlyFields || ["shortcuts", "prediction_shortcut", "prediction_enabled"].some(k => onlyFields.has(k))
+    ? checkShortcutConflicts() : [];
   if (conflicts.length) {
     setNotice(conflicts[0], "error");
     return;
@@ -4320,6 +4321,21 @@ function readShortcuts() {
   }));
 }
 
+function recordPredictionShortcut() {
+  if (recordingShortcut) finishShortcut(null);
+  const key = $("#prediction-shortcut");
+  const record = $("#record-prediction");
+  const card = key.closest(".row");
+  recordingShortcut = { key, record, card, prediction: true };
+  card.classList.add("is-recording");
+  record.textContent = "请按键…";
+  record.focus();
+  setNotice("请按 F1–F12 或 Ctrl/Alt 组合键，Esc 取消", "busy");
+}
+
+$("#record-prediction").onclick = recordPredictionShortcut;
+$("#prediction-shortcut").onclick = recordPredictionShortcut;
+
 function finishShortcut(key) {
   const capture = recordingShortcut;
   if (!capture) return;
@@ -4328,8 +4344,9 @@ function finishShortcut(key) {
   recordingShortcut = null;
   if (key !== null) {
     capture.key.value = key;
-    checkShortcutConflicts();
-    markDirty("shortcuts");
+    const conflicts = checkShortcutConflicts();
+    markDirty(capture.prediction ? "prediction_shortcut" : "shortcuts");
+    if (conflicts.length) setNotice(conflicts[0], "error");
   } else {
     setNotice(dirty ? "有未保存的更改" : "已取消录制", dirty ? "dirty" : "idle");
   }
@@ -4342,15 +4359,19 @@ window.addEventListener(
     e.preventDefault();
     e.stopPropagation();
     if (e.key === "Escape") return finishShortcut(null);
-    if (e.key === "Backspace" || e.key === "Delete") return finishShortcut("");
+    if (e.key === "Backspace" || e.key === "Delete") return finishShortcut(recordingShortcut.prediction ? null : "");
     if (e.key === "Shift") {
-      recordingShortcut.shift = !e.ctrlKey && !e.altKey && !e.metaKey;
+      recordingShortcut.shift = !recordingShortcut.prediction && !e.ctrlKey && !e.altKey && !e.metaKey;
       return;
     }
     recordingShortcut.shift = false;
     if (["Control", "Alt", "Meta"].includes(e.key)) return;
-    if (e.metaKey || (!e.ctrlKey && !e.altKey && !/^F([1-9]|1[0-2])$/.test(e.key))) {
-      setNotice("请使用 Ctrl/Alt 组合键、F1–F12，或单按 Shift", "error");
+    const functionKey = /^F([1-9]|1[0-2])$/.test(e.key);
+    const combo = (e.ctrlKey || e.altKey) && /^([a-zA-Z0-9 ]|Enter)$/.test(e.key);
+    if (e.metaKey || !(functionKey || combo)) {
+      setNotice(recordingShortcut.prediction
+        ? "请按 F1–F12，或用 Ctrl/Alt 搭配字母、数字、空格或回车"
+        : "请使用 Ctrl/Alt 组合键、F1–F12，或单按 Shift", "error");
       return;
     }
     const base = e.key === " " ? "Space" : e.key === "Enter" ? "Enter" : e.key.toUpperCase();
@@ -6025,7 +6046,7 @@ function syncContinuumOpenSelectors(grants) {
     devSelect.append(opt);
     devSelect.disabled = true;
     capSelect.disabled = true;
-    updateScopeControls("continuum");
+    syncScopeControls("continuum");
     return;
   }
   devSelect.disabled = false;
@@ -6054,7 +6075,7 @@ function syncContinuumOpenSelectors(grants) {
     capSelect.value = prevCap;
   }
   capSelect.disabled = false;
-  updateScopeControls("continuum");
+  syncScopeControls("continuum");
 }
 
 function renderContinuumState() {

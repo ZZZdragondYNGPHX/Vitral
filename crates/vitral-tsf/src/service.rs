@@ -12,6 +12,7 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
     time::{Duration, Instant},
 };
+use vitral_core::predict::PredictTrigger;
 use vitral_host_win::windows_host::PipeClient;
 use windows::{
     core::*,
@@ -292,6 +293,18 @@ impl View {
     }
 }
 
+fn prediction_delay(state: &Value, trigger: PredictTrigger) -> Option<u32> {
+    if state["prediction_enabled"] != true
+        || (trigger != PredictTrigger::Manual && state["prediction_trigger_mode"] != "auto")
+    {
+        return None;
+    }
+    Some(match trigger {
+        PredictTrigger::Live => state["prediction_delay_ms"].as_u64().unwrap_or(380).clamp(150, 2000) as u32,
+        PredictTrigger::CatchUp | PredictTrigger::Manual => 1,
+    })
+}
+
 struct Editor {
     id: String,
     host: PathBuf,
@@ -306,13 +319,14 @@ struct Editor {
     view: RefCell<View>,
     shift_held: Cell<bool>,
     shortcuts: RefCell<Vec<String>>,
+    prediction_shortcut: RefCell<String>,
     ipc_failed: Cell<bool>,
     ipc_backoff_until: Cell<Option<Instant>>,
     needs_refocus: Cell<bool>,
     no_learning: Cell<bool>,
     full_commands: Cell<bool>,
     prediction_polls: Cell<u32>,
-    prediction_trigger: Cell<bool>,
+    prediction_trigger: Cell<PredictTrigger>,
     language_bar: RefCell<Option<langbar::LanguageBar>>,
     epoch: Cell<u64>,
     subscription: RefCell<Option<Subscription>>,
@@ -528,6 +542,7 @@ impl Editor {
         };
         drop(view);
         self.shortcuts.borrow_mut().clear();
+        self.prediction_shortcut.borrow_mut().clear();
         let old = self.composition.borrow_mut().take();
         if let Some((ctx, comp)) = old {
             let session: ITfEditSession = Finish {
@@ -643,7 +658,7 @@ impl Editor {
     }
     fn schedule_prediction(
         self: &Rc<Self>,
-        catch_up: bool,
+        trigger: PredictTrigger,
         anchor: Option<(ITfContext, ITfRange)>,
     ) {
         self.cancel_prediction(false);
@@ -654,24 +669,14 @@ impl Editor {
         {
             return;
         }
-        self.prediction_anchor.replace(anchor);
-        self.prediction_polls.set(0);
-        self.prediction_trigger.set(catch_up);
         let Ok(state) = self.call("profile-state", json!({})) else {
             self.recover_ipc_failure();
             return;
         };
-        if state["prediction_enabled"] == false {
-            return;
-        }
-        let delay = if catch_up {
-            1
-        } else {
-            state["prediction_delay_ms"]
-                .as_u64()
-                .unwrap_or(380)
-                .clamp(150, 2000) as u32
-        };
+        let Some(delay) = prediction_delay(&state, trigger) else { return };
+        self.prediction_anchor.replace(anchor);
+        self.prediction_polls.set(0);
+        self.prediction_trigger.set(trigger);
         self.defer(Job::Prediction, delay);
     }
     fn poll_prediction(self: &Rc<Self>) {
@@ -697,7 +702,7 @@ impl Editor {
                 .into_owned();
             let view = self.view.borrow();
             let context = &view.context_before;
-            self.call("predict-request", json!({"app_id":app,"context_before":context,"context_after":view.context_after,"trigger":if self.prediction_trigger.get() {"catch_up"} else {"live"},"is_composing":false,"is_password":false}))
+            self.call("predict-request", json!({"app_id":app,"context_before":context,"context_after":view.context_after,"trigger":self.prediction_trigger.get(),"is_composing":false,"is_password":false}))
         } else {
             self.call(
                 "predict-poll",
@@ -748,6 +753,7 @@ impl Editor {
     fn refresh_shortcuts(&self) -> Result<()> {
         let state = self.call("shortcuts-state", json!({}))?;
         self.shortcuts.replace(shortcut_bindings(&state));
+        self.prediction_shortcut.replace(state["prediction_shortcut"].as_str().unwrap_or_default().to_owned());
         if !self.view.borrow().active || state["theme"].is_string() {
             self.style(&state);
         }
@@ -813,7 +819,7 @@ impl Editor {
             }
             if let Some(ctx) = self.current_context() {
                 self.subscribe(&ctx);
-                self.refresh_context(true);
+                self.refresh_context(PredictTrigger::CatchUp);
             }
         } else {
             self.cancel_assist();
@@ -1036,11 +1042,12 @@ impl Service {
                 view: Default::default(),
                 shift_held: Cell::new(false),
                 shortcuts: Default::default(),
+                prediction_shortcut: Default::default(),
                 ipc_failed: Cell::new(false),
                 ipc_backoff_until: Cell::new(None),
                 needs_refocus: Cell::new(false),
                 prediction_polls: Cell::new(0),
-                prediction_trigger: Cell::new(false),
+                prediction_trigger: Cell::default(),
                 language_bar: RefCell::new(None),
                 epoch: Default::default(),
                 subscription: Default::default(),
@@ -1290,6 +1297,11 @@ impl Service_Impl {
             };
         }
         if let Some(key) = Self::shortcut_name(code) {
+            if !composing && view.mode == 0 && !self.editor.no_learning.get()
+                && self.editor.prediction_shortcut.borrow().as_str() == key
+            {
+                return Some(Action::new("prediction-request", json!({})));
+            }
             if self.editor.shortcuts.borrow().contains(&key) {
                 return Some(Action::new(
                     if (l.0 & (1 << 30)) != 0 {
@@ -1518,8 +1530,15 @@ impl ITfKeyEventSink_Impl for Service_Impl {
             return Ok(false.into());
         }
         self.editor.shift_held.set(false);
+        let action = self.key(w, l);
+        if ctx.is_some() && action.as_ref().is_some_and(|a| a.cmd == "prediction-request") {
+            if l.0 & (1 << 30) == 0 {
+                self.editor.refresh_context(PredictTrigger::Manual);
+            }
+            return Ok(true.into());
+        }
         Ok(ctx
-            .zip(self.key(w, l))
+            .zip(action)
             .is_some_and(|(c, a)| self.edit(c, a, EditSource::Key).unwrap_or(false))
             .into())
     }
@@ -2132,6 +2151,26 @@ unsafe extern "C" fn panel_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prediction_requires_shortcut_unless_auto_is_explicit() {
+        use PredictTrigger::*;
+        let mut state = json!({"prediction_enabled":true});
+        for mode in [Value::Null, json!("manual_only"), json!("unknown")] {
+            state["prediction_trigger_mode"] = mode;
+            assert_eq!(prediction_delay(&state, Live), None);
+            assert_eq!(prediction_delay(&state, CatchUp), None);
+            assert_eq!(prediction_delay(&state, Manual), Some(1));
+        }
+        state["prediction_trigger_mode"] = json!("auto");
+        assert_eq!(prediction_delay(&state, Live), Some(380));
+        assert_eq!(prediction_delay(&state, CatchUp), Some(1));
+        assert_eq!(prediction_delay(&state, Manual), Some(1));
+        state["prediction_enabled"] = json!(false);
+        for trigger in [Live, CatchUp, Manual] {
+            assert_eq!(prediction_delay(&state, trigger), None);
+        }
+    }
 
     #[test]
     fn panel_requests_allow_deferred_sessions_and_keys_remain_synchronous() {

@@ -335,15 +335,15 @@ impl Editor {
         if self.composition.borrow().is_none() && self.view.borrow().mode == 0 {
             self.epoch.set(self.epoch.get().wrapping_add(1));
         }
-        self.refresh_context(true);
+        self.refresh_context(PredictTrigger::CatchUp);
     }
-    pub(super) fn refresh_context(self: &Rc<Self>, catch_up: bool) {
+    pub(super) fn refresh_context(self: &Rc<Self>, trigger: PredictTrigger) {
         let snapshot = self.snapshot(false).ok();
         if self.sync_snapshot(snapshot.as_ref()).is_err() {
             return;
         }
         if let Some(s) = snapshot.filter(|s| s.empty && self.assist.borrow().is_none()) {
-            self.schedule_prediction(catch_up, Some((s.ctx, s.anchor)));
+            self.schedule_prediction(trigger, Some((s.ctx, s.anchor)));
         }
     }
     pub(super) fn flush_receipts(&self) {
@@ -360,7 +360,7 @@ impl Editor {
             let _ = self.call(cmd, args);
         }
         if self.pending_prediction.take() {
-            self.refresh_context(false);
+            self.refresh_context(PredictTrigger::Live);
         }
         if let Some(cmd) = self.pending_function.take() {
             if self.timers.borrow().contains_key(&Job::Context) || self.needs_refocus.get() {
