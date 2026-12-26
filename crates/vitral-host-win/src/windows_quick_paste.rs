@@ -37,6 +37,7 @@ const WHEEL: u32 = WM_APP + 7;
 const THEME: u32 = WM_APP + 8;
 const RESULT: u32 = WM_APP + 9;
 const RENDER: u32 = WM_APP + 10;
+const FILEBOX: u32 = WM_APP + 11;
 const TOP: i32 = 88;
 const FOOTER: i32 = 78;
 const CHIP_HEIGHT: i32 = 32;
@@ -75,6 +76,34 @@ pub(super) struct QuickPasteHandle {
     pending: Arc<Mutex<Option<ShowRequest>>>,
 }
 impl QuickPasteHandle {
+    // Reuse the existing engine window solely for shell callback delivery.
+    pub(super) fn notify_files(&self, body: &str) {
+        use windows_sys::Win32::UI::Shell::*;
+        let mut icon = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd as HWND,
+            uID: 1,
+            uFlags: NIF_ICON | NIF_INFO | NIF_MESSAGE | NIF_TIP,
+            uCallbackMessage: FILEBOX,
+            hIcon: unsafe { LoadIconW(null_mut(), IDI_INFORMATION) },
+            dwInfoFlags: NIIF_INFO,
+            ..Default::default()
+        };
+        for (dest, text) in [(icon.szTip.as_mut_slice(), "Vitral"),
+                             (icon.szInfoTitle.as_mut_slice(), "文件盒收到新文件"),
+                             (icon.szInfo.as_mut_slice(), body)] {
+            let len = dest.len() - 1;
+            for (slot, c) in dest[..len].iter_mut().zip(text.encode_utf16()) {
+                *slot = c;
+            }
+        }
+        unsafe {
+            if Shell_NotifyIconW(NIM_MODIFY, &icon) == 0 {
+                Shell_NotifyIconW(NIM_ADD, &icon);
+            }
+        }
+    }
+
     pub(super) fn show(&self, request: ShowRequest) -> Result<(), String> {
         let mut pending = self
             .pending
@@ -1918,7 +1947,7 @@ unsafe extern "system" fn edit_proc(
 // Even synchronous control/focus notifications cannot reenter a State borrow.
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: usize, l: isize) -> isize {
     match message {
-        SHOW | KEY | FILTER | HIDE | CLICK | MENU | WHEEL | THEME | RESULT | RENDER | WM_TIMER => {
+        FILEBOX | SHOW | KEY | FILTER | HIDE | CLICK | MENU | WHEEL | THEME | RESULT | RENDER | WM_TIMER => {
             DEFERRED.with(|queue| {
                 queue.borrow_mut().push_back(MSG {
                     hwnd,
@@ -2164,6 +2193,20 @@ unsafe fn run(
                 break;
             }
             match message.message {
+                FILEBOX => {
+                    use windows_sys::Win32::UI::Shell::*;
+                    let action = message.lParam as u32;
+                    if matches!(action, NIN_BALLOONUSERCLICK | WM_LBUTTONUP) {
+                        if let Ok(exe) = std::env::current_exe() {
+                            let _ = std::process::Command::new(exe).arg("--filebox").spawn();
+                        }
+                    }
+                    if matches!(action, NIN_BALLOONUSERCLICK | NIN_BALLOONTIMEOUT | NIN_BALLOONHIDE | WM_LBUTTONUP) {
+                        Shell_NotifyIconW(NIM_DELETE, &NOTIFYICONDATAW {
+                            cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default()
+                        });
+                    }
+                }
                 SHOW => {
                     let request = pending.lock().ok().and_then(|mut request| request.take());
                     if let Some(request) = request {

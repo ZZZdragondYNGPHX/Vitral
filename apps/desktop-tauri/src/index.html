@@ -42,13 +42,17 @@
           <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="3" width="8" height="4" rx="1.2"/><path d="M16 5h2a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2"/><path d="M9 12h6M9 16h4"/></svg>
           <span>词库与剪贴板</span>
         </button>
+        <button type="button" data-tab="filebox">
+          <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13.5 5.4 6a2 2 0 0 1 1.9-1.4h9.4a2 2 0 0 1 1.9 1.4l2.4 7.5"/><path d="M3 13.5h5.2a1.6 1.6 0 0 1 1.4.85l.7 1.3a1.6 1.6 0 0 0 1.4.85h.6a1.6 1.6 0 0 0 1.4-.85l.7-1.3a1.6 1.6 0 0 1 1.4-.85H21v4.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+          <span>文件盒</span>
+        </button>
         <button type="button" data-tab="memory">
           <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 20a8 8 0 0 1 16 0"/><path d="M18 4.5a3 3 0 0 1 2 5"/></svg>
           <span>个人记忆</span>
         </button>
         <button type="button" data-tab="cloud">
           <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.5 19H9a5 5 0 0 1-.8-9.94A6.5 6.5 0 0 1 20.6 11a4 4 0 0 1-3.1 8z"/></svg>
-          <span>同步与闪传</span>
+          <span>云同步</span>
         </button>
         <button type="button" data-tab="models">
           <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 3.5 7.5 12 12l8.5-4.5L12 3z"/><path d="M3.5 12.5 12 17l8.5-4.5"/><path d="M3.5 17 12 21.5 20.5 17"/></svg>
@@ -726,6 +730,62 @@
         </article>
       </section>
 
+      <!-- ================= TAB 3.2: FILEBOX ================= -->
+      <section id="filebox" hidden>
+        <article class="card" id="filebox-card">
+          <div class="card-head row-head filebox-head">
+            <div class="filebox-head-copy">
+              <div class="title-with-badge">
+                <h2>文件盒</h2>
+                <span class="badge" id="filebox-status-badge" hidden></span>
+              </div>
+              <div class="filebox-dir-row">
+                <span class="filebox-dir-tag" id="filebox-dir-label" hidden></span>
+              </div>
+            </div>
+            <div class="btn-cluster filebox-head-actions">
+              <button type="button" class="btn-accent-soft" id="btn-filebox-goto-cloud" hidden>去配置云同步</button>
+              <button type="button" class="btn-ghost online" id="btn-filebox-refresh" aria-label="刷新文件盒" title="刷新云端文件列表">
+                <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+                <span>刷新</span>
+              </button>
+              <button type="button" class="primary online" id="btn-filebox-add">
+                <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                <span>添加文件</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="filebox-state-banner" class="inline-alert is-info" hidden role="status"></div>
+
+          <button type="button" id="filebox-dropzone" class="filebox-drop online">
+            <span class="filebox-drop-icon" aria-hidden="true">
+              <svg class="ic" viewBox="0 0 24 24"><path d="M12 16V4m0 0-4 4m4-4 4 4"/><path d="M4 17v1a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-1"/></svg>
+            </span>
+            <span class="filebox-drop-copy">
+              <strong class="filebox-drop-title">拖入文件即可加密上传，或点击添加</strong>
+              <span class="filebox-drop-sub">支持多选批量投递 · 单文件最高 8 GiB</span>
+            </span>
+          </button>
+
+          <div id="filebox-transfers-wrap" class="filebox-transfers-wrap" hidden>
+            <div class="group-title">正在传输 <span class="badge is-accent" id="filebox-transfers-count" aria-live="polite">0</span></div>
+            <ul id="filebox-transfers" class="filebox-transfer-list" aria-label="进行中传输任务"></ul>
+          </div>
+        </article>
+
+        <article class="card" id="filebox-list-card">
+          <div class="card-head row-head">
+            <div class="title-with-badge">
+              <h2>云端文件</h2>
+              <span class="badge" id="filebox-count" aria-live="polite">0</span>
+            </div>
+          </div>
+          <div id="filebox-empty" class="empty-state">文件盒为空，拖入或点击「添加文件」即可存入云端</div>
+          <ul id="filebox-list" class="filebox-list" aria-label="云端文件列表"></ul>
+        </article>
+      </section>
+
       <!-- ================= TAB 3.5: SCOPED MEMORY & STYLE FINGERPRINT ================= -->
       <section id="memory" hidden>
         <article class="card">
@@ -887,7 +947,7 @@
         </article>
       </section>
 
-      <!-- ================= TAB 4: CLOUD SYNC & TRANSFER ================= -->
+      <!-- ================= TAB 4: CLOUD SYNC ================= -->
       <section id="cloud" hidden>
         <article class="card offline-hero" id="offline-card">
           <div class="row no-border">
@@ -982,37 +1042,6 @@
               <ul id="lan-friends-list" class="friend-list" aria-label="固定直连对端地址列表"></ul>
               <p id="lan-friends-empty" class="help">尚未添加固定直连设备，局域网内仍会自动尝试 mDNS 发现</p>
             </div>
-          </div>
-        </article>
-
-        <article class="card" id="relay-card">
-          <div class="card-head row-head">
-            <div>
-              <h2>文件传输</h2>
-              <span class="card-sub">支持最高 8 GiB 流式传输，同网局域网直连，跨网分片加密经云端投递。</span>
-            </div>
-            <div class="btn-cluster">
-              <button type="button" class="online btn-accent-soft" data-action="relay-sync-devices">刷新设备</button>
-              <button type="button" class="online btn-ghost" data-action="relay-poll-start">检查新收件</button>
-            </div>
-          </div>
-
-          <div id="relay-local-device" class="relay-local-device" hidden></div>
-
-          <div class="device-strip-wrap">
-            <ul id="devices" class="device-strip" aria-label="已授权设备"></ul>
-            <div id="devices-empty" class="empty-state compact">暂无已授权设备</div>
-          </div>
-
-          <div id="relay-transfers-wrap" class="relay-transfers-wrap" hidden>
-            <div class="group-title">传输任务 <span class="badge" id="relay-transfers-count" aria-live="polite">0</span></div>
-            <ul id="relay-transfers" class="relay-transfer-list" aria-label="传输任务"></ul>
-          </div>
-
-          <div id="inbox-wrap" tabindex="-1">
-            <div class="group-title">收件箱 <span class="badge is-ok" id="staged-count" aria-live="polite">0</span></div>
-            <div id="inbox-empty" class="empty-state compact">暂无收到的文件</div>
-            <ul id="inbox" class="inbox-list"></ul>
           </div>
         </article>
 
@@ -1111,7 +1140,7 @@
             <div class="inline-alert is-info" style="margin:6px 0">
               该票据仅绑定当前一次性会话、到期自动失效且不泄露长期配对密钥；系统不会自动写入剪贴板同步链，请通过扫码或手动导入手机端。
             </div>
-            <div id="continuum-ticket-meta" class="staged-file-meta"></div>
+            <div id="continuum-ticket-meta" class="continuum-ticket-meta"></div>
             <textarea id="continuum-ticket-json" class="continuum-ticket-json" rows="4" readonly spellcheck="false" aria-label="一次性会话票据 JSON"></textarea>
           </div>
 

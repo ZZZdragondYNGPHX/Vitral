@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from harnesses import AIMockServer, LocalSendMockPeer, WebDAVMockServer
+from harnesses import AIMockServer, WebDAVMockServer
 from vitral_e2e.adapter import VitralCommandError, VitralTarget
 from vitral_e2e.discovery import DiscoveredTargets
 from vitral_e2e.tokens import assert_english_only_brand, assert_no_toolbar_text_labels
@@ -473,10 +473,9 @@ def test_t3_f12_x_f09_f11_f19_pure_offline_blocks_network_keeps_local_engines(
     vitral_target: VitralTarget,
     discovered_targets: DiscoveredTargets,
     webdav_server: WebDAVMockServer,
-    localsend_server: LocalSendMockPeer,
     ai_server: AIMockServer,
 ) -> None:
-    """F12 x F09 x F11 x F19: Pure Offline blocks WebDAV/LocalSend/BYOK while local voice, PureRustEngine, & HW run."""
+    """F12 x F09 x F11 x F19: Pure Offline blocks WebDAV/FileBox/BYOK while local voice, PureRustEngine, & HW run."""
     fx_dir = _fixtures_dir(discovered_targets)
     pcm = _read_wav_pcm(fx_dir / "audio" / "mandarin_short_16k.wav")
     fx_mao = json.loads((fx_dir / "handwriting" / "mode1_mao.json").read_text(encoding="utf-8"))
@@ -485,19 +484,8 @@ def test_t3_f12_x_f09_f11_f19_pure_offline_blocks_network_keeps_local_engines(
     vitral_target.init({
         "koofr_endpoint": webdav_server.koofr_endpoint,
         "ai_endpoint": ai_server.ollama_url,
-        "known_devices": [
-            {
-                "device_id": localsend_server.fingerprint,
-                "device_name": localsend_server.alias,
-                "tier": "lan",
-                "usage_count": 1,
-                "last_used_ms": 1000,
-                "localsend_url": localsend_server.base_url,
-            }
-        ],
     })
     webdav_server.clear_request_log()
-    localsend_server.clear_request_log()
     ai_server.clear_request_log()
 
     vitral_target.set_pure_offline(True)
@@ -508,12 +496,11 @@ def test_t3_f12_x_f09_f11_f19_pure_offline_blocks_network_keeps_local_engines(
     with pytest.raises(VitralCommandError):
         vitral_target.restore_from_koofr({"koofr_endpoint": webdav_server.koofr_endpoint})
     with pytest.raises(VitralCommandError):
-        vitral_target.relay_send(localsend_server.fingerprint, "blocked-lan-payload")
+        vitral_target.filebox_upload_start(Path(__file__))
     with pytest.raises(VitralCommandError):
-        vitral_target.relay_poll_inbox()
+        vitral_target.filebox_refresh()
 
     assert webdav_server.request_log == []
-    assert localsend_server.request_log == []
     assert ai_server.request_log == []
 
     # Offline SenseVoice remains operational
@@ -541,7 +528,6 @@ def test_t3_f12_x_f09_f11_f19_pure_offline_blocks_network_keeps_local_engines(
     assert m2_res["composing_text"] == "手写中文"
 
     assert webdav_server.request_log == []
-    assert localsend_server.request_log == []
     assert ai_server.request_log == []
 
 
@@ -595,14 +581,13 @@ def test_t3_f05_x_f10_per_app_cn_en_mixed_punct_and_time_macros(
 
 
 @pytest.mark.requires_core
-def test_t3_f11_x_f10_quick_paste_ram_lifecycle_localsend_and_webdav_ring(
+def test_t3_f11_x_f10_quick_paste_ram_lifecycle_filebox_and_webdav_ring(
     vitral_target: VitralTarget,
     discovered_targets: DiscoveredTargets,
     webdav_server: WebDAVMockServer,
-    localsend_server: LocalSendMockPeer,
     tmp_path: Path,
 ) -> None:
-    """F11 x F10: PROPOSAL v1.2 RAM-only Quick Paste across two devices + WebDAV history_ring + LocalSend."""
+    """F11 x F10: PROPOSAL v1.2 RAM-only Quick Paste across two devices + WebDAV history_ring + FileBox."""
     dev_a = vitral_target
     dev_b = VitralTarget(targets=discovered_targets, state_dir=tmp_path / "dev_b_qp")
     try:
@@ -610,16 +595,6 @@ def test_t3_f11_x_f10_quick_paste_ram_lifecycle_localsend_and_webdav_ring(
             "koofr_endpoint": webdav_server.koofr_endpoint,
             "device_id": "dev-a",
             "clipboard_ring_capacity": 5,
-            "known_devices": [
-                {
-                    "device_id": localsend_server.fingerprint,
-                    "device_name": localsend_server.alias,
-                    "tier": "lan",
-                    "usage_count": 2,
-                    "last_used_ms": 2000,
-                    "localsend_url": localsend_server.base_url,
-                }
-            ],
         })
         dev_b.init({
             "koofr_endpoint": webdav_server.koofr_endpoint,
@@ -654,11 +629,14 @@ def test_t3_f11_x_f10_quick_paste_ram_lifecycle_localsend_and_webdav_ring(
         dev_b.on_ime_open()
         assert _qp_content(dev_b.quick_paste_state()) is None
 
-        # LocalSend v2 transfer alongside persistent WebDAV ring
-        tx = dev_a.relay_send(localsend_server.fingerprint, "lan-quick-text")
-        assert tx.get("status") in ("ok", "sent", "delivered", "queued")
-        assert len(localsend_server.received_transfers) == 1
-        assert webdav_server.file_exists("clipboard/history_ring.jsonl.enc")
+        source = tmp_path / "independent.txt"
+        source.write_text("file only", encoding="utf-8")
+        before = dev_b.clipboard_state()["ring"]
+        upload = dev_a.filebox_wait(dev_a.filebox_upload_start(source))
+        assert dev_b.filebox_refresh()["added_ids"] == [upload["id"]]
+        assert dev_b.clipboard_state()["ring"] == before
+        assert _qp_content(dev_b.quick_paste_state()) is None
+        webdav_server.wait_for_file("clipboard/history_ring.jsonl.enc")
         webdav_server.assert_no_live_slot()
     finally:
         dev_b.close()
@@ -905,7 +883,7 @@ def test_t3_f01_x_f04_toolchain_ffi_jni_abi_symbol_parity(
     vitral_target: VitralTarget,
     discovered_targets: DiscoveredTargets,
 ) -> None:
-    """F01 x F04: Cross-target toolchains produce ABI-v1 C-ABI (40 symbols) & JNI (38 camelCase methods)."""
+    """F01 x F04: Cross-target toolchains produce the declared ABI-v1 C and JNI exports."""
     header_path = vitral_target.require_ffi_header()
     header = header_path.read_text(encoding="utf-8")
     assert "#define VITRAL_ABI_VERSION 1" in header
@@ -917,7 +895,7 @@ def test_t3_f01_x_f04_toolchain_ffi_jni_abi_symbol_parity(
     m = re.search(r'extern "C" \{(.*?)#ifdef __cplusplus', header, re.S)
     assert m is not None
     declared_ffi = re.findall(r"\b(vitral_\w+)\s*\(", m.group(1))
-    assert len(declared_ffi) == 41
+    assert len(declared_ffi) == 39
     for sym in declared_ffi:
         assert hasattr(cdll, sym), f"Missing C-ABI symbol {sym} in libvitral_ffi.so"
 
@@ -926,7 +904,7 @@ def test_t3_f01_x_f04_toolchain_ffi_jni_abi_symbol_parity(
     assert nm_bin is not None
     jni_rs = (discovered_targets.vitral_root / "crates" / "vitral-jni" / "src" / "lib.rs").read_text(encoding="utf-8")
     expected_jni = set(re.findall(r'pub extern "system" fn (Java_dev_vitral_ime_core_VitralNative_\w+)', jni_rs))
-    assert len(expected_jni) == 39
+    assert len(expected_jni) == 41
 
     for lib_path in jni_libs:
         proc = subprocess.run(
@@ -1016,13 +994,12 @@ def test_t3_f09_x_f19_mode2_tier3_byok_disambiguation_vs_entropy_lock(
     vitral_target.init({
         "ai_endpoint": ai_server.openai_url,
         "ai_tier3_enabled": True,
-        "enable_tier3_ai": True,
     })
     vitral_target.import_lexicon(scel_path, "scel")
 
     vitral_target.hw_begin("ContinuousLattice")
     _replay_strokes(vitral_target, fx_ambig["strokes"])
-    ambig_res = vitral_target.hw_end()
+    ambig_res = vitral_target.hw_disambiguate()
     assert ambig_res["composing_text"] == "爆光老登金币"
     assert len(ai_server.request_log) >= 1
 
@@ -1030,7 +1007,7 @@ def test_t3_f09_x_f19_mode2_tier3_byok_disambiguation_vs_entropy_lock(
     vitral_target.hw_clear()
     vitral_target.hw_begin("ContinuousLattice")
     _replay_strokes(vitral_target, fx_locked["strokes"])
-    locked_res = vitral_target.hw_end()
+    locked_res = vitral_target.hw_disambiguate()
     assert locked_res["slots"][0]["locked_by_entropy"] is True
     assert float(locked_res["slots"][0]["margin_delta_p"]) >= 0.15
     assert locked_res["slots"][0]["char"] == "曝"
@@ -1038,68 +1015,25 @@ def test_t3_f09_x_f19_mode2_tier3_byok_disambiguation_vs_entropy_lock(
 
 
 @pytest.mark.requires_core
-def test_t3_f10_x_f11_mru_device_sorting_with_localsend_and_webdav_fallback(
-    vitral_target: VitralTarget,
-    discovered_targets: DiscoveredTargets,
-    localsend_server: LocalSendMockPeer,
-    webdav_server: WebDAVMockServer,
-    tmp_path: Path,
+def test_t3_f10_x_f11_filebox_cached_paths_survive_empty_key_and_offline_restart(
+    vitral_target: VitralTarget, webdav_server: WebDAVMockServer, tmp_path: Path,
 ) -> None:
-    """F10 x F11: MRU device sorting prioritizes LAN > WAN > Offline and supports LocalSend + WebDAV /relay/."""
-    sender = vitral_target
-    wan_receiver = VitralTarget(targets=discovered_targets, state_dir=tmp_path / "wan_receiver")
-    try:
-        sender.init({
-            "koofr_endpoint": webdav_server.koofr_endpoint,
-            "device_id": "sender-main",
-            "known_devices": [
-                {
-                    "device_id": "dev-offline",
-                    "device_name": "Offline Box",
-                    "tier": "offline",
-                    "usage_count": 90,
-                    "last_used_ms": 9000,
-                },
-                {
-                    "device_id": "wan-peer",
-                    "device_name": "WAN Peer",
-                    "tier": "wan",
-                    "usage_count": 40,
-                    "last_used_ms": 8000,
-                },
-                {
-                    "device_id": localsend_server.fingerprint,
-                    "device_name": localsend_server.alias,
-                    "tier": "lan",
-                    "usage_count": 5,
-                    "last_used_ms": 5000,
-                    "localsend_url": localsend_server.base_url,
-                },
-            ],
-        })
-        wan_receiver.init({"koofr_endpoint": webdav_server.koofr_endpoint, "device_id": "wan-peer"})
-
-        mru = sender.relay_devices_mru()
-        ids = [d["device_id"] for d in mru]
-        assert ids == [localsend_server.fingerprint, "wan-peer", "dev-offline"]
-
-        # LAN peer transfer hits LocalSend v2
-        lan_tx = sender.relay_send(localsend_server.fingerprint, "lan-p2p-message")
-        assert lan_tx.get("status") in ("ok", "sent", "delivered", "queued")
-        assert len(localsend_server.received_transfers) == 1
-        assert localsend_server.received_transfers[0]["data"].decode("utf-8") == "lan-p2p-message"
-
-        # WAN peer transfer stages in Koofr /relay/ and deletes immediately on poll
-        sender.relay_send("wan-peer", "wan-relay-message")
-        assert any(p.endswith(".enc") for p in webdav_server.list_files("relay/"))
-        polled = wan_receiver.relay_poll_inbox()
-        assert len(polled) == 1
-        val = polled[0] if isinstance(polled[0], str) else polled[0].get("content", polled[0].get("text"))
-        assert val == "wan-relay-message"
-        assert webdav_server.list_files("relay/") == []
-        webdav_server.assert_no_live_slot()
-    finally:
-        wan_receiver.close()
+    cfg = {"koofr_endpoint": webdav_server.koofr_endpoint, "data_dir": str(tmp_path / "data")}
+    vitral_target.init(cfg)
+    source = tmp_path / "cached.bin"
+    source.write_bytes(b"cached")
+    upload = vitral_target.filebox_wait(vitral_target.filebox_upload_start(source))
+    vitral_target.shutdown()
+    webdav_server.clear_request_log()
+    vitral_target.init({**cfg, "sync_key": "", "pure_offline": True})
+    item, = vitral_target.filebox_list()
+    assert item["id"] == upload["id"] and item["local_path"] == str(source)
+    with pytest.raises(VitralCommandError, match=r"(?i)pure.?offline"):
+        vitral_target.filebox_delete(upload["id"])
+    vitral_target.shutdown()
+    vitral_target.init({**cfg, "sync_key": "different", "pure_offline": True})
+    assert vitral_target.filebox_list() == []
+    assert webdav_server.request_log == []
 
 
 @pytest.mark.requires_core
@@ -1172,7 +1106,7 @@ def test_t3_f11_x_f19_crdt_sync_backup_and_full_device_restore_integrity(
 
         files = webdav_server.list_files()
         assert any(p.startswith(("lexicon/", "profile/")) for p in files)
-        assert webdav_server.file_exists("clipboard/history_ring.jsonl.enc")
+        webdav_server.wait_for_file("clipboard/history_ring.jsonl.enc")
         webdav_server.assert_no_live_slot()
 
         dev_b.init({"device_id": "dev-b-restore"})

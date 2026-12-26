@@ -66,9 +66,11 @@ def test_f01_workspace_members_exact_boundaries(discovered_targets: DiscoveredTa
 
     expected_members = {
         "crates/vitral-tokens",
+        "crates/vitral-protocol",
         "crates/vitral-core",
         "crates/vitral-ffi",
         "crates/vitral-jni",
+        "crates/vitral-host-win",
         "crates/vitral-tsf",
         "crates/vitral-cli",
     }
@@ -666,10 +668,6 @@ def test_f04_ffi_abi_version_and_symbol_parity(vitral_target: VitralTarget) -> N
         "vitral_dismiss_quick_paste",
         "vitral_clipboard_pin",
         "vitral_clipboard_clear_unpinned",
-        "vitral_relay_devices_mru",
-        "vitral_relay_send",
-        "vitral_relay_poll_inbox",
-        "vitral_relay_cleanup_orphans",
         "vitral_voice_start",
         "vitral_voice_push_pcm",
         "vitral_voice_stop",
@@ -817,7 +815,7 @@ finally:
 
 
 @pytest.mark.requires_android
-def test_f04_jni_exported_symbols_cover_quick_paste_and_hw(vitral_target: VitralTarget) -> None:
+def test_f04_jni_exported_symbols_cover_quick_paste_filebox_and_hw(vitral_target: VitralTarget) -> None:
     jni_libs = vitral_target.require_android_jni()
     nm_bin = shutil.which("nm") or shutil.which("llvm-nm")
     assert nm_bin is not None, "nm/llvm-nm tool required to inspect libvitral_jni.so symbols"
@@ -835,9 +833,51 @@ def test_f04_jni_exported_symbols_cover_quick_paste_and_hw(vitral_target: Vitral
         "Java_dev_vitral_ime_core_VitralNative_consumeQuickPaste",
         "Java_dev_vitral_ime_core_VitralNative_onImeOpen",
         "Java_dev_vitral_ime_core_VitralNative_onImeClose",
+        "Java_dev_vitral_ime_core_VitralNative_fileboxUploadFromFd",
+        "Java_dev_vitral_ime_core_VitralNative_fileboxDownloadToFd",
         "Java_dev_vitral_ime_core_VitralNative_voiceStop",
     ]
     for lib_path in jni_libs:
         proc = subprocess.run([nm_bin, "-D", str(lib_path)], capture_output=True, text=True, check=True)
         for sym in required_jni_syms:
             assert sym in proc.stdout, f"JNI symbol {sym} missing from {lib_path}"
+
+
+@pytest.mark.requires_core
+@pytest.mark.requires_linux
+def test_filebox_cli_old_host_reports_restart_without_replay(
+    vitral_target: VitralTarget, tmp_path: Path,
+) -> None:
+    busctl = tmp_path / "busctl"
+    busctl.write_text(
+        """#!/bin/sh
+case "$*" in
+    *NameHasOwner*) echo '{"data":[true]}' ;;
+    *)
+        echo "$*" >> "$XDG_DATA_HOME/calls"
+        echo 'Call failed: unknown command filebox-upload-start' >&2
+        exit 1 ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    busctl.chmod(0o700)
+    env = {
+        **vitral_target._build_env(),
+        "PATH": str(tmp_path),
+        "XDG_CONFIG_HOME": str(tmp_path),
+        "XDG_DATA_HOME": str(tmp_path),
+    }
+    source = tmp_path / "sample.bin"
+    source.write_bytes(b"sample")
+    proc = subprocess.run(
+        [vitral_target.require_cli(), "send", "--json", source],
+        env=env, capture_output=True, text=True, timeout=10,
+    )
+    assert proc.returncode == 1
+    task, = json.loads(proc.stdout)["tasks"]
+    assert task["state"] == "failed"
+    assert all(word in task["error"] for word in ("重启", "Vitral", "文件盒"))
+    call, = (tmp_path / "calls").read_text(encoding="utf-8").splitlines()
+    assert "filebox-upload-start" in call
+    assert not (tmp_path / "vitral").exists()

@@ -602,7 +602,7 @@ fun GlassTextField(
     }
 }
 
-/** Floating Liquid Glass bottom navigation capsule with crisp 1.75px custom vector glyphs. */
+/** Floating Liquid Glass bottom navigation capsule with crisp 1.75px custom vector glyphs (3 tabs). */
 @Composable
 fun GlassBottomNavBar(
     selectedIndex: Int,
@@ -610,7 +610,7 @@ fun GlassBottomNavBar(
     modifier: Modifier = Modifier,
 ) {
     val g = LocalGlass.current
-    val items = listOf("键盘", "词库同步", "模型", "AI与工具")
+    val items = listOf("文件盒", "剪贴板", "设置")
     val capsuleShape = RoundedCornerShape(24.dp)
     val bg =
         if (g.dark) Brush.verticalGradient(listOf(Color(0xF7192235), Color(0xFA121826)))
@@ -670,7 +670,7 @@ fun GlassBottomNavBar(
                     NavGlyph(idx, fg)
                     Text(
                         label,
-                        fontSize = 11.sp,
+                        fontSize = 11.5.sp,
                         fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                         color = fg,
                         maxLines = 1,
@@ -694,69 +694,315 @@ private fun NavGlyph(index: Int, color: Color) {
         val h = size.height
         when (index) {
             0 -> {
-                // Keyboard glyph
+                // FileBox inbox tray + floating file glyph
+                val tray = androidx.compose.ui.graphics.Path().apply {
+                    moveTo(w * 0.14f, h * 0.46f)
+                    lineTo(w * 0.24f, h * 0.20f)
+                    lineTo(w * 0.76f, h * 0.20f)
+                    lineTo(w * 0.86f, h * 0.46f)
+                    lineTo(w * 0.86f, h * 0.80f)
+                    lineTo(w * 0.14f, h * 0.80f)
+                    close()
+                }
+                drawPath(tray, color, style = stroke)
+                val lip = androidx.compose.ui.graphics.Path().apply {
+                    moveTo(w * 0.14f, h * 0.50f)
+                    lineTo(w * 0.34f, h * 0.50f)
+                    lineTo(w * 0.40f, h * 0.62f)
+                    lineTo(w * 0.60f, h * 0.62f)
+                    lineTo(w * 0.66f, h * 0.50f)
+                    lineTo(w * 0.86f, h * 0.50f)
+                }
+                drawPath(lip, color, style = stroke)
+            }
+            1 -> {
+                // Clipboard glyph
                 drawRoundRect(
                     color = color,
-                    topLeft = Offset(w * 0.08f, h * 0.20f),
-                    size = Size(w * 0.84f, h * 0.60f),
+                    topLeft = Offset(w * 0.18f, h * 0.20f),
+                    size = Size(w * 0.64f, h * 0.68f),
                     cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx()),
                     style = stroke,
                 )
-                drawLine(color, Offset(w * 0.28f, h * 0.60f), Offset(w * 0.72f, h * 0.60f), stroke.width, StrokeCap.Round)
-                for (x in listOf(0.26f, 0.42f, 0.58f, 0.74f)) {
-                    drawCircle(color, 1.1.dp.toPx(), Offset(w * x, h * 0.40f))
-                }
-            }
-            1 -> {
-                // Cloud / Sync glyph
-                drawCircle(color, w * 0.22f, Offset(w * 0.46f, h * 0.44f), style = stroke)
                 drawRoundRect(
                     color = color,
-                    topLeft = Offset(w * 0.14f, h * 0.48f),
-                    size = Size(w * 0.72f, h * 0.30f),
-                    cornerRadius = CornerRadius(h * 0.15f, h * 0.15f),
+                    topLeft = Offset(w * 0.35f, h * 0.10f),
+                    size = Size(w * 0.30f, h * 0.16f),
+                    cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
                     style = stroke,
                 )
-            }
-            2 -> {
-                // Model Layers glyph
-                val p1 = androidx.compose.ui.graphics.Path().apply {
-                    moveTo(w * 0.50f, h * 0.14f)
-                    lineTo(w * 0.86f, h * 0.34f)
-                    lineTo(w * 0.50f, h * 0.54f)
-                    lineTo(w * 0.14f, h * 0.34f)
-                    close()
-                }
-                drawPath(p1, color, style = stroke)
-                val p2 = androidx.compose.ui.graphics.Path().apply {
-                    moveTo(w * 0.16f, h * 0.56f)
-                    lineTo(w * 0.50f, h * 0.74f)
-                    lineTo(w * 0.84f, h * 0.56f)
-                }
-                drawPath(p2, color, style = stroke)
-                val p3 = androidx.compose.ui.graphics.Path().apply {
-                    moveTo(w * 0.16f, h * 0.73f)
-                    lineTo(w * 0.50f, h * 0.90f)
-                    lineTo(w * 0.84f, h * 0.73f)
-                }
-                drawPath(p3, color, style = stroke)
+                drawLine(color, Offset(w * 0.33f, h * 0.48f), Offset(w * 0.67f, h * 0.48f), stroke.width, StrokeCap.Round)
+                drawLine(color, Offset(w * 0.33f, h * 0.65f), Offset(w * 0.58f, h * 0.65f), stroke.width, StrokeCap.Round)
             }
             else -> {
-                // Spark / AI & Voice glyph
-                val p = androidx.compose.ui.graphics.Path().apply {
-                    moveTo(w * 0.46f, h * 0.12f)
-                    lineTo(w * 0.55f, h * 0.41f)
-                    lineTo(w * 0.84f, h * 0.50f)
-                    lineTo(w * 0.55f, h * 0.59f)
-                    lineTo(w * 0.46f, h * 0.88f)
-                    lineTo(w * 0.37f, h * 0.59f)
-                    lineTo(w * 0.08f, h * 0.50f)
-                    lineTo(w * 0.37f, h * 0.41f)
-                    close()
-                }
-                drawPath(p, color, style = stroke)
+                // Settings sliders glyph
+                drawLine(color, Offset(w * 0.14f, h * 0.28f), Offset(w * 0.86f, h * 0.28f), stroke.width, StrokeCap.Round)
+                drawCircle(color, 2.3.dp.toPx(), Offset(w * 0.34f, h * 0.28f))
+                drawLine(color, Offset(w * 0.14f, h * 0.52f), Offset(w * 0.86f, h * 0.52f), stroke.width, StrokeCap.Round)
+                drawCircle(color, 2.3.dp.toPx(), Offset(w * 0.66f, h * 0.52f))
+                drawLine(color, Offset(w * 0.14f, h * 0.76f), Offset(w * 0.86f, h * 0.76f), stroke.width, StrokeCap.Round)
+                drawCircle(color, 2.3.dp.toPx(), Offset(w * 0.44f, h * 0.76f))
             }
         }
+    }
+}
+
+/** Single-topic page top bar with optional back button, title/subtitle, and trailing actions. */
+@Composable
+fun GlassTopBar(
+    title: String,
+    subtitle: String? = null,
+    onBack: (() -> Unit)? = null,
+    trailing: (@Composable RowScope.() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val g = LocalGlass.current
+    Row(
+        modifier
+            .fillMaxWidth()
+            .padding(horizontal = 2.dp, vertical = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            modifier = Modifier.weight(1f).padding(end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (onBack != null) {
+                Box(
+                    Modifier.size(36.dp)
+                        .clip(CircleShape)
+                        .background(g.panelTop)
+                        .border(1.dp, g.borderTop, CircleShape)
+                        .clickable(onClick = onBack)
+                        .semantics { contentDescription = "返回" },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Canvas(Modifier.size(16.dp)) {
+                        val s = Stroke(width = 1.9.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                        val p = androidx.compose.ui.graphics.Path().apply {
+                            moveTo(size.width * 0.62f, size.height * 0.20f)
+                            lineTo(size.width * 0.30f, size.height * 0.50f)
+                            lineTo(size.width * 0.62f, size.height * 0.80f)
+                        }
+                        drawPath(p, g.textPrimary, style = s)
+                    }
+                }
+            }
+            Column(Modifier.weight(1f)) {
+                Text(
+                    title,
+                    fontSize = if (onBack != null) 18.sp else 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.4).sp,
+                    color = g.textPrimary,
+                    maxLines = 1,
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        subtitle,
+                        fontSize = 11.5.sp,
+                        color = g.textSecondary,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+        if (trailing != null) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                content = trailing,
+            )
+        }
+    }
+}
+
+enum class SettingRowIcon {
+    KEYBOARD,
+    APPEARANCE,
+    SHORTCUTS,
+    LEXICON,
+    MODELS,
+    WORKBENCH,
+    AI_PRIVACY,
+    SYNC_NETWORK,
+    CLIPBOARD_POLICY,
+    CONTINUUM,
+}
+
+/** Clean directory row: vector icon + title + concise live state summary + chevron. */
+@Composable
+fun GlassSettingRow(
+    icon: SettingRowIcon,
+    title: String,
+    summary: String? = null,
+    badge: String? = null,
+    showDivider: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val g = LocalGlass.current
+    if (showDivider) GlassHairline()
+    Row(
+        Modifier.fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier.size(34.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(g.accentSoft)
+                .border(0.8.dp, g.accentBorder, RoundedCornerShape(10.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            SettingIconGlyph(icon, g.accentText)
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    title,
+                    fontSize = 14.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = g.textPrimary,
+                )
+                if (!badge.isNullOrBlank()) {
+                    GlassPillBadge(badge, g.accentText, g.accentSoft)
+                }
+            }
+            if (!summary.isNullOrBlank()) {
+                Text(
+                    summary,
+                    fontSize = 12.sp,
+                    color = g.textSecondary,
+                    maxLines = 1,
+                )
+            }
+        }
+        Text("›", fontSize = 20.sp, color = g.textSecondary)
+    }
+}
+
+@Composable
+private fun SettingIconGlyph(icon: SettingRowIcon, color: Color) {
+    Canvas(Modifier.size(17.dp)) {
+        val s = Stroke(width = 1.65.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val w = size.width
+        val h = size.height
+        when (icon) {
+            SettingRowIcon.KEYBOARD -> {
+                drawRoundRect(color, Offset(w * 0.08f, h * 0.22f), Size(w * 0.84f, h * 0.56f), CornerRadius(2.5.dp.toPx(), 2.5.dp.toPx()), style = s)
+                drawLine(color, Offset(w * 0.30f, h * 0.60f), Offset(w * 0.70f, h * 0.60f), s.width, StrokeCap.Round)
+                drawCircle(color, 1.dp.toPx(), Offset(w * 0.30f, h * 0.42f))
+                drawCircle(color, 1.dp.toPx(), Offset(w * 0.50f, h * 0.42f))
+                drawCircle(color, 1.dp.toPx(), Offset(w * 0.70f, h * 0.42f))
+            }
+            SettingRowIcon.APPEARANCE -> {
+                drawCircle(color, w * 0.34f, Offset(w * 0.50f, h * 0.50f), style = s)
+                drawCircle(color, 1.5.dp.toPx(), Offset(w * 0.38f, h * 0.42f))
+                drawCircle(color, 1.5.dp.toPx(), Offset(w * 0.60f, h * 0.42f))
+                drawCircle(color, 1.5.dp.toPx(), Offset(w * 0.50f, h * 0.62f))
+            }
+            SettingRowIcon.SHORTCUTS -> {
+                drawRoundRect(color, Offset(w * 0.14f, h * 0.14f), Size(w * 0.72f, h * 0.72f), CornerRadius(3.dp.toPx(), 3.dp.toPx()), style = s)
+                drawLine(color, Offset(w * 0.34f, h * 0.38f), Offset(w * 0.66f, h * 0.38f), s.width, StrokeCap.Round)
+                drawLine(color, Offset(w * 0.50f, h * 0.38f), Offset(w * 0.50f, h * 0.66f), s.width, StrokeCap.Round)
+            }
+            SettingRowIcon.LEXICON -> {
+                drawRoundRect(color, Offset(w * 0.18f, h * 0.14f), Size(w * 0.64f, h * 0.72f), CornerRadius(2.5.dp.toPx(), 2.5.dp.toPx()), style = s)
+                drawLine(color, Offset(w * 0.34f, h * 0.38f), Offset(w * 0.66f, h * 0.38f), s.width, StrokeCap.Round)
+                drawLine(color, Offset(w * 0.34f, h * 0.56f), Offset(w * 0.60f, h * 0.56f), s.width, StrokeCap.Round)
+            }
+            SettingRowIcon.MODELS -> {
+                val p1 = androidx.compose.ui.graphics.Path().apply {
+                    moveTo(w * 0.50f, h * 0.14f)
+                    lineTo(w * 0.86f, h * 0.36f)
+                    lineTo(w * 0.50f, h * 0.56f)
+                    lineTo(w * 0.14f, h * 0.36f)
+                    close()
+                }
+                drawPath(p1, color, style = s)
+                val p2 = androidx.compose.ui.graphics.Path().apply {
+                    moveTo(w * 0.16f, h * 0.62f)
+                    lineTo(w * 0.50f, h * 0.82f)
+                    lineTo(w * 0.84f, h * 0.62f)
+                }
+                drawPath(p2, color, style = s)
+            }
+            SettingRowIcon.WORKBENCH -> {
+                drawRoundRect(color, Offset(w * 0.34f, h * 0.14f), Size(w * 0.32f, h * 0.44f), CornerRadius(6.dp.toPx(), 6.dp.toPx()), style = s)
+                val arc = androidx.compose.ui.graphics.Path().apply {
+                    moveTo(w * 0.22f, h * 0.48f)
+                    lineTo(w * 0.22f, h * 0.56f)
+                    lineTo(w * 0.50f, h * 0.72f)
+                    lineTo(w * 0.78f, h * 0.56f)
+                    lineTo(w * 0.78f, h * 0.48f)
+                }
+                drawPath(arc, color, style = s)
+                drawLine(color, Offset(w * 0.50f, h * 0.72f), Offset(w * 0.50f, h * 0.86f), s.width, StrokeCap.Round)
+            }
+            SettingRowIcon.AI_PRIVACY -> {
+                val shield = androidx.compose.ui.graphics.Path().apply {
+                    moveTo(w * 0.50f, h * 0.12f)
+                    lineTo(w * 0.82f, h * 0.26f)
+                    lineTo(w * 0.78f, h * 0.60f)
+                    lineTo(w * 0.50f, h * 0.86f)
+                    lineTo(w * 0.22f, h * 0.60f)
+                    lineTo(w * 0.18f, h * 0.26f)
+                    close()
+                }
+                drawPath(shield, color, style = s)
+            }
+            SettingRowIcon.SYNC_NETWORK -> {
+                drawCircle(color, w * 0.22f, Offset(w * 0.46f, h * 0.44f), style = s)
+                drawRoundRect(color, Offset(w * 0.14f, h * 0.48f), Size(w * 0.72f, h * 0.30f), CornerRadius(h * 0.15f, h * 0.15f), style = s)
+            }
+            SettingRowIcon.CLIPBOARD_POLICY -> {
+                drawRoundRect(color, Offset(w * 0.20f, h * 0.20f), Size(w * 0.60f, h * 0.66f), CornerRadius(2.5.dp.toPx(), 2.5.dp.toPx()), style = s)
+                drawLine(color, Offset(w * 0.36f, h * 0.14f), Offset(w * 0.64f, h * 0.14f), s.width, StrokeCap.Round)
+                drawLine(color, Offset(w * 0.34f, h * 0.48f), Offset(w * 0.66f, h * 0.48f), s.width, StrokeCap.Round)
+            }
+            SettingRowIcon.CONTINUUM -> {
+                drawRoundRect(color, Offset(w * 0.10f, h * 0.22f), Size(w * 0.58f, h * 0.46f), CornerRadius(2.5.dp.toPx(), 2.5.dp.toPx()), style = s)
+                drawRoundRect(color, Offset(w * 0.56f, h * 0.40f), Size(w * 0.34f, h * 0.44f), CornerRadius(2.5.dp.toPx(), 2.5.dp.toPx()), style = s)
+            }
+        }
+    }
+}
+
+/** Local subpage contextual save bar so text edits never leak across screens. */
+@Composable
+fun GlassSaveBar(
+    visible: Boolean,
+    text: String = "有未保存的文本配置",
+    onSave: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val g = LocalGlass.current
+    if (!visible) return
+    Row(
+        modifier
+            .fillMaxWidth()
+            .shadow(10.dp, RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(16.dp))
+            .background(if (g.dark) Color(0xF0182235) else Color(0xFAFFFFFF))
+            .border(1.dp, g.accentBorder, RoundedCornerShape(16.dp))
+            .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(text, fontSize = 12.5.sp, color = g.textPrimary)
+        GlassButton(
+            "保存修改",
+            style = GlassButtonStyle.Primary,
+            compact = true,
+            onClick = onSave,
+        )
     }
 }
 

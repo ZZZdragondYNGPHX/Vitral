@@ -744,9 +744,30 @@ pub fn serve() -> Result<()> {
     let quick_paste = crate::windows_quick_paste::start(core.clone(), self_writes)
         .map_err(io::Error::other)?;
     let poll = core.clone();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(3));
-        let _ = poll.poll_services();
+    let notifications = quick_paste.clone();
+    std::thread::spawn(move || {
+        let mut seen = std::collections::HashSet::new();
+        let mut seq = poll.sync_event_seq();
+        loop {
+            std::thread::sleep(Duration::from_secs(3));
+            let _ = poll.poll_services();
+            let next = poll.sync_event_seq();
+            if seq == next { continue; }
+            let Ok(list) = commands::execute(&poll, "filebox-list", &json!({"arrivals_only":true})) else { continue };
+            seq = next;
+            let Some(files) = list["files"].as_array() else { continue };
+            let mut fresh = files.iter().filter(|file| {
+                file["is_own"] == false && file["id"].as_str().is_some_and(|id| seen.insert(id.to_owned()))
+            });
+            if let Some(file) = fresh.next() {
+                let mut body = format!("{} · {} B · {}",
+                    file["file_name"].as_str().unwrap_or_default(), file["size_bytes"],
+                    file["sender_device_name"].as_str().unwrap_or("其他设备"));
+                let count = fresh.count() + 1;
+                if count > 1 { body = format!("共 {count} 个文件，{body}"); }
+                notifications.notify_files(&body);
+            }
+        }
     });
     let active = Arc::new(Mutex::new(String::new()));
     loop {
@@ -921,9 +942,9 @@ mod tests {
         for command in ["configure", "profile-update", "profile-clear", "models-delete",
             "models-refresh-catalog", "clipboard-push", "clipboard-consume", "storage", "sync-now",
             "memory-state", "template-upsert", "continuum-pair-accept", "continuum-pair-challenge",
-            "continuum-send", "continuum-state", "relay-poll-staged", "relay-discard-staged", "relay-list-staged",
-            "relay-devices-mru", "relay-local-device", "relay-remove-device",
-            "relay-send-start", "relay-poll-start", "relay-transfer-status", "relay-transfer-cancel"] {
+            "continuum-send", "continuum-state", "filebox-list", "filebox-refresh", "filebox-upload-start",
+            "filebox-download-start", "filebox-delete", "filebox-transfer-status",
+            "filebox-transfer-cancel", "filebox-record-local"] {
             assert!(!restricted_input_command("42-0", 42, command));
         }
     }

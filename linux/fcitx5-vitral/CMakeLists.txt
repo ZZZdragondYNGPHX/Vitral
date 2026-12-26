@@ -24,7 +24,7 @@ add_executable(vitral-panel src/panel.cpp)
 qt_generate_wayland_protocol_client_sources(vitral-panel PRIVATE_CODE FILES "${CMAKE_CURRENT_SOURCE_DIR}/protocols/ext-data-control-v1.xml")
 target_include_directories(vitral-panel PRIVATE include)
 target_compile_features(vitral-panel PRIVATE cxx_std_20)
-target_link_libraries(vitral-panel PRIVATE Qt6::Widgets Qt6::DBus Qt6::WaylandClient LayerShellQt::Interface KF6::WindowSystem Plasma::KWaylandClient)
+target_link_libraries(vitral-panel PRIVATE systemd Qt6::Widgets Qt6::DBus Qt6::WaylandClient LayerShellQt::Interface KF6::WindowSystem Plasma::KWaylandClient)
 install(TARGETS vitral-panel DESTINATION "${CMAKE_INSTALL_BINDIR}")
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/themes/Vitral/theme.conf" "${CMAKE_CURRENT_BINARY_DIR}/themes/Vitral-Light/theme.conf"

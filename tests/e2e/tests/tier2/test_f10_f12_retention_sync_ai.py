@@ -7,11 +7,12 @@ import re
 import time
 import wave
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import pytest
 
-from harnesses import AIMockServer, LocalSendMockPeer, WebDAVMockServer
+from harnesses import AIMockServer, WebDAVMockServer
 from vitral_e2e.adapter import VitralCommandError, VitralTarget
 from vitral_e2e.discovery import DiscoveredTargets
 
@@ -351,71 +352,15 @@ def test_f10_per_app_cn_en_context_and_paired_punct(vitral_target: VitralTarget)
 
 
 @pytest.mark.requires_core
-def test_f10_mru_device_tier_and_mobile_swipe_boundaries(
-    vitral_target: VitralTarget,
-    localsend_server: LocalSendMockPeer,
-) -> None:
-    vitral_target.init({
-        "localsend_port": localsend_server.port,
-        "known_devices": [
-            {
-                "id": "offline-dev",
-                "device_id": "offline-dev",
-                "device_name": "Offline Dev",
-                "tier": "offline",
-                "lan_online": False,
-                "wan_online": False,
-                "transfer_count": 50,
-                "usage_count": 50,
-                "last_used_ms": 5000,
-            },
-            {
-                "id": "wan-high",
-                "device_id": "wan-high",
-                "device_name": "WAN High",
-                "tier": "wan",
-                "lan_online": False,
-                "wan_online": True,
-                "transfer_count": 20,
-                "usage_count": 20,
-                "last_used_ms": 4000,
-            },
-            {
-                "id": "lan-low",
-                "device_id": "lan-low",
-                "device_name": "LAN Low",
-                "tier": "lan",
-                "lan_online": True,
-                "wan_online": True,
-                "transfer_count": 1,
-                "usage_count": 1,
-                "last_used_ms": 1000,
-            },
-            {
-                "id": "lan-high",
-                "device_id": "lan-high",
-                "device_name": "LAN High",
-                "tier": "lan",
-                "lan_online": True,
-                "wan_online": True,
-                "transfer_count": 10,
-                "usage_count": 10,
-                "last_used_ms": 3000,
-            },
-        ],
-    })
-    devices = vitral_target.relay_devices_mru()
-    ids = [str(d.get("device_id", d.get("id", ""))) for d in devices]
-    assert len(ids) >= 4, f"Expected 4 MRU devices, got {devices}"
-    assert ids.index("lan-high") < ids.index("lan-low") < ids.index("wan-high") < ids.index("offline-dev")
-
+def test_f10_mobile_swipe_boundaries(vitral_target: VitralTarget) -> None:
+    vitral_target.init()
     for swipe in ("up", "down", "left", "right"):
         act = vitral_target.process_key("space", swipe_dir=swipe)
         assert isinstance(act, dict)
 
 
 # ======================================================================
-# F11: Koofr WebDAV, RAM Quick Paste, N-Item Ring & Relay (5 tests)
+# F11: Koofr WebDAV, RAM Quick Paste, N-Item Ring & FileBox
 # ======================================================================
 
 
@@ -536,66 +481,95 @@ def test_f11_clipboard_ring_full_pin_eviction_halt_and_no_live_slot(
     assert "fifth-unpinned-item" not in after_texts
 
     webdav_server.assert_no_live_slot()
-    assert webdav_server.file_exists("clipboard/history_ring.jsonl.enc")
+    webdav_server.wait_for_file("clipboard/history_ring.jsonl.enc")
 
 
 @pytest.mark.requires_core
-def test_f11_relay_sha256_mismatch_abort(
-    vitral_target: VitralTarget,
-    webdav_server: WebDAVMockServer,
+def test_f11_filebox_tamper_fails_without_partial_download(
+    vitral_target: VitralTarget, webdav_server: WebDAVMockServer, tmp_path: Path,
 ) -> None:
-    vitral_target.init({
-        "koofr_endpoint": webdav_server.koofr_endpoint,
-        "webdav_url": webdav_server.koofr_endpoint,
-        "device_id": "receiver",
-    })
-    transfer_id = "bad-sha-transfer-01"
-    enc_bytes = b"authentic-encrypted-relay-payload"
-    corrupt_bytes = b"tampered!-encrypted-relay-payload"
-    meta = {
-        "transfer_id": transfer_id,
-        "sha256": "0" * 64,  # guaranteed mismatch
-        "created_at_utc": "2026-11-20T15:00:00Z",
-        "target_device_id": "receiver",
-        "size": len(enc_bytes),
-    }
-    webdav_server.write_file_bytes(f"relay/{transfer_id}.enc", corrupt_bytes)
-    webdav_server.write_file_bytes(f"relay/{transfer_id}.meta.json", json.dumps(meta).encode("utf-8"))
-
-    with pytest.raises(VitralCommandError):
-        vitral_target.relay_poll_inbox()
+    vitral_target.init({"koofr_endpoint": webdav_server.koofr_endpoint})
+    source = tmp_path / "sample.bin"
+    source.write_bytes(b"authenticated file")
+    file_id = vitral_target.filebox_wait(vitral_target.filebox_upload_start(source))["id"]
+    body = f"filebox/{file_id}.bin.enc"
+    encrypted = webdav_server.read_file_bytes(body)
+    webdav_server.write_file_bytes(body, encrypted[:-1] + bytes([encrypted[-1] ^ 1]))
+    dest = tmp_path / "downloads"
+    dest.mkdir()
+    failed = vitral_target.filebox_wait(vitral_target.filebox_download_start(file_id, dest), "failed")
+    assert failed["error_code"] == "integrity"
+    assert not list(dest.iterdir())
+    assert webdav_server.file_exists(body)
+    webdav_server.write_file_bytes(body, encrypted)
+    vitral_target.filebox_wait(vitral_target.filebox_download_start(file_id, dest))
+    assert (dest / source.name).read_bytes() == source.read_bytes()
 
 
 @pytest.mark.requires_core
-def test_f11_relay_24h_orphan_boundary_23h59m_vs_24h01m(
-    vitral_target: VitralTarget,
-    webdav_server: WebDAVMockServer,
+def test_f11_filebox_cancel_running_download(
+    vitral_target: VitralTarget, webdav_server: WebDAVMockServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    vitral_target.init({
-        "koofr_endpoint": webdav_server.koofr_endpoint,
-        "webdav_url": webdav_server.koofr_endpoint,
-        "device_id": "sweeper",
-    })
+    vitral_target.init({"koofr_endpoint": webdav_server.koofr_endpoint})
+    source = tmp_path / "sample.bin"
+    source.write_bytes(b"cancel this download")
+    file_id = vitral_target.filebox_wait(vitral_target.filebox_upload_start(source))["id"]
+    started, release = Event(), Event()
+    get = webdav_server._handle_get_or_head
+
+    def delayed_get(handler, method, path, headers):
+        if method == "GET" and path.endswith(f"/{file_id}.bin.enc"):
+            started.set()
+            release.wait(5)
+        return get(handler, method, path, headers)
+
+    monkeypatch.setattr(webdav_server, "_handle_get_or_head", delayed_get)
+    dest = tmp_path / "downloads"
+    dest.mkdir()
+    task = vitral_target.filebox_download_start(file_id, dest)
+    try:
+        assert started.wait(5)
+        assert vitral_target.filebox_transfer_cancel(task["task_id"]) is True
+        assert vitral_target.filebox_transfer_cancel(task["task_id"]) is False
+    finally:
+        release.set()
+    vitral_target.filebox_wait(task, "cancelled")
+    assert not list(dest.iterdir())
+    assert webdav_server.file_exists(f"filebox/{file_id}.bin.enc")
+
+
+@pytest.mark.requires_core
+def test_f11_filebox_24h_sweep_keeps_recent_orphans_and_published_files(
+    vitral_target: VitralTarget, webdav_server: WebDAVMockServer, tmp_path: Path,
+) -> None:
+    vitral_target.init({"koofr_endpoint": webdav_server.koofr_endpoint})
+    source = tmp_path / "published.bin"
+    source.write_bytes(b"published")
+    file_id = vitral_target.filebox_wait(vitral_target.filebox_upload_start(source))["id"]
     now = time.time()
-    keep_mtime = now - (23 * 3600 + 59 * 60)
-    purge_mtime = now - (24 * 3600 + 60)
-
-    webdav_server.write_file_bytes("relay/keep_23h59m.enc", b"keep-me")
-    webdav_server.write_file_bytes("relay/keep_23h59m.meta.json", b'{"transfer_id":"keep_23h59m"}')
-    webdav_server.set_mtime("relay/keep_23h59m.enc", keep_mtime)
-    webdav_server.set_mtime("relay/keep_23h59m.meta.json", keep_mtime)
-
-    webdav_server.write_file_bytes("relay/purge_24h01m.enc", b"purge-me")
-    webdav_server.write_file_bytes("relay/purge_24h01m.meta.json", b'{"transfer_id":"purge_24h01m"}')
-    webdav_server.set_mtime("relay/purge_24h01m.enc", purge_mtime)
-    webdav_server.set_mtime("relay/purge_24h01m.meta.json", purge_mtime)
-
-    vitral_target.relay_cleanup_orphans()
-
-    assert webdav_server.file_exists("relay/keep_23h59m.enc")
-    assert webdav_server.file_exists("relay/keep_23h59m.meta.json")
-    assert not webdav_server.file_exists("relay/purge_24h01m.enc")
-    assert not webdav_server.file_exists("relay/purge_24h01m.meta.json")
+    old = now - 86400 - 60
+    recent = now - 86400 + 60
+    published = [f"filebox/{file_id}.{part}.enc" for part in ("bin", "meta")]
+    for path in published:
+        webdav_server.set_mtime(path, old)
+    keep = f"filebox/{'1' * 32}.bin.enc"
+    purge = f"filebox/{'2' * 32}.bin.enc"
+    stale_chunk = f"filebox/{'3' * 32}/000000.enc"
+    active = f"filebox/{'4' * 32}"
+    webdav_server.write_file_bytes(keep, b"recent", mtime=recent)
+    webdav_server.write_file_bytes(purge, b"stale", mtime=old)
+    webdav_server.write_file_bytes(stale_chunk, b"stale", mtime=old)
+    webdav_server.write_file_bytes(f"{active}/000000.enc", b"first", mtime=old)
+    webdav_server.write_file_bytes(f"{active}/000001.enc", b"new", mtime=recent)
+    assert vitral_target.filebox_refresh()["files"][0]["id"] == file_id
+    assert webdav_server.file_exists(purge)
+    vitral_target.poll_services()
+    webdav_server.wait_for_file(purge, present=False)
+    # Foreground refresh waits for the background listing and cleanup to finish.
+    assert vitral_target.filebox_refresh()["files"][0]["id"] == file_id
+    assert set(webdav_server.list_files("filebox/")) == {
+        *published, keep, f"{active}/000000.enc", f"{active}/000001.enc",
+    }
 
 
 # ======================================================================
@@ -630,8 +604,15 @@ def test_f12_pure_offline_physical_egress_block(
             "webdav_url": webdav_server.koofr_endpoint,
         })
 
-    with pytest.raises(VitralCommandError):
-        vitral_target.relay_send("remote-wan-dev", "blocked payload")
+    assert vitral_target.filebox_list() == []
+    for operation in (
+        vitral_target.filebox_refresh,
+        lambda: vitral_target.filebox_upload_start(Path(__file__)),
+        lambda: vitral_target.filebox_download_start("a" * 32, vitral_target.state_dir),
+        lambda: vitral_target.filebox_delete("a" * 32),
+    ):
+        with pytest.raises(VitralCommandError, match=r"(?i)pure.?offline"):
+            operation()
 
     assert len(webdav_server.request_log) == 0, f"Unexpected WebDAV egress in pure_offline: {webdav_server.request_log}"
     assert len(ai_server.request_log) == 0, f"Unexpected AI egress in pure_offline: {ai_server.request_log}"

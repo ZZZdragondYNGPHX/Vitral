@@ -5,6 +5,9 @@ import android.os.Handler
 import android.os.PowerManager
 import dev.vitral.ime.core.Core
 import dev.vitral.ime.core.json
+import dev.vitral.ime.filebox.FileBoxItem
+import dev.vitral.ime.filebox.FileBoxNotifier
+import dev.vitral.ime.filebox.parseFileBoxList
 import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONObject
 
@@ -70,7 +73,7 @@ internal class SyncLoopController(
     private val onCheckLocalClipboard: () -> Unit,
     private val onClipboardState: (JSONObject) -> Unit,
     private val onReconcileClipboard: () -> Unit,
-    private val onStagedFiles: (List<StagedInboxSummary>) -> Unit,
+    private val onNewFileBoxItems: (List<FileBoxItem>) -> Unit,
 ) {
     private val running = AtomicBoolean(false)
     private var eventThread: Thread? = null
@@ -150,7 +153,7 @@ internal class SyncLoopController(
                     ) {
                         fetchLatestClipboardState()
                     }
-                    refreshStagedInbox()
+                    refreshFileBoxSummary()
                     main.removeCallbacks(this)
                     main.postDelayed(this, HEAVY_SERVICE_POLL_INTERVAL_MS)
                 }
@@ -259,16 +262,19 @@ internal class SyncLoopController(
 
     private fun handleInstantSyncWakeup() {
         fetchLatestClipboardState()
-        refreshStagedInbox()
+        refreshFileBoxSummary()
     }
 
-    fun refreshStagedInbox() {
+    fun refreshFileBoxSummary() {
         if (!running.get()) return
-        Core.call(context, "relay-list-staged", background = true) { result ->
+        Core.call(context, "filebox-list", json("arrivals_only" to true), background = true) { result ->
             if (!running.get()) return@call
             result.onSuccess { value ->
-                val files = parseStagedInboxFiles(value as? JSONObject)
-                onStagedFiles(files)
+                val arrivals = parseFileBoxList(value as? JSONObject)
+                val newlyArrived = FileBoxNotifier.notifyArrivals(context, arrivals)
+                if (newlyArrived.isNotEmpty()) {
+                    onNewFileBoxItems(newlyArrived)
+                }
             }
         }
     }

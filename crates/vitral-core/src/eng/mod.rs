@@ -22,7 +22,7 @@ use crate::living::{CompositionSpan, SpanOrigin};
 use crate::palette::CandidateEffect;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use crate::ret::{expand_time_macro, match_paired_punctuation, RetentionEngine};
-use crate::sync::RelayDevice;
+use crate::sync::LanPeer;
 use pinyin::{ToPinyin, ToPinyinMulti};
 use pure_rust::{
     personal_boost, pure_rust_opencc, DecodedCandidate, PureRustEngine, PERSONAL_PRIORITY_THRESHOLD,
@@ -308,8 +308,6 @@ pub struct EngineConfig {
     #[serde(default)]
     pub localsend_port: Option<u16>,
     #[serde(default)]
-    pub localsend_udp_port: Option<u16>,
-    #[serde(default)]
     pub ai_endpoint: Option<String>,
     #[serde(default)]
     pub ai_model: Option<String>,
@@ -322,7 +320,7 @@ pub struct EngineConfig {
     #[serde(default = "default_enabled")]
     pub ai_prefer_local: bool,
     #[serde(default)]
-    pub known_devices: Vec<RelayDevice>,
+    pub known_devices: Vec<LanPeer>,
 }
 
 impl EngineConfig {
@@ -372,7 +370,6 @@ impl EngineConfig {
         if let Some(devices)=value.get_mut("known_devices").and_then(|v| v.as_array_mut()){
             for device in devices {
                 crate::sync::merge_alias(device,"device_id","id")?;
-                crate::sync::merge_alias(device,"usage_count","transfer_count")?;
             }
         }
         let config: Self = serde_json::from_value(value).map_err(|e| VitralError::Parse(e.to_string()))?;
@@ -412,7 +409,6 @@ impl std::fmt::Debug for EngineConfig {
             .field("koofr_root", &self.koofr_root)
             .field("sync_key", &self.sync_key.as_ref().map(|_| "[REDACTED]"))
             .field("localsend_port", &self.localsend_port)
-            .field("localsend_udp_port", &self.localsend_udp_port)
             .field("ai_endpoint", &self.ai_endpoint)
             .field("known_devices", &self.known_devices)
             .finish()
@@ -530,7 +526,6 @@ impl Default for EngineConfig {
             koofr_root: None,
             sync_key: None,
             localsend_port: None,
-            localsend_udp_port: None,
             ai_endpoint: None,
             ai_model: None,
             ai_api_key: None,

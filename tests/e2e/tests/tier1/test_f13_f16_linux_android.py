@@ -190,7 +190,7 @@ def test_f14_tauri_exposes_koofr_offline_restore_and_storage_breakdown(
     rust_text = _read_dir_sources(tauri_dir / "src-tauri", (".rs",))
     combined = (src_text + "\n" + rust_text).lower()
 
-    for kw in ("koofr", "offline", "restore", "relay"):
+    for kw in ("koofr", "offline", "restore", "filebox"):
         assert kw in combined, f"Tauri management center missing {kw!r} feature surface"
 
 

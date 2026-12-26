@@ -95,15 +95,6 @@ pub enum PredictionTriggerMode {
     Auto,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TransferStatus {
-    Uploading,
-    Delivered,
-    Received,
-    Failed,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +128,5 @@ mod tests {
         assert_eq!(json!(CandidateKind::default()), "typing");
         assert_eq!(json!(PredictionTriggerMode::default()), "manual_only");
         assert_eq!(json!(UtilityItemKind::QuickPaste), "quick_paste");
-        assert_eq!(json!(TransferStatus::Delivered), "delivered");
     }
 }

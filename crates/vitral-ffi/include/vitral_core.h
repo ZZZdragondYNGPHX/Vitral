@@ -373,37 +373,6 @@ struct VitralStringResult vitral_clipboard_clear_unpinned(struct VitralEngine *e
  * Caller must ensure any non-null pointer arguments are valid for reads/writes of the
  * expected C types and any returned strings are freed via `vitral_free_string` / `vitral_free_result`.
  */
-struct VitralStringResult vitral_relay_devices_mru(const struct VitralEngine *engine);
-
-/**
- * # Safety
- * Caller must ensure any non-null pointer arguments are valid for reads/writes of the
- * expected C types and any returned strings are freed via `vitral_free_string` / `vitral_free_result`.
- */
-struct VitralStringResult vitral_relay_send(struct VitralEngine *engine,
-                                            const char *device_id_utf8,
-                                            const char *payload_or_path_utf8,
-                                            bool is_file_path);
-
-/**
- * # Safety
- * Caller must ensure any non-null pointer arguments are valid for reads/writes of the
- * expected C types and any returned strings are freed via `vitral_free_string` / `vitral_free_result`.
- */
-struct VitralStringResult vitral_relay_poll_inbox(struct VitralEngine *engine);
-
-/**
- * # Safety
- * Caller must ensure any non-null pointer arguments are valid for reads/writes of the
- * expected C types and any returned strings are freed via `vitral_free_string` / `vitral_free_result`.
- */
-struct VitralStringResult vitral_relay_cleanup_orphans(struct VitralEngine *engine);
-
-/**
- * # Safety
- * Caller must ensure any non-null pointer arguments are valid for reads/writes of the
- * expected C types and any returned strings are freed via `vitral_free_string` / `vitral_free_result`.
- */
 enum VitralStatus vitral_voice_start(struct VitralEngine *engine);
 
 /**

@@ -9,7 +9,6 @@ import shutil
 import struct
 import subprocess
 import sys
-import time
 import wave
 import zipfile
 from pathlib import Path
@@ -17,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from harnesses import AIMockServer, LocalSendMockPeer, WebDAVMockServer
+from harnesses import AIMockServer, WebDAVMockServer
 from vitral_e2e.adapter import VitralCommandError, VitralTarget
 from vitral_e2e.discovery import DiscoveredTargets
 from vitral_e2e.tokens import assert_all_token_invariants, assert_english_only_brand, assert_no_toolbar_text_labels
@@ -373,13 +372,13 @@ def test_w03_offline_sensevoice_p2_recorder_summary_and_inline_ai(
 
 
 @pytest.mark.requires_core
-def test_w04_koofr_webdav_sync_v12_quick_paste_relay_and_full_restore(
+def test_w04_koofr_webdav_sync_v12_quick_paste_filebox_and_full_restore(
     vitral_target: VitralTarget,
     discovered_targets: DiscoveredTargets,
     webdav_server: WebDAVMockServer,
     tmp_path: Path,
 ) -> None:
-    """Workflow 4: Full Koofr WebDAV sync, all 5 v1.2 Quick Paste rules, N-ring, /relay/ + 24h sweep, & restore."""
+    """Workflow 4: Full Koofr WebDAV sync, all 5 v1.2 Quick Paste rules, N-ring, FileBox, & restore."""
     dev_a = vitral_target
     with contextlib.ExitStack() as stack:
         dev_b = stack.enter_context(
@@ -441,34 +440,19 @@ def test_w04_koofr_webdav_sync_v12_quick_paste_relay_and_full_restore(
 
         # (5) ZERO live_slot.enc on WebDAV while N-item history_ring.jsonl.enc persists + clear unpinned
         webdav_server.assert_no_live_slot()
-        assert webdav_server.file_exists("clipboard/history_ring.jsonl.enc")
+        webdav_server.wait_for_file("clipboard/history_ring.jsonl.enc")
         cleared = dev_a.clipboard_clear_unpinned()
         assert [e["content"] for e in cleared["ring"]] == ["qp-sync-alpha"]
 
-        # Koofr /relay/ SHA-256 + immediate DELETE
-        dev_a.relay_send("w04-dev-b", "w04-relay-secret-sha256")
-        assert any(p.endswith(".enc") for p in webdav_server.list_files("relay/"))
-        polled = dev_b.relay_poll_inbox()
-        assert len(polled) == 1
-        item0 = polled[0] if isinstance(polled[0], str) else polled[0].get("content", polled[0].get("text"))
-        assert item0 == "w04-relay-secret-sha256"
-        assert webdav_server.list_files("relay/") == []
-
-        # 24h orphan sweep using set_mtime (no wall-clock sleep)
-        now = time.time()
-        webdav_server.write_file_bytes("relay/fresh_23h59m.enc", b"keep")
-        webdav_server.write_file_bytes("relay/fresh_23h59m.meta.json", b"{}")
-        webdav_server.set_mtime("relay/fresh_23h59m.enc", now - (23 * 3600 + 59 * 60))
-        webdav_server.set_mtime("relay/fresh_23h59m.meta.json", now - (23 * 3600 + 59 * 60))
-
-        webdav_server.write_file_bytes("relay/stale_24h01m.enc", b"purge")
-        webdav_server.write_file_bytes("relay/stale_24h01m.meta.json", b"{}")
-        webdav_server.set_mtime("relay/stale_24h01m.enc", now - (24 * 3600 + 60))
-        webdav_server.set_mtime("relay/stale_24h01m.meta.json", now - (24 * 3600 + 60))
-
-        dev_a.relay_cleanup_orphans()
-        assert webdav_server.file_exists("relay/fresh_23h59m.enc")
-        assert not webdav_server.file_exists("relay/stale_24h01m.enc")
+        source = tmp_path / "report.bin"
+        source.write_bytes(b"file available on all devices")
+        upload = dev_a.filebox_wait(dev_a.filebox_upload_start(source))
+        file_id = upload["id"]
+        assert dev_b.filebox_refresh()["added_ids"] == [file_id]
+        assert dev_b.filebox_list(arrivals_only=True) == []
+        download = dev_b.filebox_wait(dev_b.filebox_download_start(file_id, tmp_path / "b"))
+        saved = Path(download["local_path"])
+        assert saved.read_bytes() == source.read_bytes()
 
         # Release Device A & B workers before booting Device C within the 4 GiB cgroup cap
         dev_b.close()
@@ -483,74 +467,51 @@ def test_w04_koofr_webdav_sync_v12_quick_paste_relay_and_full_restore(
         assert res_restore.get("restored") is True
         ring_c = [e["content"] for e in dev_c.clipboard_state()["ring"]]
         assert "qp-sync-alpha" in ring_c
+        item, = dev_c.filebox_refresh()["files"]
+        assert item["id"] == file_id and item["local_path"] is None
+        assert dev_c.filebox_delete(file_id)["deleted"] is True
+        assert webdav_server.list_files("filebox/") == []
+        assert saved.read_bytes() == source.read_bytes()
         webdav_server.assert_no_live_slot()
 
 
 @pytest.mark.requires_core
-def test_w05_lan_localsend_v2_p2p_transfer_and_mru_reordering(
-    vitral_target: VitralTarget,
-    localsend_server: LocalSendMockPeer,
-    tmp_path: Path,
+def test_w05_filebox_cli_batch_send_list_download_and_delete(
+    vitral_target: VitralTarget, webdav_server: WebDAVMockServer, tmp_path: Path,
 ) -> None:
-    """Workflow 5: LAN LocalSend v2 P2P text + file transfer and MRU device priority reordering."""
-    vitral_target.init({
-        "known_devices": [
-            {
-                "device_id": "offline-node",
-                "device_name": "Offline Node",
-                "tier": "offline",
-                "usage_count": 99,
-                "last_used_ms": 9999,
-            },
-            {
-                "device_id": "wan-node",
-                "device_name": "WAN Node",
-                "tier": "wan",
-                "usage_count": 50,
-                "last_used_ms": 9000,
-            },
-            {
-                "device_id": "lan-rival",
-                "device_name": "LAN Rival",
-                "tier": "lan",
-                "usage_count": 2,
-                "last_used_ms": 2000,
-            },
-            {
-                "device_id": localsend_server.fingerprint,
-                "device_name": localsend_server.alias,
-                "tier": "lan",
-                "usage_count": 1,
-                "last_used_ms": 1000,
-                "localsend_url": localsend_server.base_url,
-            },
-        ]
-    })
+    cli = vitral_target.require_cli()
+    # Keep the CLI away from the desktop session and the user's real settings.
+    env = {
+        **vitral_target._build_env(),
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={tmp_path}/no-bus",
+        "XDG_DATA_HOME": str(tmp_path / "data"),
+        "XDG_CONFIG_HOME": str(tmp_path / "config"),
+    }
+    settings = tmp_path / "config" / "vitral" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"koofr_endpoint": webdav_server.koofr_endpoint}), encoding="utf-8")
 
-    initial_mru = [d["device_id"] for d in vitral_target.relay_devices_mru()]
-    assert initial_mru == ["lan-rival", localsend_server.fingerprint, "wan-node", "offline-node"]
+    def run(*args: str | Path) -> dict[str, Any]:
+        proc = subprocess.run([cli, *args, "--json"], env=env, capture_output=True, text=True, timeout=15)
+        assert proc.returncode == 0, (proc.stdout, proc.stderr)
+        return json.loads(proc.stdout)
 
-    # Text transfer via LocalSend v2
-    tx_text = vitral_target.relay_send(localsend_server.fingerprint, "Vitral P2P text transfer")
-    assert tx_text.get("status") in ("ok", "sent", "delivered", "queued")
-
-    # File transfer via LocalSend v2
-    sample_file = tmp_path / "vitral_p2p_note.txt"
-    sample_bytes = b"Vitral LAN LocalSend v2 file payload\nline2"
-    sample_file.write_bytes(sample_bytes)
-    tx_file = vitral_target.relay_send(localsend_server.fingerprint, str(sample_file))
-    assert tx_file.get("status") in ("ok", "sent", "delivered", "queued")
-
-    assert len(localsend_server.received_transfers) == 2
-    assert localsend_server.received_transfers[0]["data"].decode("utf-8") == "Vitral P2P text transfer"
-    assert localsend_server.received_transfers[1]["data"] in (sample_bytes, str(sample_file).encode("utf-8"))
-    for rec in localsend_server.received_transfers:
-        assert rec["sha256_actual"]
-
-    # After 2 transfers, localsend_server has higher usage_count & newer last_used_ms -> climbs to rank 0
-    updated_mru = [d["device_id"] for d in vitral_target.relay_devices_mru()]
-    assert updated_mru[0] == localsend_server.fingerprint
-    assert updated_mru.index("lan-rival") < updated_mru.index("wan-node") < updated_mru.index("offline-node")
+    files = [tmp_path / "hello world.txt", tmp_path / "empty.bin"]
+    files[0].write_bytes(b"hello world")
+    files[1].touch()
+    tasks = run("send", *files)["tasks"]
+    assert [task["state"] for task in tasks] == ["completed", "completed"]
+    ids = {task["id"] for task in tasks}
+    assert len(ids) == 2
+    assert {item["id"] for item in run("filebox", "list", "--refresh")["files"]} == ids
+    dest = tmp_path / "downloads"
+    for source, task in zip(files, tasks, strict=True):
+        downloaded, = run("filebox", "download", task["id"], "--dir", dest)["tasks"]
+        assert downloaded["state"] == "completed"
+        assert (dest / source.name).read_bytes() == source.read_bytes()
+        assert run("filebox", "delete", task["id"])["deleted"] is True
+    assert run("filebox", "list")["files"] == []
+    assert webdav_server.list_files("filebox/") == []
 
 
 @pytest.mark.requires_core
@@ -662,7 +623,7 @@ def test_w07_cross_platform_design_token_v11_conformance(
     assert "VitralTokens" in android_src
     assert "vitral_tokens" in win_src or "TOKENS" in win_src
 
-    for bad_draft in ("900ms", "0.32f", "230.dp", "175.dp", 'max="19"', "max={19}", "live_slot.enc", "PureIME"):
+    for bad_draft in ("900ms", "230.dp", "175.dp", 'max="19"', "max={19}", "live_slot.enc", "PureIME"):
         assert bad_draft not in fcitx_src
         assert bad_draft not in tauri_ui
         assert bad_draft not in android_src
@@ -673,7 +634,9 @@ def test_w07_cross_platform_design_token_v11_conformance(
         ("android_src", android_src),
         ("win_src", win_src),
     ):
-        assert not re.search(r"(?<![\d.])0\.32f?\b", src), f"Draft opacity 0.32/0.32f found in {src_name}"
+        # Icon geometry and border alpha are independent of the desktop idle opacity.
+        assert not re.search(r"(?i)opacity[^;\n]*?\b0\.32f?\b", src), f"Draft opacity in {src_name}"
+    assert design_tokens["motion"]["desktopIdleOpacity"] == 0.35
 
 
 @pytest.mark.requires_core

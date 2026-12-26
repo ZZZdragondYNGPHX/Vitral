@@ -54,118 +54,18 @@ pub(crate) fn merge_alias(v: &mut serde_json::Value, key: &str, alias: &str) -> 
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DeviceTier {
-    Lan = 0,
-    Wan = 1,
-    Offline = 2,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RelayDevice {
+pub struct LanPeer {
     #[serde(alias = "id")]
     pub device_id: String,
+    #[serde(default)]
     pub device_name: String,
     #[serde(default)]
     pub platform: String,
-    pub tier: DeviceTier,
-    #[serde(default, alias = "transfer_count")]
-    pub usage_count: u64,
-    #[serde(default)]
-    pub last_used_ms: u64,
     #[serde(default)]
     pub lan_online: Option<bool>,
     #[serde(default)]
-    pub wan_online: Option<bool>,
-    #[serde(default)]
     pub localsend_url: Option<String>,
-}
-
-impl RelayDevice {
-    // The configured fields are independent overrides. Discovery can still
-    // supply a missing address for a device with a manually assigned name.
-    pub(crate) fn merge_discovery(&mut self, name: String, platform: String, lan_url: Option<String>, manual: Option<&Self>) {
-        if manual.is_none_or(|d| d.device_name.trim().is_empty()) {
-            self.device_name = name;
-        }
-        if !platform.trim().is_empty() && (lan_url.is_none() || self.platform.is_empty() || self.platform == "desktop") {
-            self.platform = platform;
-        }
-        if let Some(url) = lan_url {
-            if manual.and_then(|d| d.localsend_url.as_deref()).is_none_or(|url| url.trim().is_empty()) {
-                self.localsend_url = Some(url);
-            }
-            self.lan_online = Some(true);
-        } else {
-            self.wan_online = Some(true);
-            if self.lan_online.is_none() && self.tier != DeviceTier::Lan {
-                self.lan_online = Some(false);
-            }
-        }
-        self.tier = self.effective_tier();
-    }
-
-    pub fn effective_tier(&self) -> DeviceTier {
-        match (self.lan_online, self.wan_online) {
-            (Some(true), _) => DeviceTier::Lan,
-            (Some(false), Some(true)) => DeviceTier::Wan,
-            (Some(false), _) => DeviceTier::Offline,
-            _ => self.tier,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RelaySendResult {
-    pub transfer_id: String,
-    pub device_id: String,
-    pub transport: String,
-    pub sha256: String,
-    pub status: String,
-    pub transfer_status: crate::TransferStatus,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RelayReceivedItem {
-    pub transfer_id: String,
-    pub raw_bytes: Vec<u8>,
-    pub is_file: bool,
-    pub file_name: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StagedRelayFile {
-    pub transfer_id: String,
-    #[serde(default)]
-    pub protocol_id: String,
-    #[serde(default)]
-    pub is_file: bool,
-    pub file_name: String,
-    pub local_path: String,
-    pub size_bytes: u64,
-    pub sha256: String,
-    pub sender_device: String,
-    pub received_at_ms: u64,
-    pub source: String,
-}
-
-pub const MAX_RELAY_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-pub const RELAY_CHUNK_SIZE: usize = 8 * 1024 * 1024;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RelayPollResult {
-    pub received: Vec<String>,
-    pub deleted_count: usize,
-    #[serde(default)]
-    pub received_items: Vec<RelayReceivedItem>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CleanupResult {
-    pub purged_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,16 +73,6 @@ pub struct RestoreResult {
     pub restored: bool,
     pub cloud_root: String,
     pub snapshots_applied: usize,
-}
-
-pub fn sort_devices_mru(devices: &mut [RelayDevice]) {
-    devices.sort_by(|a, b| {
-        a.effective_tier()
-            .cmp(&b.effective_tier())
-            .then_with(|| b.last_used_ms.cmp(&a.last_used_ms))
-            .then_with(|| b.usage_count.cmp(&a.usage_count))
-            .then_with(|| a.device_id.cmp(&b.device_id))
-    });
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -214,11 +104,12 @@ pub fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
+pub(crate) fn normalized_sync_key(sync_key: Option<&str>) -> Option<&str> {
+    sync_key.map(str::trim).filter(|key| !key.is_empty())
+}
+
 fn key_material(sync_key: Option<&str>) -> &[u8] {
-    match sync_key.map(str::trim) {
-        Some(k) if !k.is_empty() => k.as_bytes(),
-        _ => DEFAULT_SYNC_PASSPHRASE,
-    }
+    normalized_sync_key(sync_key).map_or(DEFAULT_SYNC_PASSPHRASE, str::as_bytes)
 }
 
 fn derive_key(sync_key: Option<&str>) -> [u8; 32] {
@@ -322,9 +213,17 @@ pub fn decrypt_envelope_auto(
     purpose: &str,
     aad_context: &str,
 ) -> Result<Vec<u8>, VitralError> {
-    let Some(body) = blob.strip_prefix(V2_MAGIC) else {
+    if !blob.starts_with(V2_MAGIC) {
         return decrypt_envelope(blob, passphrase);
-    };
+    }
+    decrypt_envelope_v2(blob, passphrase, purpose, aad_context)
+}
+
+pub(crate) fn decrypt_envelope_v2(
+    blob: &[u8], passphrase: Option<&str>, purpose: &str, aad_context: &str,
+) -> Result<Vec<u8>, VitralError> {
+    let body = blob.strip_prefix(V2_MAGIC)
+        .ok_or_else(|| VitralError::Integrity("expected authenticated V2 envelope".into()))?;
     if body.len() < SALT_LEN + NONCE_LEN + 16 {
         return Err(VitralError::Integrity("truncated v2 envelope".into()));
     }

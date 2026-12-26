@@ -994,75 +994,6 @@ pub unsafe extern "C" fn vitral_clipboard_clear_unpinned(
 /// # Safety
 /// Caller must ensure any non-null pointer arguments are valid for reads/writes of the
 /// expected C types and any returned strings are freed via `vitral_free_string` / `vitral_free_result`.
-pub unsafe extern "C" fn vitral_relay_devices_mru(engine: *const VitralEngine) -> VitralStringResult {
-    guard_result(|| match unsafe { engine_ref(engine) } {
-        Ok(core) => VitralStringResult::ok_json(&core.relay_devices_mru()),
-        Err(e) => VitralStringResult::from_core_err(e),
-    })
-}
-
-#[no_mangle]
-/// # Safety
-/// Caller must ensure any non-null pointer arguments are valid for reads/writes of the
-/// expected C types and any returned strings are freed via `vitral_free_string` / `vitral_free_result`.
-pub unsafe extern "C" fn vitral_relay_send(
-    engine: *mut VitralEngine,
-    device_id_utf8: *const c_char,
-    payload_or_path_utf8: *const c_char,
-    is_file_path: bool,
-) -> VitralStringResult {
-    guard_result(|| {
-        let core = match unsafe { engine_ref(engine) } {
-            Ok(c) => c,
-            Err(e) => return VitralStringResult::from_core_err(e),
-        };
-        let device_id = match unsafe { read_c_str(device_id_utf8, "device_id_utf8") } {
-            Ok(s) => s,
-            Err(e) => return VitralStringResult::from_core_err(e),
-        };
-        let payload = match unsafe { read_c_str(payload_or_path_utf8, "payload_or_path_utf8") } {
-            Ok(s) => s,
-            Err(e) => return VitralStringResult::from_core_err(e),
-        };
-        match core.relay_send(device_id, payload, is_file_path) {
-            Ok(res) => VitralStringResult::ok_json(&res),
-            Err(e) => VitralStringResult::from_core_err(e),
-        }
-    })
-}
-
-#[no_mangle]
-/// # Safety
-/// Caller must ensure any non-null pointer arguments are valid for reads/writes of the
-/// expected C types and any returned strings are freed via `vitral_free_string` / `vitral_free_result`.
-pub unsafe extern "C" fn vitral_relay_poll_inbox(engine: *mut VitralEngine) -> VitralStringResult {
-    guard_result(|| match unsafe { engine_ref(engine) } {
-        Ok(core) => match core.relay_poll_inbox() {
-            Ok(res) => VitralStringResult::ok_json(&res),
-            Err(e) => VitralStringResult::from_core_err(e),
-        },
-        Err(e) => VitralStringResult::from_core_err(e),
-    })
-}
-
-#[no_mangle]
-/// # Safety
-/// Caller must ensure any non-null pointer arguments are valid for reads/writes of the
-/// expected C types and any returned strings are freed via `vitral_free_string` / `vitral_free_result`.
-pub unsafe extern "C" fn vitral_relay_cleanup_orphans(engine: *mut VitralEngine) -> VitralStringResult {
-    guard_result(|| match unsafe { engine_ref(engine) } {
-        Ok(core) => match core.relay_cleanup_orphans() {
-            Ok(res) => VitralStringResult::ok_json(&res),
-            Err(e) => VitralStringResult::from_core_err(e),
-        },
-        Err(e) => VitralStringResult::from_core_err(e),
-    })
-}
-
-#[no_mangle]
-/// # Safety
-/// Caller must ensure any non-null pointer arguments are valid for reads/writes of the
-/// expected C types and any returned strings are freed via `vitral_free_string` / `vitral_free_result`.
 pub unsafe extern "C" fn vitral_voice_start(engine: *mut VitralEngine) -> VitralStatus {
     guard_status(|| match unsafe { engine_ref(engine) } {
         Ok(core) => {
@@ -1251,14 +1182,6 @@ mod tests {
             VitralStatus::Ok
         );
         assert!(offline);
-
-        let dev = CString::new("dev-1").unwrap();
-        let txt = CString::new("hello").unwrap();
-        let relay_res = vitral_relay_send(engine, dev.as_ptr(), txt.as_ptr(), false);
-        assert_eq!(relay_res.status, VitralStatus::ErrPureOfflineViolation);
-        assert!(relay_res.json_utf8.is_null());
-        assert!(!relay_res.error_message.is_null());
-        vitral_free_result(relay_res);
 
         vitral_shutdown(engine);
         vitral_shutdown(std::ptr::null_mut());

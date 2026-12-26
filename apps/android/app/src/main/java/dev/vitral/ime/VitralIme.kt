@@ -48,6 +48,13 @@ import androidx.autofill.inline.common.ViewStyle
 import androidx.autofill.inline.v1.InlineSuggestionUi
 import dev.vitral.ime.core.*
 import dev.vitral.ime.theme.VitralTokens as T
+import dev.vitral.ime.ui.EXTRA_MODEL_CAP
+import dev.vitral.ime.ui.EXTRA_MODEL_GROUP
+import dev.vitral.ime.ui.EXTRA_ROUTE
+import dev.vitral.ime.ui.ROUTE_FILEBOX
+import dev.vitral.ime.ui.ROUTE_SETTINGS
+import dev.vitral.ime.ui.ROUTE_SETTINGS_CONTINUUM
+import dev.vitral.ime.ui.ROUTE_SETTINGS_MODELS
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -409,8 +416,8 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 onCheckLocalClipboard = { onPrimaryClipChanged() },
                 onClipboardState = { state -> if (alive) applyClipboardState(state) },
                 onReconcileClipboard = { reconcileClipboard() },
-                onStagedFiles = { files ->
-                    if (alive && dualBar.updateStagedFiles(files)) {
+                onNewFileBoxItems = { newFiles ->
+                    if (alive && dualBar.updateFileBoxNotice(newFiles)) {
                         refreshUtilityBar()
                     }
                 },
@@ -873,7 +880,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         call("on-ime-open") { updatePaste(it) }
         reconcileClipboard()
         syncLoop?.rescheduleFastPoll(immediate = true)
-        syncLoop?.refreshStagedInbox()
+        syncLoop?.refreshFileBoxSummary()
         layoutPanel()
         render()
     }
@@ -2413,13 +2420,17 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         }
     }
 
-    private fun openSettingsTab(tabIndex: Int = 0, modelGroup: String? = null, modelCap: String? = null) {
+    private fun openSettingsRoute(
+        route: String = ROUTE_SETTINGS,
+        modelGroup: String? = null,
+        modelCap: String? = null,
+    ) {
         startActivity(
             Intent(this, SettingsActivity::class.java)
-                .putExtra("tab", tabIndex)
+                .putExtra(EXTRA_ROUTE, route)
                 .apply {
-                    if (modelGroup != null) putExtra("model_group", modelGroup)
-                    if (modelCap != null) putExtra("model_cap", modelCap)
+                    if (modelGroup != null) putExtra(EXTRA_MODEL_GROUP, modelGroup)
+                    if (modelCap != null) putExtra(EXTRA_MODEL_CAP, modelCap)
                 }
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         )
@@ -2474,7 +2485,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 gravity = Gravity.CENTER
             }
         btnRow.addView(
-            label("前往模型中心下载", solidAccent = true) { openSettingsTab(2, "multimodal", "handwriting") }.apply {
+            label("前往模型中心下载", solidAccent = true) { openSettingsRoute(ROUTE_SETTINGS_MODELS, "multimodal", "handwriting") }.apply {
                 setPadding(dp(16), dp(8), dp(16), dp(8))
             }
         )
@@ -2524,7 +2535,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 if (!sensitive) ToolTile(R.drawable.tools, "/ 命令 · 计算") { openQuery(false, "/") } else null,
                 if (!sensitive && !offline) ToolTile(R.drawable.window, "协同输到电脑") { switch("continuum") } else null,
                 ToolTile(R.drawable.tools, "表情符号", mode == "emoji") { switch("emoji") },
-                ToolTile(R.drawable.settings, "全部设置") { openSettingsTab(0) },
+                ToolTile(R.drawable.settings, "全部设置") { openSettingsRoute(ROUTE_SETTINGS) },
             )
 
         for (group in tiles.chunked(4)) {
@@ -3231,14 +3242,14 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 weight = w,
             ) {
                 aeviouExperimental = !aeviouExperimental
-                val cfg = Core.settings(this).put("mobile_experimental_aeviou", aeviouExperimental)
-                Core.save(this, cfg) {}
+                val nextExperimental = aeviouExperimental
+                Core.updateSettings(this, patch = { it.put("mobile_experimental_aeviou", nextExperimental) })
                 layoutPanel()
                 render()
             }
         }
         icon(utilityBar, R.drawable.settings, "设置", weight = w) {
-            openSettingsTab(0)
+            openSettingsRoute(ROUTE_SETTINGS)
         }
         icon(utilityBar, R.drawable.window, "悬浮或停靠", activeState = floating, weight = w) {
             floating = !floating
@@ -3260,7 +3271,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         val sheetW = sheet.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
         val quickPasteCapsule =
             if (!sensitive && !clipboardPaused && mode == "keys") dualBar.quickPaste else null
-        val stagedBannerVisible = dualBar.hasVisibleStagedBanner() && !sensitive
+        val fileBoxNoticeVisible = dualBar.hasVisibleFileBoxNotice() && !sensitive
         val voicePostActive =
             mode == "keys" &&
                 !composing &&
@@ -3281,7 +3292,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 voiceActive ||
                 voicePostActive ||
                 quickPasteCapsule != null ||
-                stagedBannerVisible ||
+                fileBoxNoticeVisible ||
                 showUndoCommit ||
                 showUndoDelete ||
                 showSelectionAi ||
@@ -3296,8 +3307,8 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                 append(voicePostActive).append('|').append(lastVoiceCommitted).append('|')
                 append(status).append('|').append(quickPasteCapsule?.id).append('|')
                 append(quickPasteCapsule?.text).append('|').append(quickEntities).append('|')
-                append(stagedBannerVisible).append('|').append(dualBar.stagedFiles.size).append('|')
-                append(dualBar.stagedFiles.firstOrNull()?.transferId.orEmpty()).append('|')
+                append(fileBoxNoticeVisible).append('|').append(dualBar.newFileBoxItems.size).append('|')
+                append(dualBar.newFileBoxItems.firstOrNull()?.id.orEmpty()).append('|')
                 append(showUndoCommit).append('|').append(showUndoDelete).append('|')
                 append(showSelectionAi).append('|').append(predictionCandidates).append('|')
                 append(showInlineAutofill).append('|').append(inlineSuggestionViews.size).append('|')
@@ -3335,8 +3346,8 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                                 "standard" -> "comfort"
                                 else -> "compact"
                             }
-                        val cfg = Core.settings(this).put("mobile_keyboard_height", heightPreset)
-                        Core.save(this, cfg) {}
+                        val nextHeight = heightPreset
+                        Core.updateSettings(this, patch = { it.put("mobile_keyboard_height", nextHeight) })
                         layoutPanel()
                         refreshUtilityBar()
                     }
@@ -3345,7 +3356,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             "lookup", "continuous" -> {
                 addUtilityItem(label("← 键盘", subtle = true) { switch("keys") })
                 if (hwModelReady == false) {
-                    addUtilityItem(label("下载离线手写模型", solidAccent = true) { openSettingsTab(2, "multimodal", "handwriting") })
+                    addUtilityItem(label("下载离线手写模型", solidAccent = true) { openSettingsRoute(ROUTE_SETTINGS_MODELS, "multimodal", "handwriting") })
                 } else {
                     addUtilityItem(label("清空", subtle = true) { switch(mode) })
                     if (mode == "continuous") {
@@ -3543,24 +3554,24 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
                         })
                     }
                 }
-                if (stagedBannerVisible) {
+                if (fileBoxNoticeVisible) {
                     val noticeView =
-                        buildStagedFileNoticeView(
+                        buildFileBoxNoticeView(
                             context = this,
-                            files = dualBar.stagedFiles,
+                            files = dualBar.newFileBoxItems,
                             dark = dark,
                             fontSp = font,
                             maxTextWidthPx = (sheetW * 3 / 5).coerceAtLeast(dp(140)),
                             mediumTypeface = mediumTypeface,
                             dp = ::dp,
                             pillBg = ::pillDrawable,
-                            onOpenInbox = {
-                                dualBar.dismissStagedBanner()
+                            onOpenFileBox = {
+                                dualBar.dismissFileBoxNotice()
                                 refreshUtilityBar()
-                                openSettingsTab(1)
+                                openSettingsRoute(ROUTE_FILEBOX)
                             },
                             onDismiss = {
-                                dualBar.dismissStagedBanner()
+                                dualBar.dismissFileBoxNotice()
                                 refreshUtilityBar()
                             },
                         )
@@ -4875,7 +4886,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
         if (offer == null) {
             val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
             body.addView(ScrollView(this).apply { addView(list) }, -1, -1)
-            list.addView(label("扫码或粘贴一次性会话票据", highlight = true) { openSettingsTab(1) })
+            list.addView(label("扫码或粘贴一次性会话票据", highlight = true) { openSettingsRoute(ROUTE_SETTINGS_CONTINUUM) })
             call("continuum-state") { state ->
                 if (!state.optBoolean("available") || !list.isAttachedToWindow || sensitive || offline) return@call
                 val ticket = ContinuumOffer.pending ?: return@call
@@ -7127,7 +7138,7 @@ class VitralIme : InputMethodService(), ClipboardManager.OnPrimaryClipChangedLis
             refreshAeviouContextHints()
         }
         when (r.optString("function_action")) {
-            "settings" -> openSettingsTab(0)
+            "settings" -> openSettingsRoute(ROUTE_SETTINGS)
             "clipboard" -> switch("clipboard")
             "lookup" -> switch("lookup")
             "handwriting" -> switch("continuous")

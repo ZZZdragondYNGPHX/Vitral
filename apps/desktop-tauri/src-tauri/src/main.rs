@@ -4,6 +4,8 @@ mod windows;
 // Share shortcut validation and defaults without loading the input engine in the Linux settings process.
 #[path = "../../../../crates/vitral-core/src/shortcuts.rs"]
 mod shortcuts;
+#[path = "../../../../crates/vitral-core/src/download_path.rs"]
+mod download_path;
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -81,24 +83,6 @@ fn is_valid_sha256(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn sanitize_relay_filename(default_name: Option<&str>) -> String {
-    let raw = default_name.unwrap_or("").trim();
-    let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
-    let cleaned: String = base
-        .chars()
-        .filter(|c| {
-            !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-        })
-        .take(120)
-        .collect();
-    let cleaned = cleaned.trim().trim_matches('.');
-    if cleaned.is_empty() {
-        "vitral-file.bin".to_string()
-    } else {
-        cleaned.to_string()
-    }
 }
 
 fn sanitize_image_filename(default_name: Option<&str>) -> String {
@@ -320,7 +304,7 @@ fn launch_page(args: impl IntoIterator<Item = impl AsRef<str>>) -> &'static str 
     let mut page = "input";
     for arg in args {
         match arg.as_ref() {
-            "--inbox" => return "inbox",
+            "--filebox" | "--inbox" => return "filebox",
             "--clipboard" => page = "library",
             _ => {}
         }
@@ -955,10 +939,10 @@ fn choose_save_image_path(default_name: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn choose_save_file_path(default_name: &str) -> Option<String> {
+fn choose_save_file_path(default_name: &str) -> Result<Option<String>, String> {
     use gtk::prelude::*;
     let chooser = gtk::FileChooserNative::new(
-        Some("另存已接收文件"),
+        Some("另存文件为"),
         None::<&gtk::Window>,
         gtk::FileChooserAction::Save,
         Some("保存"),
@@ -966,10 +950,11 @@ fn choose_save_file_path(default_name: &str) -> Option<String> {
     );
     chooser.set_current_name(default_name);
     chooser.set_do_overwrite_confirmation(true);
-    (chooser.run() == gtk::ResponseType::Accept)
-        .then(|| chooser.filename())
-        .flatten()
-        .and_then(|p| p.into_os_string().into_string().ok())
+    if chooser.run() != gtk::ResponseType::Accept {
+        return Ok(None);
+    }
+    let path = chooser.filename().ok_or("无法读取保存路径")?;
+    path.into_os_string().into_string().map(Some).map_err(|_| "保存路径不是有效的 UTF-8".into())
 }
 
 fn open_regular_file_nofollow(path: &Path, allowed_dirs: &[PathBuf]) -> Result<fs::File, String> {
@@ -1015,91 +1000,6 @@ fn open_regular_file_nofollow(path: &Path, allowed_dirs: &[PathBuf]) -> Result<f
         }
     }
     Ok(file)
-}
-
-fn allowed_relay_staging_dirs(data_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let data_root =
-        fs::canonicalize(data_dir).map_err(|_| "无法访问本机数据根目录".to_string())?;
-    let allowed_dirs: Vec<PathBuf> = ["relay-staged", "received_files"]
-        .into_iter()
-        .filter_map(|sub| {
-            let candidate = data_root.join(sub);
-            let meta = fs::symlink_metadata(&candidate).ok()?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return None;
-            }
-            let canon_sub = fs::canonicalize(&candidate).ok()?;
-            (canon_sub != data_root && canon_sub.starts_with(&data_root)).then_some(canon_sub)
-        })
-        .collect();
-    if allowed_dirs.is_empty() {
-        return Err("文件中转暂存目录不存在或无效".into());
-    }
-    Ok(allowed_dirs)
-}
-
-fn copy_staged_relay_file_in(
-    data_dir: &Path,
-    staged_path: &str,
-    dest_path: &Path,
-) -> Result<u64, String> {
-    let allowed_dirs = allowed_relay_staging_dirs(data_dir)?;
-    let raw_meta =
-        fs::symlink_metadata(Path::new(staged_path)).map_err(|_| "无法访问暂存文件".to_string())?;
-    if raw_meta.file_type().is_symlink() || !raw_meta.is_file() {
-        return Err("禁止读取非常规或符号链接暂存文件".into());
-    }
-    let canon =
-        fs::canonicalize(Path::new(staged_path)).map_err(|_| "无法定位暂存文件".to_string())?;
-    if !allowed_dirs
-        .iter()
-        .any(|dir| canon != *dir && canon.starts_with(dir))
-    {
-        return Err("仅允许从暂存区另存已接收文件".into());
-    }
-    if dest_path.as_os_str().is_empty() {
-        return Err("目标保存路径不能为空".into());
-    }
-    if let Ok(dest_meta) = fs::symlink_metadata(dest_path) {
-        if dest_meta.file_type().is_symlink() || dest_meta.is_dir() {
-            return Err("目标保存路径不能为目录或符号链接".into());
-        }
-    }
-    let dest_parent = dest_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or("目标保存目录无效")?;
-    let parent_meta = fs::metadata(dest_parent).map_err(|_| "目标保存目录不存在".to_string())?;
-    if !parent_meta.is_dir() {
-        return Err("目标保存目录无效".into());
-    }
-    let canon_parent =
-        fs::canonicalize(dest_parent).map_err(|_| "目标保存目录无效".to_string())?;
-    if allowed_dirs
-        .iter()
-        .any(|dir| canon_parent == *dir || canon_parent.starts_with(dir))
-    {
-        return Err("禁止覆盖或保存到文件中转暂存目录内".into());
-    }
-    let dest_file_name = dest_path.file_name().ok_or("目标保存文件名无效")?;
-    let resolved_dest = canon_parent.join(dest_file_name);
-    if allowed_dirs
-        .iter()
-        .any(|dir| resolved_dest == *dir || resolved_dest.starts_with(dir))
-    {
-        return Err("禁止覆盖或保存到文件中转暂存目录内".into());
-    }
-
-    let mut src = open_regular_file_nofollow(&canon, &allowed_dirs)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(&canon_parent)
-        .map_err(|e| format!("无法在目标目录创建临时文件：{e}"))?;
-    let bytes = io::copy(&mut src, &mut tmp).map_err(|e| format!("写入目标文件失败：{e}"))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|e| format!("落盘目标文件失败：{e}"))?;
-    tmp.persist(&resolved_dest)
-        .map_err(|e| format!("保存目标文件失败：{}", e.error))?;
-    Ok(bytes)
 }
 
 fn read_clipboard_image_in(data_dir: &Path, path: &str) -> Result<String, String> {
@@ -1212,69 +1112,99 @@ async fn save_clipboard_image_as(
 }
 
 #[tauri::command]
-async fn save_staged_relay_file(
-    app: tauri::AppHandle,
-    transfer_id: String,
-) -> Result<Value, String> {
-    let transfer_id = transfer_id.trim().to_string();
-    if transfer_id.is_empty() {
-        return Err("无效的传输标识".into());
-    }
-    let data_dir = vitral_data_dir(&app)?;
-    let lookup_id = transfer_id.clone();
-    let staged = tauri::async_runtime::spawn_blocking(move || -> Result<(String, String), String> {
-        let listed = call_engine("relay-list-staged", &json!({}))?;
-        let files = listed
-            .get("files")
-            .and_then(Value::as_array)
-            .ok_or("无法读取暂存文件列表")?;
-        let entry = files
-            .iter()
-            .find(|item| item.get("transfer_id").and_then(Value::as_str) == Some(lookup_id.as_str()))
-            .ok_or("未找到对应的已暂存文件，可能已被清理")?;
-        let local_path = entry
-            .get("local_path")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or("暂存文件路径缺失")?
-            .to_string();
-        let file_name = entry
-            .get("file_name")
-            .and_then(Value::as_str)
-            .unwrap_or("vitral-file.bin")
-            .to_string();
-        Ok((local_path, file_name))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+fn filebox_default_download_dir() -> Result<String, String> {
+    download_path::default_dir()?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "下载目录路径不是有效的 UTF-8".into())
+}
 
-    let (local_path, file_name) = staged;
-    let suggested = sanitize_relay_filename(Some(&file_name));
+#[cfg(target_os = "linux")]
+fn pick_files() -> Result<Vec<String>, String> {
+    use gtk::prelude::*;
+    let chooser = gtk::FileChooserNative::new(
+        Some("添加到文件盒"),
+        None::<&gtk::Window>,
+        gtk::FileChooserAction::Open,
+        Some("选择"),
+        Some("取消"),
+    );
+    chooser.set_select_multiple(true);
+    if chooser.run() != gtk::ResponseType::Accept {
+        return Ok(Vec::new());
+    }
+    chooser
+        .filenames()
+        .into_iter()
+        .map(|path| {
+            path.into_os_string()
+                .into_string()
+                .map_err(|_| "文件路径不是有效的 UTF-8".into())
+        })
+        .collect()
+}
+
+async fn on_dialog_thread<T: Send + 'static>(
+    app: tauri::AppHandle,
+    pick: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     app.run_on_main_thread(move || {
-        let _ = tx.send(choose_save_file_path(&suggested));
+        let _ = tx.send(pick());
     })
     .map_err(|e| e.to_string())?;
-    let selected = tauri::async_runtime::spawn_blocking(move || rx.recv().ok().flatten())
+    tauri::async_runtime::spawn_blocking(move || rx.recv())
         .await
-        .map_err(|e| e.to_string())?;
-    let Some(final_dest) = selected else {
-        return Ok(json!({"saved": false, "transfer_id": transfer_id}));
-    };
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?
+}
 
-    let dest_for_copy = final_dest.clone();
-    let bytes = tauri::async_runtime::spawn_blocking(move || {
-        copy_staged_relay_file_in(&data_dir, &local_path, Path::new(&dest_for_copy))
+#[tauri::command]
+async fn filebox_pick_files(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    on_dialog_thread(app, pick_files).await
+}
+
+#[tauri::command]
+async fn filebox_pick_save_as(
+    app: tauri::AppHandle,
+    file_name: String,
+) -> Result<Option<String>, String> {
+    on_dialog_thread(app, move || {
+        choose_save_file_path(&download_path::safe_name(&file_name))
     })
     .await
-    .map_err(|e| e.to_string())??;
+}
 
-    Ok(json!({
-        "saved": true,
-        "transfer_id": transfer_id,
-        "path": final_dest,
-        "bytes": bytes,
-    }))
+fn existing_local_file(path: String) -> Result<PathBuf, String> {
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    if !path.is_file() {
+        return Err("本地文件不存在或不是普通文件".into());
+    }
+    Ok(path)
+}
+
+#[cfg(target_os = "linux")]
+fn open_path(path: &Path) -> Result<(), String> {
+    use gtk::gio::{AppInfo, AppLaunchContext, File};
+    use gtk::prelude::*;
+    AppInfo::launch_default_for_uri(&File::for_path(path).uri(), None::<&AppLaunchContext>)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn filebox_open_local(path: String) -> Result<(), String> {
+    open_path(&existing_local_file(path)?)
+}
+
+#[tauri::command]
+fn filebox_reveal_local(path: String) -> Result<(), String> {
+    let path = existing_local_file(path)?;
+    #[cfg(target_os = "linux")]
+    {
+        open_path(path.parent().ok_or("无法定位文件夹")?)
+    }
+    #[cfg(windows)]
+    reveal_file(&path)
 }
 
 #[cfg(target_os = "linux")]
@@ -1547,7 +1477,11 @@ fn main() {
             choose_file,
             read_clipboard_image,
             save_clipboard_image_as,
-            save_staged_relay_file,
+            filebox_default_download_dir,
+            filebox_pick_files,
+            filebox_pick_save_as,
+            filebox_open_local,
+            filebox_reveal_local,
             start_recording,
             stop_recording,
             cancel_recording,
@@ -1579,8 +1513,9 @@ mod tests {
     }
 
     #[test]
-    fn inbox_launch_page() {
-        assert_eq!(launch_page(["--inbox"]), "inbox");
+    fn filebox_launch_page() {
+        assert_eq!(launch_page(["--inbox"]), "filebox");
+        assert_eq!(launch_page(["--clipboard", "--filebox"]), "filebox");
         assert_eq!(launch_page(["--clipboard"]), "library");
         assert_eq!(launch_page(["--other"]), "input");
     }
@@ -1669,128 +1604,13 @@ mod tests {
     }
 
     #[test]
-    fn save_staged_relay_file_copies_from_staging_and_blocks_outside() {
-        let data = tempfile::tempdir().unwrap();
-        let dest_dir = tempfile::tempdir().unwrap();
-        let staged_dir = data.path().join("relay-staged");
-        let received_dir = data.path().join("received_files");
-        fs::create_dir_all(&staged_dir).unwrap();
-        fs::create_dir_all(&received_dir).unwrap();
-
-        let src_a = staged_dir.join("0123456789abcdef0123456789abcdef");
-        let src_b = received_dir.join("note.txt");
-        let outside = data.path().join("settings.json");
-        fs::write(&src_a, b"vitral staged payload").unwrap();
-        fs::write(&src_b, b"received payload").unwrap();
-        fs::write(&outside, b"{}").unwrap();
-
-        let out_a = dest_dir.path().join("out_a.bin");
-        let n_a = copy_staged_relay_file_in(data.path(), src_a.to_str().unwrap(), &out_a).unwrap();
-        assert_eq!(n_a, 21);
-        assert_eq!(fs::read(&out_a).unwrap(), b"vitral staged payload");
-
-        let out_b = dest_dir.path().join("out_b.txt");
-        let n_b = copy_staged_relay_file_in(data.path(), src_b.to_str().unwrap(), &out_b).unwrap();
-        assert_eq!(n_b, 16);
-        assert_eq!(fs::read(&out_b).unwrap(), b"received payload");
-
-        let out_bad = dest_dir.path().join("stolen.json");
-        assert!(copy_staged_relay_file_in(data.path(), outside.to_str().unwrap(), &out_bad).is_err());
-        assert!(!out_bad.exists());
-
-        // Reject writing back into relay-staged/ or received_files/ staging directories
-        let overwrite_staged = staged_dir.join("new_copy.bin");
-        assert!(copy_staged_relay_file_in(
-            data.path(),
-            src_a.to_str().unwrap(),
-            &overwrite_staged,
-        )
-        .is_err());
-        assert!(!overwrite_staged.exists());
-
-        let overwrite_self = staged_dir.join("0123456789abcdef0123456789abcdef");
-        assert!(copy_staged_relay_file_in(
-            data.path(),
-            src_a.to_str().unwrap(),
-            &overwrite_self,
-        )
-        .is_err());
-        assert_eq!(fs::read(&src_a).unwrap(), b"vitral staged payload");
-
-        let overwrite_received = received_dir.join("other.txt");
-        assert!(copy_staged_relay_file_in(
-            data.path(),
-            src_a.to_str().unwrap(),
-            &overwrite_received,
-        )
-        .is_err());
-        assert!(!overwrite_received.exists());
-
-        let nested_staged = staged_dir.join("nested");
-        fs::create_dir_all(&nested_staged).unwrap();
-        let nested_out = nested_staged.join("escape.bin");
-        assert!(copy_staged_relay_file_in(
-            data.path(),
-            src_a.to_str().unwrap(),
-            &nested_out,
-        )
-        .is_err());
-        assert!(!nested_out.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn save_staged_relay_file_rejects_symlinks_for_source_dir_and_dest() {
-        use std::os::unix::fs::symlink;
-
-        let outside = tempfile::tempdir().unwrap();
-        let secret = outside.path().join("secret.txt");
-        fs::write(&secret, b"top secret").unwrap();
-        let dest_dir = tempfile::tempdir().unwrap();
-
-        // Symlinked staging directory
-        let data_a = tempfile::tempdir().unwrap();
-        symlink(outside.path(), data_a.path().join("relay-staged")).unwrap();
-        let via_dir = data_a.path().join("relay-staged/secret.txt");
-        assert!(copy_staged_relay_file_in(
-            data_a.path(),
-            via_dir.to_str().unwrap(),
-            &dest_dir.path().join("a.txt"),
-        )
-        .is_err());
-
-        // Symlinked staged file
-        let data_b = tempfile::tempdir().unwrap();
-        let staged = data_b.path().join("received_files");
-        fs::create_dir_all(&staged).unwrap();
-        let evil = staged.join("evil.bin");
-        symlink(&secret, &evil).unwrap();
-        assert!(copy_staged_relay_file_in(
-            data_b.path(),
-            evil.to_str().unwrap(),
-            &dest_dir.path().join("b.txt"),
-        )
-        .is_err());
-
-        // Symlinked destination file
-        let real = staged.join("real.bin");
-        fs::write(&real, b"ok").unwrap();
-        let dest_link = dest_dir.path().join("dest_link.txt");
-        symlink(&secret, &dest_link).unwrap();
-        assert!(copy_staged_relay_file_in(
-            data_b.path(),
-            real.to_str().unwrap(),
-            &dest_link,
-        )
-        .is_err());
-        assert_eq!(fs::read(&secret).unwrap(), b"top secret");
-    }
-
-    #[test]
-    fn sanitize_relay_filename_strips_traversal_and_control_chars() {
-        assert_eq!(sanitize_relay_filename(Some("../evil/report.pdf")), "report.pdf");
-        assert_eq!(sanitize_relay_filename(Some("C:\\tmp\\a:b*c?.txt")), "abc.txt");
-        assert_eq!(sanitize_relay_filename(Some("...")), "vitral-file.bin");
-        assert_eq!(sanitize_relay_filename(None), "vitral-file.bin");
+    fn filebox_checks_local_files_before_opening() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.txt");
+        assert!(existing_local_file(dir.path().display().to_string()).is_err());
+        assert!(existing_local_file(path.display().to_string()).is_err());
+        fs::write(&path, b"").unwrap();
+        assert_eq!(existing_local_file(path.display().to_string()).unwrap(), path);
+        assert!(Path::new(&filebox_default_download_dir().unwrap()).ends_with("Vitral"));
     }
 }

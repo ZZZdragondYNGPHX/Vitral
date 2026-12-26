@@ -11,6 +11,9 @@
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QDrag>
+#include <QDragEnterEvent>
+#include <QDesktopServices>
+#include <QSet>
 #include <QFileDialog>
 #include <QFile>
 #include <QFileInfo>
@@ -73,6 +76,7 @@ inline QString byteSize(qint64 bytes) {
   return QString::number(bytes) + " B";
 }
 inline QString title(const QJsonObject &entry) {
+  if (entry.contains("file_name")) return entry["file_name"].toString();
   if (!isImage(entry))
     return entry["content"].toString();
   const auto media = entry["media"].toObject();
@@ -81,6 +85,11 @@ inline QString title(const QJsonObject &entry) {
              : media["source_name"].toString();
 }
 inline QString metadata(const QJsonObject &entry) {
+  if (entry.contains("file_name")) {
+    return QString("%1  ·  %2  ·  %3").arg(
+        entry["local_path"].toString().isEmpty() ? "点击下载" : "打开或拖出",
+        byteSize(entry["size_bytes"].toInteger()), entry["sender_device_name"].toString());
+  }
   QStringList parts;
   if (isImage(entry)) {
     const auto media = entry["media"].toObject();
@@ -228,6 +237,7 @@ public:
       : QWidget(owner, Qt::Window | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint),
         callbacks_(std::move(callbacks)) {
     setAttribute(Qt::WA_TranslucentBackground);
+    setAcceptDrops(true);
     setWindowTitle("Vitral Quick Paste");
     setAccessibleName("剪贴板快速粘贴");
     auto *layout = new QVBoxLayout(this);
@@ -238,17 +248,20 @@ public:
     search_->setPlaceholderText("搜索历史 / 简码 / 文件名 / 识别文字 / 设备…");
     search_->setAccessibleName("搜索剪贴板历史");
     search_->setClearButtonEnabled(true);
+    search_->setAcceptDrops(false);
     top->addWidget(search_, 1);
     pause_ = button(top, "暂停", "暂停或恢复剪贴板监听", [this] { togglePaused(); });
-    button(top, "清空", "清空未置顶记录", [this] { clearUnpinned(); });
-    button(top, "管理", "打开剪贴板管理中心", [this] {
+    clear_ = button(top, "清空", "清空未置顶记录", [this] { clearUnpinned(); });
+    button(top, "管理", "打开管理中心", [this] {
       hide();
-      if (!QProcess::startDetached("vitral-desktop", {"--clipboard"}))
-        callbacks_.notice("无法打开剪贴板管理中心");
+      if (!QProcess::startDetached("vitral-desktop", {filesTab() ? "--filebox" : "--clipboard"}))
+        callbacks_.notice("无法打开管理中心");
     });
+    closeFiles_ = button(top, "关闭", "关闭文件浮窗", [this] { hide(); });
+    closeFiles_->hide();
     layout->addLayout(top);
     auto *filters = new QHBoxLayout;
-    for (const auto &name : {"全部", "置顶", "图片", "链接", "文本"}) {
+    for (const auto &name : {"全部", "置顶", "图片", "链接", "文本", "文件"}) {
       auto *chip = button(filters, name, name, [this, i = chips_.size()] { setCategory(i); });
       chip->setCheckable(true);
       chips_.append(chip);
@@ -311,6 +324,7 @@ public:
     layout->addWidget(selectionBar_);
     hint_ = new QLabel("↑↓ 选择 · Enter 粘贴 · Ctrl+1…9 快贴 · Tab 分类 · F3 预览", this);
     hint_->setWordWrap(true);
+    hint_->setTextFormat(Qt::PlainText);
     layout->addWidget(hint_);
     for (auto *widget : {static_cast<QWidget *>(search_), static_cast<QWidget *>(list_),
                          list_->viewport(), static_cast<QWidget *>(previewText_),
@@ -320,9 +334,10 @@ public:
     connect(search_, &QLineEdit::textChanged, this, [this] { rebuild(); });
     connect(groups_, &QComboBox::currentIndexChanged, this, [this] { rebuild(); });
     connect(list_, &QListWidget::itemDoubleClicked, this, [this] {
-      if (QApplication::keyboardModifiers() == Qt::NoModifier) paste();
+      if (!filesTab() && QApplication::keyboardModifiers() == Qt::NoModifier) paste();
     });
     connect(list_, &QListWidget::itemClicked, this, [this](QListWidgetItem *item) {
+      if (filesTab()) { activateFile(item->data(Qt::UserRole).toJsonObject()); return; }
       const auto mods = QApplication::keyboardModifiers();
       const auto id = item->data(Qt::UserRole).toJsonObject()["id"].toString();
       if (mods == Qt::ControlModifier) {
@@ -438,15 +453,31 @@ public:
     activateWindow();
     search_->setFocus(Qt::ShortcutFocusReason);
     refreshEntities();
+    refreshFiles();
     refresh();
     send("clipboard-media-stats", {}, [this](auto stats) { setPaused(stats["paused"].toBool()); });
     if (callbacks_.visibilityChanged)
       callbacks_.visibilityChanged();
   }
 
+  void refreshFiles() {
+    if (!isVisible() || !filesTab()) return;
+    send("filebox-list", {}, [this](auto result) {
+      if (!filesTab()) return;
+      const auto next = result["files"].toArray();
+      if (next == files_) return;
+      files_ = next;
+      rebuild();
+    });
+  }
+
   void refresh() {
     if (!isVisible() || refreshing_)
       return;
+    if (filesTab()) {
+      if (!transfers_.isEmpty()) checkTransfers();
+      return;
+    }
     refreshing_ = true;
     send("clipboard-state", {}, [this](auto state) {
       refreshing_ = false;
@@ -459,6 +490,29 @@ public:
   }
 
 protected:
+  void dragEnterEvent(QDragEnterEvent *event) override {
+    if (!filesTab() || event->source() == this || !(event->possibleActions() & Qt::CopyAction)) return;
+    for (const auto &url : event->mimeData()->urls()) {
+      if (url.isLocalFile() && QFileInfo(url.toLocalFile()).isFile()) {
+        event->setDropAction(Qt::CopyAction);
+        event->accept();
+        return;
+      }
+    }
+  }
+  void dropEvent(QDropEvent *event) override {
+    if (!filesTab() || event->source() == this || !(event->possibleActions() & Qt::CopyAction)) return;
+    QStringList paths;
+    for (const auto &url : event->mimeData()->urls())
+      if (url.isLocalFile() && QFileInfo(url.toLocalFile()).isFile()) paths << url.toLocalFile();
+    if (paths.isEmpty()) return;
+    event->setDropAction(Qt::CopyAction);
+    event->accept();
+    search_->clear();
+    hint_->setText(QString("正在上传 %1 个文件…").arg(paths.size()));
+    for (const auto &path : paths)
+      startTransfer("filebox-upload-start", {{"path", path}});
+  }
   void paintEvent(QPaintEvent *) override {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
@@ -479,6 +533,8 @@ protected:
     invalidateOcr();
     clearSelection();
     pause_->setEnabled(true);
+    files_ = {};
+    if (filesTab()) rebuild();
     if (layer_)
       layer_->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityNone);
     previewImage_->clear();
@@ -493,7 +549,8 @@ protected:
       return true;
     if (event->type() == QEvent::WindowDeactivate && !modalDepth_ && isVisible()) {
       QTimer::singleShot(0, this, [this] {
-        if (isVisible() && !isActiveWindow() && !modalDepth_ && !QApplication::activePopupWidget())
+        // Keep the drop target available while the user selects files in another app.
+        if (!filesTab() && isVisible() && !isActiveWindow() && !modalDepth_ && !QApplication::activePopupWidget())
           hide();
       });
     }
@@ -534,6 +591,8 @@ protected:
     } else if ((code == Qt::Key_Return || code == Qt::Key_Enter) && (plain || mods == Qt::ShiftModifier)) {
       if (selectedIds_.size() >= 2) mergePaste();
       else paste(mods == Qt::ShiftModifier ? TextMode::Plain : TextMode::Original);
+    } else if (filesTab()) {
+      return QWidget::eventFilter(object, event);
     } else if ((plain && code == Qt::Key_F3) || (plain && code == Qt::Key_Space && search_->text().isEmpty())) {
       togglePreview();
     } else if (ctrl && code == Qt::Key_C) {
@@ -559,6 +618,51 @@ protected:
   }
 
 private:
+  static constexpr int FileCategory = 5;
+  bool filesTab() const { return category_ == FileCategory; }
+
+  void activateFile(const QJsonObject &file) {
+    const auto path = file["local_path"].toString();
+    if (QFileInfo(path).isFile()) {
+      if (QDesktopServices::openUrl(QUrl::fromLocalFile(path))) hide();
+      else hint_->setText("无法打开文件");
+    } else if (!file.isEmpty()) {
+      hint_->setText("正在下载到系统下载目录下的 Vitral 文件夹…");
+      startTransfer("filebox-download-start", {{"id", file["id"]}});
+    }
+  }
+  void startTransfer(const QString &command, const QJsonObject &args) {
+    send(command, args, [this](auto result) {
+      transfers_.insert(result["task_id"].toString());
+    });
+  }
+  void checkTransfers() {
+    refreshing_ = true;
+    send("filebox-transfer-status", {}, [this](auto result) {
+      refreshing_ = false;
+      const auto tasks = result["tasks"].toArray();
+      auto pending = transfers_;
+      QString error;
+      bool completed = false;
+      for (const auto &value : tasks) {
+        const auto task = value.toObject();
+        const auto id = task["task_id"].toString();
+        if (!pending.remove(id) || task["state"] == "running") continue;
+        transfers_.remove(id);
+        if (task["state"] == "completed") completed = true;
+        else error = task["error"].toString("传输未完成");
+      }
+      transfers_.subtract(pending);
+      if (!filesTab()) return;
+      if (completed || !pending.isEmpty()) {
+        hint_->setText(completed ? "传输完成" : "任务状态已更新");
+        refreshFiles();
+      }
+      if (!error.isEmpty()) hint_->setText(error);
+      else if (!transfers_.isEmpty()) hint_->setText(QString("正在传输 %1 个文件…").arg(transfers_.size()));
+    }, [this](auto) { refreshing_ = false; transfers_.clear(); });
+  }
+
   enum class TextMode { Original, Plain, SingleLine, Trimmed };
   static bool isWayland() { return QApplication::platformName().startsWith("wayland"); }
   static LayerShellQt::Window *configureLayer(QWidget *widget, const QString &scope) {
@@ -622,7 +726,7 @@ private:
     refreshEntities();
   }
   void refreshEntities() {
-    const auto entry = isVisible() && selectedIds_.size() < 2 ? current() : QJsonObject();
+    const auto entry = isVisible() && !filesTab() && selectedIds_.size() < 2 ? current() : QJsonObject();
     if (entry == entityEntry_) return;
     entityEntry_ = entry;
     const auto generation = ++entityGeneration_;
@@ -708,10 +812,23 @@ private:
     });
   }
   void setCategory(int category) {
+    const bool switched = filesTab() != (category == FileCategory);
     category_ = category;
+    if (switched) {
+      files_ = {};
+      stack_->setCurrentWidget(list_);
+      clearSelection();
+      pause_->setVisible(!filesTab());
+      clear_->setVisible(!filesTab());
+      closeFiles_->setVisible(filesTab());
+      groups_->setVisible(!filesTab() && groups_->count() > 1);
+      search_->setPlaceholderText(filesTab() ? "搜索文件名或设备…" : "搜索历史 / 简码 / 文件名 / 识别文字 / 设备…");
+    }
     for (int i = 0; i < chips_.size(); ++i)
       chips_[i]->setChecked(i == category);
     rebuild();
+    if (filesTab()) refreshFiles();
+    else if (switched) refresh();
   }
   void updateGroups() {
     const auto previous = groups_->currentData().toString();
@@ -726,7 +843,7 @@ private:
     groups_->addItem("所有分组", "");
     for (const auto &name : names) groups_->addItem(name, name);
     groups_->setCurrentIndex(std::max(0, groups_->findData(previous)));
-    groups_->setVisible(!names.isEmpty());
+    groups_->setVisible(!filesTab() && !names.isEmpty());
   }
   void rebuild() {
     const auto selected = current()["id"].toString();
@@ -741,8 +858,10 @@ private:
     list_->setUpdatesEnabled(false);
     list_->clear();
     int selectedRow = -1;
+    const auto entries = filesTab() ? files_ : state_["ring"].toArray();
     for (bool pinned : {true, false}) {
-      for (const auto &value : state_["ring"].toArray()) {
+      if (filesTab() && pinned) continue;
+      for (const auto &value : entries) {
         const auto entry = value.toObject();
         if (entry["pinned"].toBool() != pinned)
           continue;
@@ -751,9 +870,10 @@ private:
                                        .match(entry["content"].toString()).hasMatch();
         if ((category_ == 1 && !pinned) || (category_ == 2 && !image) ||
             (category_ == 3 && !link) || (category_ == 4 && (image || link)) ||
-            (!group.isEmpty() && group != entry["group"].toString()))
+            (!filesTab() && !group.isEmpty() && group != entry["group"].toString()))
           continue;
-        const auto haystack = QStringList{entry["content"].toString(), entry["shortcut_code"].toString(),
+        const auto haystack = QStringList{entry["file_name"].toString(), entry["sender_device_name"].toString(),
+            entry["content"].toString(), entry["shortcut_code"].toString(),
             entry["source_device"].toString(), entry["group"].toString(), entry["media"].toObject()["source_name"].toString(),
             entry["media"].toObject()["ocr_text"].toString()}.join(' ');
         if (std::any_of(words.cbegin(), words.cend(), [&haystack](const auto &word) { return !haystack.contains(word, Qt::CaseInsensitive); }))
@@ -775,6 +895,15 @@ private:
     list_->verticalScrollBar()->setValue(scroll);
     list_->setUpdatesEnabled(true);
     updateBadges();
+    if (filesTab()) {
+      if (!transfers_.isEmpty()) {
+        hint_->setText(QString("正在传输 %1 个文件…").arg(transfers_.size()));
+        return;
+      }
+      hint_->setText(list_->count() ? "点击或按 Enter 下载或打开 · 本地文件可拖出 · 拖入文件即可上传"
+                                    : "没有匹配的文件 · 拖入文件即可上传");
+      return;
+    }
     hint_->setText(!ocrId_.isEmpty() ? "正在识字…" : list_->count() ? QString("%1 条 · Enter 粘贴 · Shift+Enter 纯文本 · Ctrl/Shift+点击 多选 · F3 预览").arg(list_->count())
                                 : "没有匹配的记录");
     if (stack_->currentWidget() == preview_) renderPreview();
@@ -914,6 +1043,7 @@ private:
     }, [this, sha](auto) { clearImageBusy(sha); });
   }
   void paste(TextMode mode = TextMode::Original, bool copyOnly = false) {
+    if (filesTab()) { activateFile(current()); return; }
     const auto entry = current();
     if (entry.isEmpty() || busy_) return;
     busy_ = true;
@@ -1105,7 +1235,11 @@ private:
     }
     auto *mime = new QMimeData;
     std::unique_ptr<QTemporaryDir> exportDirectory;
-    if (vitral::quickpaste::isImage(entry)) {
+    if (filesTab()) {
+      const auto path = entry["local_path"].toString();
+      if (!QFileInfo(path).isFile()) { delete mime; hint_->setText("先点击下载，再拖出文件"); return; }
+      mime->setUrls({QUrl::fromLocalFile(path)});
+    } else if (vitral::quickpaste::isImage(entry)) {
       QFile file(vitral::quickpaste::imagePath(entry));
       if (!file.open(QIODevice::ReadOnly)) { delete mime; return; }
       const auto bytes = file.readAll();
@@ -1143,6 +1277,7 @@ private:
     if (isVisible() && !isActiveWindow()) hide();
   }
   void contextMenu(QPoint point) {
+    if (filesTab()) return;
     auto *item = list_->itemAt(point);
     if (!item) return;
     list_->setCurrentItem(item);
@@ -1176,7 +1311,9 @@ private:
   QPointer<LayerShellQt::Window> layer_;
   QLineEdit *search_ = nullptr;
   QComboBox *groups_ = nullptr;
-  QToolButton *pause_ = nullptr;
+  QToolButton *pause_ = nullptr, *clear_ = nullptr, *closeFiles_ = nullptr;
+  QJsonArray files_;
+  QSet<QString> transfers_;
   QList<QToolButton *> chips_;
   vitral::quickpaste::HistoryList *list_ = nullptr;
   vitral::quickpaste::EntryDelegate *delegate_ = nullptr;

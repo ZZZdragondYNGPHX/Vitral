@@ -102,19 +102,20 @@ object VitralNative {
 
     @JvmStatic external fun clipboardClearUnpinned(handle: Long): String
 
-    @JvmStatic external fun relayDevicesMru(handle: Long): String
-
     @JvmStatic
-    external fun relaySend(
+    external fun fileboxUploadFromFd(
         handle: Long,
-        deviceId: String,
-        payloadOrPath: String,
-        isFilePath: Boolean,
+        fd: Int,
+        fileName: String,
+        sizeBytes: Long,
     ): String
 
-    @JvmStatic external fun relayPollInbox(handle: Long): String
-
-    @JvmStatic external fun relayCleanupOrphans(handle: Long): String
+    @JvmStatic
+    external fun fileboxDownloadToFd(
+        handle: Long,
+        id: String,
+        fd: Int,
+    ): String
 
     @JvmStatic external fun voiceStart(handle: Long): Int
 
@@ -159,12 +160,31 @@ object Core {
         Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "vitral-clipboard-fast").apply { isDaemon = true }
         }
+    private val configWriter =
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "vitral-config-writer").apply { isDaemon = true }
+        }
     private val services = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private var handle = 0L
 
     fun settings(ctx: Context) =
         JSONObject(ctx.getSharedPreferences("vitral", 0).getString("settings", "{}") ?: "{}")
+
+    private fun deviceId(ctx: Context): String {
+        val preferences = ctx.getSharedPreferences("vitral", 0)
+        return preferences.getString("deviceId", null)
+            ?: java.util.UUID.randomUUID().toString().also {
+                preferences.edit().putString("deviceId", it).apply()
+            }
+    }
+
+    private fun injectRuntimeIdentity(ctx: Context, cfg: JSONObject): JSONObject =
+        cfg
+            .put("undo_commit_on_backspace", true)
+            .put("platform", "android")
+            .put("device_id", deviceId(ctx))
+            .put("device_name", android.os.Build.MODEL)
 
     @Synchronized
     private fun engine(ctx: Context): Long {
@@ -205,19 +225,9 @@ object Core {
                 }
                 ?.forEach { it.delete() }
         }
-        val preferences = ctx.getSharedPreferences("vitral", 0)
-        val id =
-            preferences.getString("deviceId", null)
-                ?: java.util.UUID.randomUUID().toString().also {
-                    preferences.edit().putString("deviceId", it).apply()
-                }
         val cfg =
-            settings(ctx)
-                .put("undo_commit_on_backspace", true)
+            injectRuntimeIdentity(appContextOrSelf(ctx), settings(ctx))
                 .put("background_sync", true)
-                .put("platform", "android")
-                .put("device_id", id)
-                .put("device_name", android.os.Build.MODEL)
                 .put("assets_dir", dir.absolutePath)
                 .put("data_dir", ctx.noBackupFilesDir.absolutePath)
         handle = VitralNative.nativeInit(cfg.toString())
@@ -296,20 +306,57 @@ object Core {
             done,
         )
 
-    fun save(ctx: Context, cfg: JSONObject, updateClipboardPaused: Boolean = false, done: (Result<Any>) -> Unit) {
+    private fun appContextOrSelf(ctx: Context): Context = ctx.applicationContext ?: ctx
+
+    /**
+     * Single serialized settings update entry point:
+     * reads the latest persisted settings on a dedicated single-thread executor, applies [patch],
+     * preserves runtime `device_id`/`device_name`, calls Rust `configure`, and commits synchronously
+     * to SharedPreferences before the next queued update runs.
+     */
+    fun updateSettings(
+        ctx: Context,
+        updateClipboardPaused: Boolean = false,
+        patch: (JSONObject) -> Unit,
+        done: (Result<Any>) -> Unit = {},
+    ) {
+        val app = appContextOrSelf(ctx)
         val versionAtCall = if (updateClipboardPaused) bumpClipboardPausedVersion() else clipboardPausedVersion.get()
-        call(ctx, "configure", cfg.put("undo_commit_on_backspace", true), true) { result ->
-            if (result.isSuccess) {
-                (result.getOrNull() as? JSONObject)?.optJSONArray("shortcuts")?.let { cfg.put("shortcuts", it) }
-                if (clipboardPausedVersion.get() != versionAtCall) {
-                    cfg.put("clipboard_paused", settings(ctx).optBoolean("clipboard_paused", false))
+        configWriter.execute {
+            val result =
+                runCatching {
+                    val cfg = settings(app)
+                    patch(cfg)
+                    injectRuntimeIdentity(app, cfg)
+                    if (!updateClipboardPaused && clipboardPausedVersion.get() != versionAtCall) {
+                        cfg.put("clipboard_paused", settings(app).optBoolean("clipboard_paused", false))
+                    }
+                    val response = unpack(PlatformCommands.execute(engine(app), "configure", cfg.toString()))
+                    (response as? JSONObject)?.optJSONArray("shortcuts")?.let { cfg.put("shortcuts", it) }
+                    if (clipboardPausedVersion.get() != versionAtCall) {
+                        cfg.put("clipboard_paused", settings(app).optBoolean("clipboard_paused", false))
+                    }
+                    app.getSharedPreferences("vitral", 0)
+                        .edit()
+                        .putString("settings", cfg.toString())
+                        .commit()
+                    response
                 }
-                ctx.getSharedPreferences("vitral", 0)
-                    .edit()
-                    .putString("settings", cfg.toString())
-                    .apply()
-            }
-            done(result)
+            main.post { done(result) }
         }
+    }
+
+    fun save(ctx: Context, cfg: JSONObject, updateClipboardPaused: Boolean = false, done: (Result<Any>) -> Unit) {
+        val snapshot = JSONObject(cfg.toString())
+        updateSettings(
+            ctx = ctx,
+            updateClipboardPaused = updateClipboardPaused,
+            patch = { current ->
+                for (key in snapshot.keys()) {
+                    current.put(key, snapshot.get(key))
+                }
+            },
+            done = done,
+        )
     }
 }

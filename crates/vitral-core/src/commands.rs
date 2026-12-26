@@ -361,30 +361,20 @@ pub fn execute(core: &VitralCore, cmd: &str, v: &Value) -> Result<Value> {
         }
         "clipboard-unpin" => to_value(core.clipboard_unpin(string(v, "id")?)?)?,
         "clipboard-clear-unpinned" => to_value(core.clipboard_clear_unpinned())?,
-        "relay-sync-devices" => to_value(core.sync_devices()?)?,
-        "relay-poll-auto" => json!({"files":core.poll_relay_inbox_auto()?}),
-        "relay-discover" => to_value(core.discover_devices()?)?,
-        "relay-stop-discovery" => {
-            core.stop_discovery();
-            json!({"ok": true})
+        "filebox-list" if v["arrivals_only"] == true => json!({"files":core.filebox_items(true)}),
+        "filebox-list" => json!({"files":core.filebox_list()}),
+        "filebox-refresh" => core.filebox_refresh(false)?,
+        "filebox-upload-start" => core.filebox_upload_path(string(v, "path")?)?,
+        "filebox-download-start" => core.filebox_download_path(
+            string(v, "id")?, optional(v, "target_dir")?, optional(v, "save_as_path")?,
+        )?,
+        "filebox-delete" => core.filebox_delete(string(v, "id")?)?,
+        "filebox-transfer-status" => core.filebox.tasks.status(optional::<String>(v, "task_id")?.as_deref()),
+        "filebox-transfer-cancel" => json!({"cancelled":core.filebox.tasks.cancel(string(v, "task_id")?)}),
+        "filebox-record-local" => {
+            core.filebox_record_local(string(v, "id")?, optional(v, "local_path")?, optional(v, "local_uri")?)?;
+            json!({"ok":true})
         }
-        "relay-devices-mru" => to_value(core.relay_devices_mru())?,
-        "relay-local-device" => core.relay_local_device(),
-        "relay-remove-device" => json!({"removed":core.relay_remove_device(string(v, "device_id")?)?}),
-        "relay-send-start" => core.start_transfer(Some((
-            string(v, "device_id")?, string(v, "path_or_text")?, arg(v, "is_file")?,
-        )))?,
-        "relay-poll-start" => core.start_transfer(None)?,
-        "relay-transfer-status" => core.relay_tasks.status(optional::<String>(v, "task_id")?.as_deref()),
-        "relay-transfer-cancel" => json!({"cancelled":core.relay_tasks.cancel(string(v, "task_id")?)}),
-        "relay-send" => {
-            let data = string(v, "path_or_text")?;
-            let is_file = v.get("is_file").and_then(Value::as_bool)
-                .unwrap_or_else(|| Path::new(data).is_file());
-            to_value(core.relay_send(string(v, "device_id")?, data, is_file)?)?
-        }
-        "relay-poll-inbox" => to_value(core.relay_poll_inbox()?)?,
-        "relay-cleanup-orphans" => to_value(core.relay_cleanup_orphans()?)?,
         "voice-start" => json!({"ok":true,"session_id":core.start_voice_session(voice_target(v)?)?}),
         "voice-push-pcm" | "voice-push-rms" => {
             let bytes = base64_decode(string(v, "pcm_i16_b64")?)?;
@@ -511,9 +501,6 @@ fn execute_v1(core: &VitralCore, cmd: &str, v: &Value) -> Result<Value> {
             st.require_context()?;
             json!({"started":started,"running":st.hw_refining == Some(st.hw.revision),"revision":st.hw.revision,"result":st.hw.snapshot()?})
         }
-        "relay-poll-staged" => json!({"files":core.relay_poll_staged()?}),
-        "relay-list-staged" => json!({"files":core.relay_list_staged()}),
-        "relay-discard-staged" => json!({"discarded":core.relay_discard_staged(string(v, "transfer_id")?)?}),
         "sandbox-eval" => sandbox_eval(core, v)?,
         _ => extension_command(core, cmd, v)?,
     })
@@ -1191,10 +1178,10 @@ mod integration_tests {
     }
 
     #[test]
-    fn relay_missing_explicit_file_is_not_text() {
+    fn filebox_rejects_missing_upload_source() {
         let dir = std::env::temp_dir().join(format!("vitral-missing-{}", std::process::id()));
-        let error = execute(&core(), "relay-send", &json!({
-            "device_id": "peer", "path_or_text": dir.join("gone.txt"), "is_file": true
+        let error = execute(&core(), "filebox-upload-start", &json!({
+            "path": dir.join("gone.txt")
         })).unwrap_err();
         assert!(matches!(error.downcast_ref::<crate::VitralError>(), Some(crate::VitralError::NotFound(_))), "{error}");
     }

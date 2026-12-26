@@ -1,4 +1,5 @@
 #include "clipboard.hpp"
+#include "file_notifications.hpp"
 #include "quick_paste.hpp"
 #include "vitral_tokens.hpp"
 #include <KWayland/Client/connection_thread.h>
@@ -289,6 +290,8 @@ public:
         makeButton(
             tools_, "录音笔", "mic",
             [] { QProcess::startDetached("vitral-desktop", {"--recorder"}); }),
+        makeButton(tools_, "文件盒 / 随手传", "filebox",
+                   [] { QProcess::startDetached("vitral-desktop", {"--filebox"}); }),
         makeButton(tools_, "管理中心", "settings",
                    [] { QProcess::startDetached("vitral-desktop", {}); })};
 
@@ -312,26 +315,6 @@ public:
       clipboardNotice_.clear();
       refreshToolbar();
       poll();
-    });
-
-    inboxNotice_ = new QPushButton(this);
-    inboxNotice_->setObjectName("primaryBtn");
-    inboxNotice_->setCursor(Qt::PointingHandCursor);
-    inboxNotice_->hide();
-    layout->addWidget(inboxNotice_);
-    inboxNoticeTimer_.setSingleShot(true);
-    connect(&inboxNoticeTimer_, &QTimer::timeout, this, [this] {
-      inboxNotice_->hide();
-      poll();
-    });
-    connect(inboxNotice_, &QPushButton::clicked, this, [this] {
-      if (QProcess::startDetached("vitral-desktop", {"--inbox"})) {
-        inboxNoticeTimer_.stop();
-        inboxNotice_->hide();
-        poll();
-      } else {
-        inboxNotice_->setText("无法打开收件箱，点击重试");
-      }
     });
 
     auto saved = preferences_.value("tools/pinned").toStringList();
@@ -681,6 +664,10 @@ private:
       p.drawArc(QRectF(7, 8, 14, 12), 180 * 16, 180 * 16);
       p.drawLine(QPointF(14, 20), QPointF(14, 24));
       p.drawLine(QPointF(10.5, 24), QPointF(17.5, 24));
+    } else if (kind == "filebox") {
+      p.drawPolyline(QPolygonF{{4, 11}, {7, 5}, {21, 5}, {24, 11}});
+      p.drawRoundedRect(QRectF(4, 11, 20, 12), 2, 2);
+      p.drawLine(11, 15, 17, 15);
     } else if (kind == "settings") {
       p.drawEllipse(QPointF(14, 14), 3.2, 3.2);
       p.drawEllipse(QPointF(14, 14), 7.2, 7.2);
@@ -873,6 +860,8 @@ private:
 
   void customizeToolbar(QToolButton *button, QPoint pos) {
     QMenu menu;
+    menu.addAction("文件盒 / 随手传", [] { QProcess::startDetached("vitral-desktop", {"--filebox"}); });
+    menu.addSeparator();
     bool pinned = pinned_.contains(button);
     auto *toggle =
         menu.addAction(pinned ? tr("从状态栏移除") : tr("固定到状态栏"));
@@ -923,14 +912,14 @@ private:
                   hide();
                 } else
                   setToolTip(r.error().message());
-                if (reply && (cmd.startsWith("clipboard-") || cmd == "panel-state" ||
+                if (reply && (cmd.startsWith("clipboard-") || cmd.startsWith("filebox-") || cmd == "panel-state" ||
                               (cmd == "hw-confirm" && editor == editor_)))
                   reply({{"error", r.error().message()}});
                 return;
               }
               if (reply && (cmd == "panel-state" ||
                             cmd == "quick-paste-state" ||
-                            cmd.startsWith("clipboard-") || editor == editor_))
+                            cmd.startsWith("clipboard-") || cmd.startsWith("filebox-") || editor == editor_))
                 reply(QJsonDocument::fromJson(r.value().toUtf8()).object());
             });
   }
@@ -1213,7 +1202,7 @@ private:
       if (next != since) {
         activateClipboard();
         pollClipboardService(false);
-        refreshInbox();
+        refreshFileNotifications();
       }
       watchSyncEvents(next);
     });
@@ -1229,58 +1218,28 @@ private:
       polling = false;
       if (!data.isEmpty() && applyClipboardState(QJsonDocument::fromJson(data).object(), revision))
         activateClipboard();
-      if (fullSync) refreshInbox();
     });
   }
 
-  void refreshInbox() {
-    if (inboxListing_) {
-      inboxDirty_ = true;
-      return;
-    }
-    inboxListing_ = true;
-    backgroundCommand("relay-list-staged", {}, [this](QByteArray data) {
-      inboxListing_ = false;
-      if (inboxDirty_) {
-        inboxDirty_ = false;
-        refreshInbox();
-      }
+  void refreshFileNotifications() {
+    // Core excludes the initial DAV listing, including metadata recovered on later polls.
+    backgroundCommand("filebox-list", {{"arrivals_only", true}}, [this](QByteArray data) {
       const auto files = QJsonDocument::fromJson(data).object().value("files");
       if (!files.isArray()) return;
-      QSet<QString> ids;
-      QJsonObject newest;
-      for (const auto &item : files.toArray()) {
-        const auto file = item.toObject();
-        const auto id = file["transfer_id"].toString();
-        if (id.isEmpty()) continue;
-        ids.insert(id);
-        const auto stamp = file["received_at_ms"].toInteger();
-        if (!stagedIds_.contains(id) && (inboxLoaded_ || stamp >= startedAt_) &&
-            (newest.isEmpty() || stamp > newest["received_at_ms"].toInteger()))
-          newest = file;
+      for (const auto &value : files.toArray()) {
+        const auto file = value.toObject();
+        const auto id = file["id"].toString();
+        if (id.isEmpty() || file["is_own"].toBool(true) || knownFiles_.contains(id)) continue;
+        knownFiles_.insert(id);
+        if (!fileBaseline_) continue;
+        auto sender = file["sender_device_name"].toString().simplified().left(60);
+        if (sender.isEmpty()) sender = "其他设备";
+        fileNotifications_.show(QString("%1 · %2 · %3").arg(
+            file["file_name"].toString().simplified().left(180),
+            vitral::quickpaste::byteSize(file["size_bytes"].toInteger()), sender));
       }
-      stagedIds_ = std::move(ids);
-      inboxLoaded_ = true;
-      if (newest.isEmpty()) return;
-      const auto sender = newest["sender_device"].toString();
-      const auto id = newest["transfer_id"].toString();
-      backgroundCommand("relay-devices-mru", {}, [this, sender, id](QByteArray data) {
-        if (!stagedIds_.contains(id)) return;
-        auto name = sender;
-        for (const auto &value : QJsonDocument::fromJson(data).array()) {
-          const auto device = value.toObject();
-          if (device["device_id"] == sender && !device["device_name"].toString().isEmpty()) {
-            name = device["device_name"].toString();
-            break;
-          }
-        }
-        name = name.simplified().left(24);
-        if (name.isEmpty()) name = "其他设备";
-        inboxNotice_->setText(QString("收到来自 %1 的文件（点击打开收件箱）").arg(name.replace("&", "&&")));
-        inboxNotice_->show();
-        inboxNoticeTimer_.start(10000);
-        poll();
-      });
+      fileBaseline_ = true;
+      quickPaste_->refreshFiles();
     });
   }
 
@@ -1446,7 +1405,7 @@ private:
         return;
       }
       // A focused Quick Paste surface temporarily deactivates the original editor.
-      const bool hasNotice = !clipboardNotice_.isEmpty() || !inboxNotice_->isHidden();
+      const bool hasNotice = !clipboardNotice_.isEmpty();
       if (!activeEditor_ && !hasNotice && !quickPaste_->isVisible() && !newFunction) {
         hide();
         return;
@@ -1685,12 +1644,11 @@ private:
   QHBoxLayout *choices_ = nullptr;
   LayerShellQt::Window *layer_ = nullptr;
   QTimer timer_, lanClipboardNotification_, clipboardNoticeTimer_;
-  QTimer clipboardTimer_, inboxNoticeTimer_;
+  QTimer clipboardTimer_;
   QElapsedTimer clipboardActivity_;
-  QPushButton *inboxNotice_ = nullptr;
-  const qint64 startedAt_ = QDateTime::currentMSecsSinceEpoch();
-  QSet<QString> stagedIds_;
-  bool inboxLoaded_ = false, inboxListing_ = false, inboxDirty_ = false;
+  FileNotifications fileNotifications_;
+  QSet<QString> knownFiles_;
+  bool fileBaseline_ = false;
   QString clipboardNotice_;
   QElapsedTimer idle_;
   QSize lastSize_;

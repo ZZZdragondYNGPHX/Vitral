@@ -55,7 +55,6 @@ const dirtyFields = new Set();
 const fieldEditSeq = new Map();
 let firstSettings = true;
 let recordingShortcut = null;
-let refreshingDevices = false;
 let clipboardEntries = [];
 let clipboardCapacity = 50;
 let clipboardLoaded = false;
@@ -319,14 +318,8 @@ function syncScopeControls(scope) {
       }
     }
   }
-  if (scope === "relay" || scope === "all") {
-    const relayRunning = isScopePending("relay");
-    const onlineBlocked = isOnlineBlocked();
-    for (const btn of all("#relay-card button")) {
-      if (btn.dataset.relayCancel) continue;
-      btn.disabled = relayRunning || (onlineBlocked && btn.classList.contains("online")) ||
-        (refreshingDevices && btn.dataset.action === "relay-sync-devices");
-    }
+  if (scope === "filebox" || scope === "all") {
+    if (typeof syncFileBoxStatusUi === "function") syncFileBoxStatusUi();
   }
   if (scope === "continuum" || scope === "all") {
     const contRunning = isScopePending("continuum");
@@ -431,7 +424,7 @@ function syncOfflineUi() {
   }
   const blocked = isOnlineBlocked();
   all(".online").forEach(el => {
-    if (el.closest("#relay-card")) return;
+    if (el.closest("#filebox")) return;
     const scope =
       CLOUD_ACTIONS.has(el.dataset.action)
         ? "sync"
@@ -440,7 +433,7 @@ function syncOfflineUi() {
           : null;
     el.disabled = blocked || (scope ? isScopePending(scope) : false);
   });
-  syncScopeControls("relay");
+  syncScopeControls("filebox");
 }
 
 function preview() {
@@ -597,11 +590,8 @@ function apply(settings) {
     firstSettings = false;
     if (settings.launch_page === "library") {
       switchTab("library");
-    } else if (settings.launch_page === "inbox") {
-      switchTab("cloud");
-      const inbox = $("#inbox-wrap");
-      inbox.focus({ preventScroll: true });
-      inbox.scrollIntoView({ block: "center" });
+    } else if (settings.launch_page === "filebox" || settings.launch_page === "inbox") {
+      switchTab("filebox", { autoRefresh: true });
     }
   }
 }
@@ -664,7 +654,7 @@ async function run(
   }
 }
 
-function switchTab(tabId) {
+function switchTab(tabId, opts = {}) {
   all("nav button").forEach(item => {
     const active = item.dataset.tab === tabId;
     if (active) {
@@ -680,18 +670,26 @@ function switchTab(tabId) {
     if (!clipboardLoaded) loadClipboard(true);
     loadTemplates(true);
   }
+  if (tabId === "filebox") {
+    syncFileBoxStatusUi();
+    if (invoke) {
+      loadFileBoxDefaultDir();
+      loadFileBoxList(true);
+      pollFileBoxTransfers();
+      api("sync-status").then(renderSyncHealth).catch(() => {});
+      if (opts.autoRefresh) {
+        refreshFileBox({ silent: true, force: true });
+      }
+    }
+  } else if (fileboxTrackedRunning.size === 0) {
+    stopFileBoxTransferPolling();
+  }
   if (tabId === "memory" && invoke) {
     loadMemoryState(true);
   }
   if (tabId === "cloud" && invoke) {
     api("sync-status").then(renderSyncHealth).catch(() => {});
-    loadRelayLocalDevice();
-    refreshRelayDevices();
-    pollRelayTransfers();
-    loadStagedRelayFiles();
     loadContinuumState(true);
-  } else if (relayTrackedRunning.size === 0) {
-    stopRelayTransferPolling();
   }
   if (tabId === "models") {
     loadModels(true);
@@ -2569,201 +2567,19 @@ function renderUsage(data) {
   for (const [key, label] of Object.entries({
     lexicon: "词库与配置",
     clipboard: "双轨剪贴板",
-    relay: "临时中转区",
+    filebox: "文件盒",
   })) {
     const val = Number(data[key] || 0);
     const tile = document.createElement("div");
-    tile.className = `usage-tile${key === "relay" && val === 0 ? " is-zero" : ""}`;
+    tile.className = "usage-tile";
     const dt = document.createElement("dt");
     dt.textContent = label;
     const dd = document.createElement("dd");
-    dd.textContent = key === "relay" && val === 0 ? "0 B（已清理）" : formatBytes(val);
+    dd.textContent = formatBytes(val);
     tile.append(dt, dd);
     usage.append(tile);
   }
 }
-
-function relayPlatformLabel(platform) {
-  const key = String(platform || "").trim().toLowerCase();
-  if (key === "linux") return "Linux";
-  if (key === "android") return "Android";
-  if (key === "windows") return "Windows";
-  if (key === "macos") return "macOS";
-  if (key === "mobile" || key === "phone") return "手机";
-  if (key === "desktop") return "桌面";
-  return "设备";
-}
-
-function formatShortDeviceId(deviceId) {
-  const trimmed = String(deviceId || "").trim();
-  return trimmed.length > 8 ? trimmed.slice(0, 8) : trimmed;
-}
-
-function renderRelayLocalDevice(info) {
-  const bar = $("#relay-local-device");
-  if (!bar) return;
-  const deviceId = String(info?.device_id || "").trim();
-  const name = String(info?.device_name || deviceId || "").trim();
-  if (!name && !deviceId) {
-    bar.hidden = true;
-    bar.textContent = "";
-    bar.title = "";
-    return;
-  }
-  const platformLabel = relayPlatformLabel(info?.platform);
-  const shortId = formatShortDeviceId(deviceId);
-  bar.textContent = `本机：${name} · ${platformLabel} · ID ${shortId}`;
-  bar.title = deviceId || name;
-  bar.hidden = false;
-}
-
-async function loadRelayLocalDevice() {
-  if (!invoke) return;
-  try {
-    const info = await api("relay-local-device", {});
-    renderRelayLocalDevice(info);
-  } catch {
-    // Keep existing or hidden state when engine is unavailable
-  }
-}
-
-async function refreshRelayDevices(manual = false) {
-  if (!invoke || refreshingDevices) return;
-  refreshingDevices = true;
-  const button = $('[data-action="relay-sync-devices"]');
-  button.disabled = true;
-  button.textContent = "刷新中…";
-  $("#devices-empty").textContent = "正在读取设备列表…";
-  loadRelayLocalDevice();
-  try {
-    const devices = isOnlineBlocked()
-      ? await api("relay-devices-mru")
-      : await api("relay-sync-devices").catch(() => api("relay-devices-mru"));
-    renderDevices(devices);
-  } catch (error) {
-    if (manual) setNotice(`无法读取设备列表，${error}`, "error");
-    else $("#devices-empty").textContent = "无法读取设备列表，请刷新重试";
-  } finally {
-    refreshingDevices = false;
-    button.textContent = "刷新设备";
-    syncOfflineUi();
-  }
-}
-
-function renderDevices(list) {
-  const container = $("#devices");
-  container.replaceChildren();
-  $("#devices-empty").hidden = list.length > 0;
-  $("#devices-empty").textContent = "暂无已授权设备";
-  for (const d of list) {
-    const li = document.createElement("li");
-    li.className = "device-card";
-
-    const top = document.createElement("div");
-    top.className = "device-top";
-
-    const titleWrap = document.createElement("div");
-    titleWrap.className = "device-title";
-
-    const name = document.createElement("span");
-    name.className = "device-name";
-    name.textContent = d.device_name || d.device_id;
-    name.title = name.textContent;
-
-    const platformBadge = document.createElement("span");
-    platformBadge.className = "device-platform";
-    platformBadge.textContent = relayPlatformLabel(d.platform);
-
-    titleWrap.append(name, platformBadge);
-
-    const dot = document.createElement("span");
-    const lan = d.lan_online ?? (d.tier === "lan");
-    const wan = d.wan_online ?? (d.tier === "wan");
-    const transport = lan ? "lan" : wan ? "wan" : "off";
-    dot.className = `device-dot ${transport}`;
-    top.append(titleWrap, dot);
-
-    const sub = document.createElement("div");
-    sub.className = "device-sub";
-    const channelText =
-      transport === "lan"
-        ? "同网局域网直连"
-        : transport === "wan"
-          ? "云端可投递"
-          : "离线可投递";
-    const shortId = formatShortDeviceId(d.device_id);
-    sub.textContent = `${channelText} · ID ${shortId}`;
-    sub.title = String(d.device_id || "");
-
-    const actions = document.createElement("div");
-    actions.className = "device-actions";
-
-    const sendBtn = document.createElement("button");
-    sendBtn.type = "button";
-    sendBtn.className = "online btn-accent-soft";
-    sendBtn.textContent = "发送文件";
-    sendBtn.onclick = () =>
-      run(
-        async () => {
-          const path = await invoke("choose_file", { lexicon: false });
-          if (!path) {
-            setNotice("");
-            return;
-          }
-          try {
-            const started = await api("relay-send-start", {
-              device_id: d.device_id,
-              path_or_text: path,
-              is_file: true,
-            });
-            if (started?.error) throw new Error(started.error);
-            if (!started?.task_id) throw new Error("未能启动文件传输任务");
-            trackRelayTransferTask(started.task_id);
-            setNotice("已开始传输文件…", "busy");
-            await pollRelayTransfers();
-          } catch (error) {
-            setNotice(`发送失败，${error?.message || error}`, "error");
-          }
-        },
-        { scope: "relay", controls: [sendBtn], busyText: "正在准备发送文件…" }
-      );
-
-    const removeBtn = document.createElement("button");
-    removeBtn.type = "button";
-    removeBtn.className = "btn-danger-ghost device-remove-btn";
-    removeBtn.textContent = "移除";
-    removeBtn.onclick = () =>
-      run(
-        async () => {
-          const res = await api("relay-remove-device", { device_id: d.device_id });
-          if (res && res.removed === false) {
-            throw new Error("未能移除该设备");
-          }
-          const latest = await api("relay-devices-mru");
-          renderDevices(Array.isArray(latest) ? latest : []);
-          setNotice("已移除设备", "ok");
-        },
-        { scope: "relay", controls: [removeBtn, sendBtn], busyText: "正在移除设备…" }
-      );
-
-    actions.append(sendBtn, removeBtn);
-    li.append(top, sub, actions);
-    container.append(li);
-  }
-}
-
-// Mouse wheel horizontal scrolling for device strip
-$("#devices").addEventListener(
-  "wheel",
-  e => {
-    if (e.deltaY !== 0) {
-      const before = e.currentTarget.scrollLeft;
-      e.currentTarget.scrollLeft += e.deltaY;
-      if (e.currentTarget.scrollLeft !== before) e.preventDefault();
-    }
-  },
-  { passive: false }
-);
 
 all("[data-action]").forEach(b => {
   b.onclick = () => {
@@ -2803,10 +2619,6 @@ all("[data-action]").forEach(b => {
       b.textContent = "清空习惯记忆";
     }
 
-    if (cmd === "relay-sync-devices") {
-      refreshRelayDevices(true);
-      return;
-    }
     if (cmd === "clipboard-state") {
       loadClipboard(false);
       return;
@@ -2870,12 +2682,6 @@ all("[data-action]").forEach(b => {
           setNotice("云端连接正常，已刷新同步状态", "ok");
           return;
         }
-        if (cmd === "relay-poll-start") {
-          if (data?.task_id) trackRelayTransferTask(data.task_id);
-          setNotice("正在后台检查新收件…", "busy");
-          await pollRelayTransfers();
-          return;
-        }
 
         if (cmd === "personalization-clear") {
           renderHabitStats(data);
@@ -2916,11 +2722,9 @@ all("[data-action]").forEach(b => {
       {
         scope: CLOUD_ACTIONS.has(cmd)
           ? "sync"
-          : cmd.startsWith("relay-")
-            ? "relay"
-            : cmd.startsWith("clipboard-")
-              ? "clipboard"
-              : "settings",
+          : cmd.startsWith("clipboard-")
+            ? "clipboard"
+            : "settings",
       }
     );
   };
@@ -2928,6 +2732,10 @@ all("[data-action]").forEach(b => {
 
 function renderSyncHealth(status) {
   const el = $("#sync-health");
+  if (typeof status?.cloud_configured === "boolean") {
+    fileboxCloudConfigured = status.cloud_configured;
+    if (typeof syncFileBoxStatusUi === "function") syncFileBoxStatusUi();
+  }
   if (!el || !status) return;
   if (status.encryption_security_level && typeof renderSecurityLevel === "function") {
     renderSecurityLevel(status.encryption_security_level);
@@ -3010,354 +2818,688 @@ function renderSecurityLevel(level) {
   }
 }
 
-let stagedSnapshot = "";
-function renderStagedRelayFiles(files) {
-  const snapshot = JSON.stringify(files);
-  if (snapshot === stagedSnapshot) return;
-  stagedSnapshot = snapshot;
-  const list = $("#inbox");
-  const countBadge = $("#staged-count");
-  const focused = list.contains(document.activeElement) ? document.activeElement : null;
-  const focusedId = focused?.closest("li")?.dataset.transferId;
-  list.replaceChildren();
-  countBadge.textContent = String(files.length);
-  $("#inbox-empty").hidden = files.length > 0;
-  $("#inbox-empty").textContent = "暂无收到的文件";
-  for (const file of files) {
-    const row = document.createElement("li");
-    row.className = "staged-file-item";
-    row.dataset.transferId = file.transfer_id;
+// ================= FILEBOX =================
+const FILEBOX_TRANSFER_POLL_MS = 500;
+const FILEBOX_TRANSFER_RETRY_MS = 1500;
+const FILEBOX_TRANSFER_MAX_FAILURES = 10;
 
-    const info = document.createElement("div");
-    info.className = "staged-file-info";
-    const nameEl = document.createElement("strong");
-    nameEl.textContent = file.file_name || "payload.bin";
-    const sourceLabel =
-      file.source === "lan"
-        ? "局域网直连"
-        : file.source === "recovered"
-          ? "崩溃恢复暂存"
-          : "私有云中转";
-    const metaEl = document.createElement("span");
-    metaEl.className = "staged-file-meta";
-    const parts = [
-      formatBytes(file.size_bytes),
-      sourceLabel,
-      file.sender_device ? `来自 ${file.sender_device}` : null,
-      file.sha256 ? `SHA-256 ✓ ${String(file.sha256).slice(0, 10)}` : null,
-      formatTime(file.received_at_ms),
-    ].filter(Boolean);
-    metaEl.textContent = parts.join(" · ");
-    info.append(nameEl, metaEl);
+let fileboxFiles = [];
+let fileboxDefaultDir = "";
+let fileboxDefaultDirLoaded = false;
+let fileboxCloudConfigured = null;
+let lastFileboxCloudSig = "";
+let fileboxRefreshing = false;
+let fileboxConfirmDelete = { id: null, timer: null };
 
-    const actions = document.createElement("div");
-    actions.className = "btn-cluster";
+let fileboxTransferTimer = null;
+let fileboxTransferInFlight = false;
+let fileboxTransferQueued = false;
+let fileboxTransferFailures = 0;
+let fileboxTransferSnapshot = "";
+const fileboxTrackedRunning = new Set();
+const fileboxCancellingTasks = new Set();
+const fileboxDismissedFailed = new Set();
+const fileboxActiveDownloadIds = new Set();
 
-    const saveBtn = document.createElement("button");
-    saveBtn.type = "button";
-    saveBtn.className = "btn-mini";
-    saveBtn.textContent = "另存为";
-    saveBtn.onclick = () =>
-      run(
-        async () => {
-          const res = await invoke("save_staged_relay_file", {
-            transferId: file.transfer_id,
-          });
-          if (res?.saved) {
-            setNotice(`已安全另存至 ${res.path}（${formatBytes(res.bytes)}）`, "ok");
-          } else {
-            setNotice("");
-          }
-        },
-        { scope: "relay", controls: [saveBtn], busyText: "正在另存暂存文件…" }
-      );
+function formatShortDownloadDir(fullPath) {
+  const raw = String(fullPath || "").trim();
+  if (!raw) return "";
+  const parts = raw.split(/[/\\]+/).filter(Boolean);
+  if (parts.length <= 2) return raw;
+  return parts.slice(-2).join("/");
+}
 
-    const discardBtn = document.createElement("button");
-    discardBtn.type = "button";
-    discardBtn.className = "btn-mini is-danger";
-    discardBtn.textContent = "清理暂存";
-    discardBtn.onclick = () =>
-      run(
-        async () => {
-          const result = await api("relay-discard-staged", { transfer_id: file.transfer_id });
-          await loadStagedRelayFiles(true);
-          if (!result?.discarded) throw new Error("文件已不在收件箱中");
-          setNotice(`已清理暂存文件「${file.file_name || file.transfer_id}」`, "ok");
-        },
-        { scope: "relay", controls: [discardBtn], busyText: "正在清理暂存文件…" }
-      );
+function formatRelativeTime(ms, nowMs = Date.now()) {
+  const ts = Number(ms || 0);
+  if (!ts) return "";
+  const diffSec = Math.floor((nowMs - ts) / 1000);
+  if (diffSec < 60 && diffSec >= -30) return "刚刚";
+  if (diffSec >= 60 && diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+  if (diffSec >= 3600 && diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return "";
+  const now = new Date(nowMs);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (
+    d.getFullYear() === yesterday.getFullYear() &&
+    d.getMonth() === yesterday.getMonth() &&
+    d.getDate() === yesterday.getDate()
+  ) {
+    return `昨天 ${hh}:${mm}`;
+  }
+  if (d.getFullYear() === now.getFullYear()) {
+    return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
+  }
+  return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`;
+}
 
-    actions.append(saveBtn, discardBtn);
-    row.append(info, actions);
-    list.append(row);
-    if (focused && focusedId === file.transfer_id) {
-      const button = focused.classList.contains("is-danger") ? discardBtn : saveBtn;
-      button.focus({ preventScroll: true });
+function isMissingLocalFileError(err) {
+  const msg = String(err?.message || err || "");
+  return /不存在|不是普通文件|not found|no such file|enoent/i.test(msg);
+}
+
+function isFileBoxCloudConfigured() {
+  const sig = `${saved.koofr_endpoint || ""}|${saved.koofr_username || ""}|${saved.has_koofr_password ? "1" : "0"}`;
+  if (sig !== lastFileboxCloudSig) {
+    lastFileboxCloudSig = sig;
+    fileboxCloudConfigured = null;
+  }
+  if (typeof fileboxCloudConfigured === "boolean") return fileboxCloudConfigured;
+  return Boolean(String(saved.koofr_endpoint || "").trim());
+}
+
+function syncFileBoxStatusUi() {
+  const badge = $("#filebox-status-badge");
+  const banner = $("#filebox-state-banner");
+  const gotoBtn = $("#btn-filebox-goto-cloud");
+  const refreshBtn = $("#btn-filebox-refresh");
+  const addBtn = $("#btn-filebox-add");
+  const dropzone = $("#filebox-dropzone");
+  const dirLabel = $("#filebox-dir-label");
+  const emptyEl = $("#filebox-empty");
+
+  const offline = isOnlineBlocked();
+  const configured = isFileBoxCloudConfigured();
+  const onlineDisabled = offline || !configured || (Boolean(invoke) && !engineConnected);
+
+  if (dirLabel) {
+    if (fileboxDefaultDir) {
+      dirLabel.textContent = `下载至 ${formatShortDownloadDir(fileboxDefaultDir)}`;
+      dirLabel.title = fileboxDefaultDir;
+      dirLabel.hidden = false;
+    } else {
+      dirLabel.hidden = true;
     }
   }
+
+  if (badge) {
+    if (offline) {
+      badge.textContent = "纯离线";
+      badge.className = "badge is-warn";
+      badge.hidden = false;
+    } else if (!configured) {
+      badge.textContent = "未配置云同步";
+      badge.className = "badge is-warn";
+      badge.hidden = false;
+    } else if (invoke && !engineConnected) {
+      badge.textContent = "服务未连接";
+      badge.className = "badge is-warn";
+      badge.hidden = false;
+    } else {
+      badge.textContent = "云盘就绪";
+      badge.className = "badge is-ok";
+      badge.hidden = false;
+    }
+  }
+
+  if (gotoBtn) {
+    gotoBtn.hidden = offline || configured;
+  }
+
+  if (banner) {
+    if (offline) {
+      banner.textContent = "纯离线模式已开启，联网上传与下载已暂停；已下载到本地的文件仍可直接打开。";
+      banner.hidden = false;
+    } else if (!configured) {
+      banner.textContent = "尚未配置 WebDAV 云同步，配置后即可在多设备间自由存取文件。";
+      banner.hidden = false;
+    } else {
+      banner.hidden = true;
+      banner.textContent = "";
+    }
+  }
+
+  if (refreshBtn) refreshBtn.disabled = onlineDisabled || fileboxRefreshing;
+  if (addBtn) addBtn.disabled = onlineDisabled;
+  if (dropzone) dropzone.disabled = onlineDisabled;
+
+  for (const btn of all("#filebox-list button.online")) {
+    if (btn.dataset.fileboxDownloading === "1") {
+      btn.disabled = true;
+    } else {
+      btn.disabled = onlineDisabled;
+    }
+  }
+
+  if (emptyEl && fileboxFiles.length === 0) {
+    emptyEl.textContent = !configured
+      ? "配置 WebDAV 云同步后，文件盒内容将展示于此"
+      : offline
+        ? "当前处于纯离线模式，暂无已缓存的文件记录"
+        : "文件盒为空，拖入或点击「添加文件」即可存入云端";
+  }
 }
 
-let stagedRequest = 0;
-let listingStaged = false;
-async function loadStagedRelayFiles(explicit = false) {
-  if (!invoke || (!explicit && (listingStaged || isScopePending("relay")))) return;
-  const request = ++stagedRequest;
-  listingStaged = true;
+async function loadFileBoxDefaultDir() {
+  if (!invoke || fileboxDefaultDirLoaded) return;
+  fileboxDefaultDirLoaded = true;
   try {
-    const res = await api("relay-list-staged");
-    if (request !== stagedRequest) return;
-    if (!Array.isArray(res?.files)) throw new Error("无法读取收件箱");
-    renderStagedRelayFiles(res.files);
+    const dir = await invoke("filebox_default_download_dir");
+    if (typeof dir === "string" && dir.trim()) {
+      fileboxDefaultDir = dir.trim();
+      syncFileBoxStatusUi();
+    }
+  } catch {
+    fileboxDefaultDirLoaded = false;
+  }
+}
+
+function clearFileBoxDeleteConfirm() {
+  clearTimeout(fileboxConfirmDelete.timer);
+  fileboxConfirmDelete = { id: null, timer: null };
+}
+
+function renderFileBoxFiles(files = fileboxFiles) {
+  const list = $("#filebox-list");
+  const emptyEl = $("#filebox-empty");
+  const countBadge = $("#filebox-count");
+  if (!list) return;
+
+  const sorted = [...(Array.isArray(files) ? files : [])].sort((a, b) => {
+    const diff = Number(b?.created_at_ms || 0) - Number(a?.created_at_ms || 0);
+    if (diff !== 0) return diff;
+    return String(a?.id || "").localeCompare(String(b?.id || ""));
+  });
+
+  if (countBadge) countBadge.textContent = String(sorted.length);
+  if (emptyEl) emptyEl.hidden = sorted.length > 0;
+
+  const onlineDisabled = isOnlineBlocked() || !isFileBoxCloudConfigured() || (Boolean(invoke) && !engineConnected);
+  list.replaceChildren();
+
+  for (const item of sorted) {
+    const downloaded = Boolean(item.local_path);
+    const isDownloading = fileboxActiveDownloadIds.has(item.id);
+    const confirming = !isDownloading && fileboxConfirmDelete.id === item.id;
+
+    const row = document.createElement("li");
+    row.className = `filebox-item${downloaded ? " is-downloaded" : ""}`;
+    row.dataset.fileboxId = item.id || "";
+
+    const info = document.createElement("div");
+    info.className = "filebox-item-info";
+
+    const head = document.createElement("div");
+    head.className = "filebox-item-head";
+
+    const nameEl = document.createElement("strong");
+    nameEl.className = "filebox-item-name";
+    nameEl.textContent = item.file_name || "未命名文件";
+    nameEl.title = nameEl.textContent;
+    head.append(nameEl);
+
+    if (downloaded) {
+      const doneBadge = document.createElement("span");
+      doneBadge.className = "badge is-ok";
+      doneBadge.textContent = "已下载";
+      head.append(doneBadge);
+    }
+
+    const metaEl = document.createElement("span");
+    metaEl.className = "filebox-item-meta";
+    const sourceLabel = item.is_own ? "本机" : item.sender_device_name || "其他设备";
+    metaEl.textContent = [
+      formatBytes(item.size_bytes),
+      formatRelativeTime(item.created_at_ms),
+      sourceLabel,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+
+    info.append(head, metaEl);
+
+    const actions = document.createElement("div");
+    actions.className = "filebox-item-actions";
+
+    if (downloaded) {
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "btn-mini btn-accent-soft";
+      openBtn.textContent = "打开";
+      openBtn.onclick = () => openFileBoxLocal(item, { reveal: false, btn: openBtn });
+
+      const revealBtn = document.createElement("button");
+      revealBtn.type = "button";
+      revealBtn.className = "btn-mini btn-ghost";
+      revealBtn.textContent = "文件夹";
+      revealBtn.onclick = () => openFileBoxLocal(item, { reveal: true, btn: revealBtn });
+
+      const saveAsBtn = document.createElement("button");
+      saveAsBtn.type = "button";
+      saveAsBtn.className = "btn-mini btn-ghost online";
+      saveAsBtn.textContent = isDownloading ? "下载中…" : "另存为…";
+      saveAsBtn.dataset.fileboxDownloading = isDownloading ? "1" : "0";
+      saveAsBtn.disabled = onlineDisabled || isDownloading;
+      saveAsBtn.onclick = () => downloadFileBoxItem(item, { saveAs: true, btn: saveAsBtn });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = `btn-mini btn-danger-ghost online${confirming ? " is-confirming" : ""}`;
+      delBtn.textContent = confirming ? "确认删云端" : "删云端";
+      delBtn.title = "仅删除云端副本，保留本机已下载文件";
+      delBtn.dataset.fileboxDownloading = isDownloading ? "1" : "0";
+      delBtn.disabled = onlineDisabled || isDownloading;
+      delBtn.onclick = () => deleteFileBoxItem(item, delBtn);
+
+      actions.append(openBtn, revealBtn, saveAsBtn, delBtn);
+    } else {
+      const dlBtn = document.createElement("button");
+      dlBtn.type = "button";
+      dlBtn.className = "btn-mini btn-accent-soft online";
+      dlBtn.textContent = isDownloading ? "下载中…" : "下载";
+      dlBtn.dataset.fileboxDownloading = isDownloading ? "1" : "0";
+      dlBtn.disabled = onlineDisabled || isDownloading;
+      dlBtn.onclick = () => downloadFileBoxItem(item, { saveAs: false, btn: dlBtn });
+
+      const saveAsBtn = document.createElement("button");
+      saveAsBtn.type = "button";
+      saveAsBtn.className = "btn-mini btn-ghost online";
+      saveAsBtn.textContent = "另存为…";
+      saveAsBtn.dataset.fileboxDownloading = isDownloading ? "1" : "0";
+      saveAsBtn.disabled = onlineDisabled || isDownloading;
+      saveAsBtn.onclick = () => downloadFileBoxItem(item, { saveAs: true, btn: saveAsBtn });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = `btn-mini btn-danger-ghost online${confirming ? " is-confirming" : ""}`;
+      delBtn.textContent = confirming ? "确认删除" : "删除";
+      delBtn.dataset.fileboxDownloading = isDownloading ? "1" : "0";
+      delBtn.disabled = onlineDisabled || isDownloading;
+      delBtn.onclick = () => deleteFileBoxItem(item, delBtn);
+
+      actions.append(dlBtn, saveAsBtn, delBtn);
+    }
+
+    row.append(info, actions);
+    list.append(row);
+  }
+
+  syncFileBoxStatusUi();
+}
+
+async function loadFileBoxList(silent = true) {
+  if (!invoke) return;
+  try {
+    const res = await api("filebox-list", {});
+    fileboxFiles = Array.isArray(res?.files) ? res.files : [];
+    renderFileBoxFiles();
   } catch (err) {
-    if (explicit) throw err;
-    if (!stagedSnapshot) $("#inbox-empty").textContent = "无法读取收件箱，将自动重试";
+    if (!silent) setNotice(`无法读取文件盒：${err?.message || err}`, "error");
+  }
+}
+
+async function refreshFileBox({ silent = false, force = false } = {}) {
+  if (!invoke || fileboxRefreshing) return;
+  if (isOnlineBlocked()) {
+    if (!silent) setNotice("纯离线模式已开启，无法刷新云端文件", "error");
+    return;
+  }
+  if (!force && !isFileBoxCloudConfigured()) {
+    if (!silent) setNotice("尚未配置 WebDAV 云同步，请先前往「云同步」完成配置", "error");
+    return;
+  }
+  fileboxRefreshing = true;
+  syncFileBoxStatusUi();
+  if (!silent) setNotice("正在刷新文件盒…", "busy");
+  try {
+    const res = await api("filebox-refresh", {});
+    fileboxCloudConfigured = true;
+    fileboxFiles = Array.isArray(res?.files) ? res.files : [];
+    renderFileBoxFiles();
+    if (!silent) {
+      const added = Array.isArray(res?.added_ids) ? res.added_ids.length : 0;
+      const failed = Number(res?.failed_count || 0);
+      if (failed > 0) {
+        setNotice(`已刷新，有 ${failed} 条云端记录读取失败`, "dirty");
+      } else if (added > 0) {
+        setNotice(`已刷新，发现 ${added} 个新文件`, "ok");
+      } else {
+        setNotice("文件盒已是最新", "ok");
+      }
+      fileboxTransferFailures = 0;
+      await pollFileBoxTransfers();
+    }
+  } catch (err) {
+    if (!silent) {
+      setNotice(`刷新失败：${err?.message || err}`, "error");
+    }
   } finally {
-    if (request === stagedRequest) listingStaged = false;
+    fileboxRefreshing = false;
+    syncFileBoxStatusUi();
   }
 }
 
-if (invoke) {
-  setInterval(() => {
-    if (!document.hidden && !$("#cloud").hidden) loadStagedRelayFiles();
-  }, 2500);
+async function uploadFileBoxPaths(paths) {
+  const list = (Array.isArray(paths) ? paths : []).filter(p => typeof p === "string" && p.trim());
+  if (!list.length) return;
+  if (isOnlineBlocked()) {
+    setNotice("纯离线模式已开启，无法上传文件", "error");
+    return;
+  }
+  if (!isFileBoxCloudConfigured()) {
+    setNotice("尚未配置 WebDAV 云同步，请先前往「云同步」完成配置", "error");
+    return;
+  }
+  await run(
+    async () => {
+      let startedCount = 0;
+      const errors = [];
+      for (const path of list) {
+        try {
+          const started = await api("filebox-upload-start", { path });
+          if (started?.task_id) {
+            trackFileBoxTransferTask(started.task_id);
+            startedCount += 1;
+          }
+        } catch (err) {
+          const name = path.split(/[/\\]/).pop() || path;
+          errors.push(`${name}：${err?.message || err}`);
+        }
+      }
+      if (startedCount > 0) {
+        setNotice(
+          errors.length
+            ? `已开始上传 ${startedCount} 个文件，${errors.length} 个失败（${errors[0]}）`
+            : startedCount === 1
+              ? "已开始上传…"
+              : `已开始上传 ${startedCount} 个文件…`,
+          errors.length ? "error" : "busy"
+        );
+        await pollFileBoxTransfers();
+      } else if (errors.length) {
+        setNotice(`上传失败：${errors[0]}`, "error");
+      }
+    },
+    { scope: "filebox", allowConcurrent: true, busyText: "正在准备上传…" }
+  );
 }
 
-// ================= RELAY TRANSFERS =================
-const RELAY_TRANSFER_POLL_MS = 500;
-const RELAY_TRANSFER_IDLE_POLL_MS = 3000;
-const RELAY_TRANSFER_RETRY_MS = 1500;
-const RELAY_TRANSFER_MAX_FAILURES = 10;
-
-function isCloudTransferViewVisible() {
-  const section = $("#cloud");
-  if (!section || section.hidden) return false;
-  if (typeof document !== "undefined" && document.visibilityState === "hidden") return false;
-  return true;
+async function pickAndUploadFileBoxFiles(triggerBtn = null) {
+  if (!invoke) {
+    setNotice("请在 Vitral 桌面应用中执行此操作", "error");
+    return;
+  }
+  if (isOnlineBlocked()) {
+    setNotice("纯离线模式已开启，无法上传文件", "error");
+    return;
+  }
+  if (!isFileBoxCloudConfigured()) {
+    setNotice("尚未配置 WebDAV 云同步，请先前往「云同步」完成配置", "error");
+    return;
+  }
+  await run(
+    async () => {
+      const paths = await invoke("filebox_pick_files");
+      if (!Array.isArray(paths) || paths.length === 0) {
+        setNotice("");
+        return;
+      }
+      await uploadFileBoxPaths(paths);
+    },
+    { scope: "filebox", controls: triggerBtn ? [triggerBtn] : [], silent: true, allowConcurrent: true }
+  );
 }
-let relayTransferTimer = null;
-let relayTransferInFlight = false;
-let relayTransferQueued = false;
-let relayTransferFailures = 0;
-let relayTransferSnapshot = "";
-const relayTrackedRunning = new Set();
-const relayCancellingTasks = new Set();
 
-function trackRelayTransferTask(taskId) {
-  if (taskId) relayTrackedRunning.add(taskId);
+async function downloadFileBoxItem(item, { saveAs = false, btn = null } = {}) {
+  if (!item?.id) return;
+  if (isOnlineBlocked()) {
+    setNotice("纯离线模式已开启，无法下载文件", "error");
+    return;
+  }
+  if (!isFileBoxCloudConfigured()) {
+    setNotice("尚未配置 WebDAV 云同步，请先前往「云同步」完成配置", "error");
+    return;
+  }
+  await run(
+    async () => {
+      const payload = { id: item.id };
+      if (saveAs) {
+        const savePath = await invoke("filebox_pick_save_as", {
+          fileName: item.file_name || "file",
+        });
+        if (!savePath) {
+          setNotice("");
+          return;
+        }
+        payload.save_as_path = savePath;
+      }
+      const started = await api("filebox-download-start", payload);
+      if (!started?.task_id) throw new Error("未能启动下载任务");
+      trackFileBoxTransferTask(started.task_id);
+      fileboxActiveDownloadIds.add(item.id);
+      renderFileBoxFiles();
+      setNotice(`正在下载「${item.file_name || "文件"}」…`, "busy");
+      await pollFileBoxTransfers();
+    },
+    { scope: "filebox", controls: btn ? [btn] : [], silent: saveAs, allowConcurrent: true, busyText: "正在准备下载…" }
+  );
 }
 
-function stopRelayTransferPolling() {
-  if (relayTransferTimer) {
-    clearTimeout(relayTransferTimer);
-    relayTransferTimer = null;
+async function openFileBoxLocal(item, { reveal = false, btn = null } = {}) {
+  if (!item?.local_path) return;
+  await run(
+    async () => {
+      try {
+        await invoke(reveal ? "filebox_reveal_local" : "filebox_open_local", {
+          path: item.local_path,
+        });
+        setNotice("");
+      } catch (err) {
+        if (isMissingLocalFileError(err)) {
+          await api("filebox-record-local", { id: item.id, local_path: null });
+          await loadFileBoxList(true);
+          setNotice("本地文件已移走，已恢复「下载」按钮", "dirty");
+          return;
+        }
+        throw err;
+      }
+    },
+    { scope: "filebox", controls: btn ? [btn] : [], silent: true, allowConcurrent: true }
+  );
+}
+
+async function deleteFileBoxItem(item, btn) {
+  if (!item?.id || fileboxActiveDownloadIds.has(item.id)) return;
+  const isDownloaded = Boolean(item.local_path);
+  if (fileboxConfirmDelete.id !== item.id) {
+    clearFileBoxDeleteConfirm();
+    fileboxConfirmDelete.id = item.id;
+    fileboxConfirmDelete.timer = setTimeout(() => {
+      clearFileBoxDeleteConfirm();
+      renderFileBoxFiles();
+    }, 3500);
+    renderFileBoxFiles();
+    if (isDownloaded) {
+      setNotice("再次点击确认仅删除云端副本，本地文件不受影响", "dirty");
+    }
+    return;
+  }
+  clearFileBoxDeleteConfirm();
+  await run(
+    async () => {
+      const res = await api("filebox-delete", { id: item.id });
+      await loadFileBoxList(true);
+      if (!res?.deleted) {
+        setNotice("未删除：文件已不存在", "error");
+        return;
+      }
+      if (res.cleanup_pending) {
+        setNotice(
+          isDownloaded
+            ? "已从列表移除，云端残留将由后台清理（本地文件已保留）"
+            : "已从列表移除，云端残留将由后台清理",
+          "ok"
+        );
+      } else if (isDownloaded) {
+        setNotice("已删除云端副本（本地文件已保留）", "ok");
+      } else {
+        setNotice(`已删除「${item.file_name || "文件"}」`, "ok");
+      }
+    },
+    { scope: "filebox", controls: btn ? [btn] : [], allowConcurrent: true, busyText: "正在删除云端文件…" }
+  );
+}
+
+function trackFileBoxTransferTask(taskId) {
+  if (taskId) fileboxTrackedRunning.add(taskId);
+}
+
+function stopFileBoxTransferPolling() {
+  if (fileboxTransferTimer) {
+    clearTimeout(fileboxTransferTimer);
+    fileboxTransferTimer = null;
   }
 }
 
-function scheduleRelayTransferPolling(delayMs = RELAY_TRANSFER_POLL_MS) {
-  if (relayTransferTimer) return;
-  relayTransferTimer = setTimeout(() => {
-    relayTransferTimer = null;
-    pollRelayTransfers();
+function scheduleFileBoxTransferPolling(delayMs = FILEBOX_TRANSFER_POLL_MS) {
+  if (fileboxTransferTimer) return;
+  fileboxTransferTimer = setTimeout(() => {
+    fileboxTransferTimer = null;
+    pollFileBoxTransfers();
   }, delayMs);
 }
 
-function relayTransportLabel(transport) {
-  if (transport === "lan") return "局域网直连";
-  if (transport === "webdav") return "WebDAV 云端";
-  return "准备传输";
-}
-
-function relayStateMeta(state) {
-  if (state === "running") return { label: "传输中", cls: "is-accent" };
-  if (state === "completed") return { label: "已完成", cls: "is-ok" };
-  if (state === "cancelled") return { label: "已取消", cls: "is-warn" };
-  if (state === "failed") return { label: "失败", cls: "is-danger" };
-  return { label: String(state || "未知"), cls: "" };
-}
-
-function relayTaskDisplayName(task) {
-  if (task.file_name) return task.file_name;
-  if (task.direction === "download") {
-    if (task.state === "running") return "检查新收件…";
-    const count = Number(task.received_count || 0);
-    if (task.state === "completed" && count > 0) return `已接收 ${count} 个文件`;
-    return "检查新收件";
-  }
-  return "文件传输";
-}
-
-function formatRelayTransferProgress(task) {
+function formatFileBoxTransferProgress(task) {
   const bytesDone = Math.max(0, Number(task.bytes_done) || 0);
   const bytesTotal = Math.max(0, Number(task.bytes_total) || 0);
-  const chunksDone = Math.max(0, Number(task.chunks_done) || 0);
-  const chunksTotal = Math.max(0, Number(task.chunks_total) || 0);
   const isRunning = task.state === "running";
   const isIndeterminate = bytesTotal === 0 && isRunning;
-  let pct = 0;
-  if (bytesTotal > 0) {
-    pct = Math.min(100, Math.max(0, Math.round((bytesDone / bytesTotal) * 100)));
-  } else if (task.state === "completed") {
-    pct = 100;
-  }
+  const pct =
+    bytesTotal > 0
+      ? Math.min(100, Math.max(0, Math.round((bytesDone / bytesTotal) * 100)))
+      : 0;
 
   let text = "";
-  if (bytesTotal > 0) {
+  if (task.state === "failed") {
+    text = bytesTotal > 0 ? `${formatBytes(bytesDone)} / ${formatBytes(bytesTotal)} · 传输失败` : "传输失败";
+  } else if (bytesTotal > 0) {
     text = `${formatBytes(bytesDone)} / ${formatBytes(bytesTotal)} (${pct}%)`;
-    if (chunksTotal > 0) text += ` · 分片 ${chunksDone}/${chunksTotal}`;
-  } else if (isRunning) {
-    text =
-      chunksTotal > 0
-        ? `${formatBytes(bytesDone)} · 分片 ${chunksDone}/${chunksTotal}`
-        : task.direction === "download"
-          ? "0% · 正在检查收件…"
-          : "0% · 准备传输…";
-  } else if (task.state === "completed") {
-    if (task.direction === "download") {
-      const count = Number(task.received_count || 0);
-      text = count > 0 ? `新接收 ${count} 个文件` : "暂无新收件";
-    } else if (task.transfer_status === "received") {
-      text = "对方已接收";
-    } else if (task.transfer_status === "delivered") {
-      text = "已投递至云端收件箱";
-    } else {
-      text = "传输已完成";
-    }
-  } else if (task.state === "cancelled") {
-    text = "已取消传输";
-  } else if (task.state === "failed") {
-    text = "传输失败";
+  } else {
+    text = task.direction === "download" ? "准备下载…" : "准备上传…";
   }
-
   return { pct, isIndeterminate, text };
 }
 
-function handleRelayTransferFinished(task) {
+function handleFileBoxTransferFinished(task) {
+  const name = task.file_name || "文件";
   if (task.state === "completed") {
     if (task.direction === "upload") {
-      if (task.transfer_status === "received") {
-        setNotice("对方已接收（局域网直连）", "ok");
-      } else if (task.transfer_status === "delivered") {
-        setNotice("已投递至云端收件箱，对方上线后自动接收", "ok");
-      } else {
-        setNotice("文件传输已完成", "ok");
-      }
+      setNotice(`已上传「${name}」`, "ok");
     } else if (task.direction === "download") {
-      const count = Number(task.received_count || 0);
-      setNotice(count > 0 ? `新接收 ${count} 个文件` : "暂无新收件", "ok");
-      Promise.resolve(loadStagedRelayFiles(true)).catch(() => {});
+      setNotice(`已下载「${name}」`, "ok");
     }
   } else if (task.state === "cancelled") {
     setNotice("已取消传输", "ok");
   } else if (task.state === "failed") {
-    setNotice(`传输失败：${task.error || "未知错误"}`, "error");
+    const dir = task.direction === "download" ? "下载" : "上传";
+    setNotice(`${dir}失败：${task.error || "未知错误"}`, "error");
   }
 }
 
-async function cancelRelayTransfer(taskId, btn) {
-  if (!invoke || !taskId || relayCancellingTasks.has(taskId)) return;
-  relayCancellingTasks.add(taskId);
+async function cancelFileBoxTransfer(taskId, btn) {
+  if (!invoke || !taskId || fileboxCancellingTasks.has(taskId)) return;
+  fileboxCancellingTasks.add(taskId);
   if (btn) btn.disabled = true;
   try {
-    const res = await api("relay-transfer-cancel", { task_id: taskId });
+    const res = await api("filebox-transfer-cancel", { task_id: taskId });
     if (!res?.cancelled) {
-      relayCancellingTasks.delete(taskId);
+      fileboxCancellingTasks.delete(taskId);
     }
-    await pollRelayTransfers();
+    await pollFileBoxTransfers();
   } catch (err) {
-    relayCancellingTasks.delete(taskId);
+    fileboxCancellingTasks.delete(taskId);
     if (btn) btn.disabled = false;
     setNotice(`取消传输失败：${err?.message || err}`, "error");
   }
 }
 
-function isEmptyRelayCheckTask(task) {
-  return (
-    Boolean(task) &&
-    task.direction === "download" &&
-    task.state === "completed" &&
-    Number(task.received_count || 0) === 0 &&
-    Number(task.bytes_total || 0) === 0
-  );
-}
-
-function renderRelayTransfers(tasks) {
-  const wrap = $("#relay-transfers-wrap");
-  const list = $("#relay-transfers");
+function renderFileBoxTransfers(tasks) {
+  const wrap = $("#filebox-transfers-wrap");
+  const list = $("#filebox-transfers");
   if (!wrap || !list) return;
-  const rawItems = Array.isArray(tasks) ? tasks : [];
-  const items = rawItems.filter(task => !isEmptyRelayCheckTask(task));
-  const snapshot = JSON.stringify({ items, cancelling: [...relayCancellingTasks].sort() });
-  if (snapshot === relayTransferSnapshot) return;
-  relayTransferSnapshot = snapshot;
 
-  wrap.hidden = items.length === 0;
-  const countBadge = $("#relay-transfers-count");
+  const visible = (Array.isArray(tasks) ? tasks : []).filter(
+    t => t && (t.state === "running" || (t.state === "failed" && !fileboxDismissedFailed.has(t.task_id)))
+  );
+
+  const snapshot = JSON.stringify({
+    visible,
+    cancelling: [...fileboxCancellingTasks].sort(),
+  });
+  if (snapshot === fileboxTransferSnapshot) return;
+  fileboxTransferSnapshot = snapshot;
+
+  wrap.hidden = visible.length === 0;
+  const countBadge = $("#filebox-transfers-count");
   if (countBadge) {
-    const runningCount = items.filter(t => t.state === "running").length;
-    countBadge.textContent = String(items.length);
-    countBadge.className = `badge${runningCount > 0 ? " is-accent" : ""}`;
+    const runningCount = visible.filter(t => t.state === "running").length;
+    countBadge.textContent = String(visible.length);
+    countBadge.className = `badge${runningCount > 0 ? " is-accent" : " is-danger"}`;
   }
 
   const activeEl =
     typeof list.contains === "function" && list.contains(document.activeElement)
       ? document.activeElement
       : null;
-  const focusedCancelId = activeEl?.dataset?.relayCancel || "";
+  const focusedCancelId = activeEl?.dataset?.fileboxCancel || "";
 
   list.replaceChildren();
-  for (const task of items) {
+  for (const task of visible) {
     const isRunning = task.state === "running";
     const row = document.createElement("li");
-    row.className = `relay-transfer-item${isRunning ? " is-running" : task.state === "failed" ? " is-failed" : ""}`;
+    row.className = `filebox-transfer-item${isRunning ? " is-running" : " is-failed"}`;
     row.dataset.taskId = task.task_id || "";
 
     const head = document.createElement("div");
-    head.className = "relay-transfer-head";
+    head.className = "filebox-transfer-head";
 
     const titleWrap = document.createElement("div");
-    titleWrap.className = "relay-transfer-title";
+    titleWrap.className = "filebox-transfer-title";
+
     const dirTag = document.createElement("span");
-    dirTag.className = `relay-transfer-dir${task.direction === "download" ? " is-download" : ""}`;
-    dirTag.textContent = task.direction === "download" ? "接收" : "发送";
+    dirTag.className = `filebox-transfer-dir${task.direction === "download" ? " is-download" : ""}`;
+    dirTag.textContent = task.direction === "download" ? "下载" : "上传";
+
     const nameEl = document.createElement("strong");
-    nameEl.className = "relay-transfer-name";
-    nameEl.textContent = relayTaskDisplayName(task);
+    nameEl.className = "filebox-transfer-name";
+    nameEl.textContent = task.file_name || "文件传输";
     nameEl.title = nameEl.textContent;
     titleWrap.append(dirTag, nameEl);
 
-    const badges = document.createElement("div");
-    badges.className = "relay-transfer-badges";
-
-    const transportBadge = document.createElement("span");
-    transportBadge.className = "badge";
-    transportBadge.textContent = relayTransportLabel(task.transport);
-
-    const stateInfo = relayStateMeta(task.state);
-    const stateBadge = document.createElement("span");
-    stateBadge.className = `badge${stateInfo.cls ? ` ${stateInfo.cls}` : ""}`;
-    stateBadge.textContent = stateInfo.label;
-
-    badges.append(transportBadge, stateBadge);
+    const controls = document.createElement("div");
+    controls.className = "filebox-transfer-controls";
 
     if (isRunning) {
       const cancelBtn = document.createElement("button");
       cancelBtn.type = "button";
-      cancelBtn.className = "btn-mini is-danger relay-cancel-btn";
-      cancelBtn.dataset.relayCancel = task.task_id || "";
+      cancelBtn.className = "btn-mini is-danger";
+      cancelBtn.dataset.fileboxCancel = task.task_id || "";
       cancelBtn.textContent = "取消";
-      cancelBtn.disabled = relayCancellingTasks.has(task.task_id);
-      cancelBtn.onclick = () => cancelRelayTransfer(task.task_id, cancelBtn);
-      badges.append(cancelBtn);
+      cancelBtn.disabled = fileboxCancellingTasks.has(task.task_id);
+      cancelBtn.onclick = () => cancelFileBoxTransfer(task.task_id, cancelBtn);
+      controls.append(cancelBtn);
       if (focusedCancelId && focusedCancelId === task.task_id) {
         cancelBtn.focus({ preventScroll: true });
       }
+    } else {
+      const dismissBtn = document.createElement("button");
+      dismissBtn.type = "button";
+      dismissBtn.className = "btn-mini btn-ghost";
+      dismissBtn.textContent = "关闭";
+      dismissBtn.onclick = () => {
+        fileboxDismissedFailed.add(task.task_id);
+        renderFileBoxTransfers(visible.filter(t => t.task_id !== task.task_id));
+      };
+      controls.append(dismissBtn);
     }
 
-    head.append(titleWrap, badges);
+    head.append(titleWrap, controls);
 
-    const progress = formatRelayTransferProgress(task);
+    const progress = formatFileBoxTransferProgress(task);
     const bar = document.createElement("div");
-    bar.className = "relay-progress-bar";
+    bar.className = "filebox-progress-bar";
     bar.setAttribute("role", "progressbar");
     bar.setAttribute("aria-valuemin", "0");
     bar.setAttribute("aria-valuemax", "100");
@@ -3366,29 +3508,21 @@ function renderRelayTransfers(tasks) {
     }
 
     const fill = document.createElement("div");
-    const fillTone =
-      task.state === "completed"
-        ? " is-ok"
-        : task.state === "cancelled"
-          ? " is-warn"
-          : task.state === "failed"
-            ? " is-danger"
-            : "";
-    fill.className = `relay-progress-fill${fillTone}${progress.isIndeterminate ? " is-indeterminate" : ""}`;
+    fill.className = `filebox-progress-fill${task.state === "failed" ? " is-danger" : ""}${progress.isIndeterminate ? " is-indeterminate" : ""}`;
     if (!progress.isIndeterminate) {
       fill.style.width = `${progress.pct}%`;
     }
     bar.append(fill);
 
     const meta = document.createElement("div");
-    meta.className = "relay-transfer-meta";
+    meta.className = "filebox-transfer-meta";
     meta.textContent = progress.text;
 
     row.append(head, bar, meta);
 
     if (task.state === "failed" && task.error) {
       const errEl = document.createElement("div");
-      errEl.className = "relay-transfer-error";
+      errEl.className = "filebox-transfer-error";
       errEl.textContent = task.error;
       row.append(errEl);
     }
@@ -3397,83 +3531,109 @@ function renderRelayTransfers(tasks) {
   }
 }
 
-async function pollRelayTransfers() {
+async function pollFileBoxTransfers() {
   if (!invoke) return;
-  if (relayTransferInFlight) {
-    relayTransferQueued = true;
+  if (fileboxTransferInFlight) {
+    fileboxTransferQueued = true;
     return;
   }
-  stopRelayTransferPolling();
-  relayTransferInFlight = true;
-  const trackedBeforePoll = new Set(relayTrackedRunning);
-  const cancellingBeforePoll = new Set(relayCancellingTasks);
+  stopFileBoxTransferPolling();
+  fileboxTransferInFlight = true;
+  const trackedBeforePoll = new Set(fileboxTrackedRunning);
+  const cancellingBeforePoll = new Set(fileboxCancellingTasks);
+  const prevDownloadIds = [...fileboxActiveDownloadIds].sort().join(",");
   try {
-    const res = await api("relay-transfer-status");
+    const res = await api("filebox-transfer-status", {});
     const tasks = Array.isArray(res?.tasks) ? res.tasks : [];
     const seenIds = new Set();
     let hasRunning = false;
     const newlyFinished = [];
+    fileboxActiveDownloadIds.clear();
 
     for (const task of tasks) {
       if (!task?.task_id) continue;
       seenIds.add(task.task_id);
       if (task.state === "running") {
         hasRunning = true;
-        relayTrackedRunning.add(task.task_id);
+        fileboxTrackedRunning.add(task.task_id);
+        if (task.direction === "download" && task.id) {
+          fileboxActiveDownloadIds.add(task.id);
+        }
       } else {
-        relayCancellingTasks.delete(task.task_id);
-        if (relayTrackedRunning.has(task.task_id)) {
-          relayTrackedRunning.delete(task.task_id);
+        fileboxCancellingTasks.delete(task.task_id);
+        if (fileboxTrackedRunning.has(task.task_id)) {
+          fileboxTrackedRunning.delete(task.task_id);
           newlyFinished.push(task);
         }
       }
     }
 
     for (const id of trackedBeforePoll) {
-      if (!seenIds.has(id)) relayTrackedRunning.delete(id);
+      if (!seenIds.has(id)) fileboxTrackedRunning.delete(id);
     }
     for (const id of cancellingBeforePoll) {
-      if (!seenIds.has(id)) relayCancellingTasks.delete(id);
+      if (!seenIds.has(id)) fileboxCancellingTasks.delete(id);
     }
 
-    relayTransferFailures = 0;
-    renderRelayTransfers(tasks);
+    fileboxTransferFailures = 0;
+    renderFileBoxTransfers(tasks);
+
+    let needsListRefresh = false;
     for (const task of newlyFinished) {
-      handleRelayTransferFinished(task);
+      handleFileBoxTransferFinished(task);
+      if (task.state === "completed") needsListRefresh = true;
     }
 
-    if (hasRunning || relayTrackedRunning.size > 0) {
-      scheduleRelayTransferPolling(RELAY_TRANSFER_POLL_MS);
-    } else if (isCloudTransferViewVisible()) {
-      scheduleRelayTransferPolling(RELAY_TRANSFER_IDLE_POLL_MS);
+    const nextDownloadIds = [...fileboxActiveDownloadIds].sort().join(",");
+    if (needsListRefresh) {
+      await loadFileBoxList(true);
+    } else if (nextDownloadIds !== prevDownloadIds) {
+      renderFileBoxFiles();
+    }
+
+    if (hasRunning || fileboxTrackedRunning.size > 0) {
+      scheduleFileBoxTransferPolling(FILEBOX_TRANSFER_POLL_MS);
     } else {
-      stopRelayTransferPolling();
+      stopFileBoxTransferPolling();
     }
   } catch {
-    if (relayTrackedRunning.size > 0 && relayTransferFailures < RELAY_TRANSFER_MAX_FAILURES) {
-      relayTransferFailures += 1;
-      scheduleRelayTransferPolling(RELAY_TRANSFER_RETRY_MS);
+    if (fileboxTrackedRunning.size > 0 && fileboxTransferFailures < FILEBOX_TRANSFER_MAX_FAILURES) {
+      fileboxTransferFailures += 1;
+      scheduleFileBoxTransferPolling(FILEBOX_TRANSFER_RETRY_MS);
     } else {
-      if (relayTrackedRunning.size > 0) {
+      if (fileboxTrackedRunning.size > 0) {
         setNotice("无法获取传输进度，请稍后刷新重试", "error");
       }
-      relayTransferFailures = 0;
-      if (isCloudTransferViewVisible()) {
-        scheduleRelayTransferPolling(RELAY_TRANSFER_IDLE_POLL_MS);
-      } else {
-        stopRelayTransferPolling();
-      }
+      fileboxTransferFailures = 0;
+      stopFileBoxTransferPolling();
     }
   } finally {
-    relayTransferInFlight = false;
-    if (relayTransferQueued) {
-      relayTransferQueued = false;
-      pollRelayTransfers();
+    fileboxTransferInFlight = false;
+    if (fileboxTransferQueued) {
+      fileboxTransferQueued = false;
+      pollFileBoxTransfers();
     }
   }
 }
 
-// ================= LEXICON IMPORT =================
+$("#btn-filebox-goto-cloud")?.addEventListener("click", () => {
+  switchTab("cloud");
+  $("#koofr-endpoint")?.focus();
+});
+
+$("#btn-filebox-refresh")?.addEventListener("click", () => {
+  refreshFileBox({ silent: false });
+});
+
+$("#btn-filebox-add")?.addEventListener("click", e => {
+  pickAndUploadFileBoxFiles(e.currentTarget);
+});
+
+$("#filebox-dropzone")?.addEventListener("click", e => {
+  pickAndUploadFileBoxFiles(e.currentTarget);
+});
+
+// ================= LEXICON IMPORT & SMART DRAG-DROP =================
 async function importPaths(paths) {
   let total = 0;
   const log = $("#import-log");
@@ -3494,22 +3654,71 @@ async function importPaths(paths) {
 }
 
 const dropBtn = $("#import");
-dropBtn.onclick = () =>
-  run(
-    async () => {
-      const path = await invoke("choose_file", { lexicon: true });
-      if (path) await importPaths([path]);
-      else setNotice("");
-    },
-    { scope: "settings", controls: [dropBtn] }
-  );
+if (dropBtn) {
+  dropBtn.onclick = () =>
+    run(
+      async () => {
+        const path = await invoke("choose_file", { lexicon: true });
+        if (path) await importPaths([path]);
+        else setNotice("");
+      },
+      { scope: "settings", controls: [dropBtn] }
+    );
+}
 
-window.__TAURI__?.event.listen("tauri://drag-enter", () => dropBtn.classList.add("is-dragover"));
-window.__TAURI__?.event.listen("tauri://drag-leave", () => dropBtn.classList.remove("is-dragover"));
-window.__TAURI__?.event.listen("tauri://drag-drop", e => {
-  dropBtn.classList.remove("is-dragover");
-  if (e.payload?.paths?.length) run(() => importPaths(e.payload.paths), { scope: "settings", controls: [dropBtn] });
-});
+function getActiveTabId() {
+  const activeSection = all("main section").find(s => !s.hidden);
+  return activeSection?.id || "";
+}
+
+function isLexiconFilePath(path) {
+  return /\.(scel|dict\.yaml)$/i.test(String(path || "").trim());
+}
+
+function clearDragHighlights() {
+  $("#import")?.classList.remove("is-dragover");
+  $("#filebox-dropzone")?.classList.remove("is-dragover");
+}
+
+function handleGlobalDragEnter() {
+  clearDragHighlights();
+  const activeTab = getActiveTabId();
+  if (activeTab === "filebox") {
+    const zone = $("#filebox-dropzone");
+    if (zone && !zone.disabled) zone.classList.add("is-dragover");
+  } else if (activeTab === "library") {
+    $("#import")?.classList.add("is-dragover");
+  }
+}
+
+function handleGlobalDragLeave() {
+  clearDragHighlights();
+}
+
+function handleGlobalDragDrop(paths) {
+  clearDragHighlights();
+  const list = Array.isArray(paths) ? paths.filter(p => typeof p === "string" && p.trim()) : [];
+  if (!list.length) return;
+  const activeTab = getActiveTabId();
+  if (activeTab === "filebox") {
+    uploadFileBoxPaths(list);
+    return;
+  }
+  if (activeTab === "library") {
+    run(() => importPaths(list), { scope: "settings", controls: dropBtn ? [dropBtn] : [] });
+    return;
+  }
+  if (list.every(isLexiconFilePath)) {
+    setNotice("如需导入词库，请先切换到「词库与剪贴板」页面拖入", "idle");
+    return;
+  }
+  switchTab("filebox");
+  setNotice("已切换至文件盒，拖入此处即可上传文件", "idle");
+}
+
+window.__TAURI__?.event.listen("tauri://drag-enter", () => handleGlobalDragEnter());
+window.__TAURI__?.event.listen("tauri://drag-leave", () => handleGlobalDragLeave());
+window.__TAURI__?.event.listen("tauri://drag-drop", e => handleGlobalDragDrop(e.payload?.paths));
 
 // ================= VOICE & AI WORKBENCH =================
 const WORKBENCH_AI_OWNER = "desktop_workbench";
@@ -6739,7 +6948,7 @@ if (invoke) {
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
       pollEngineHealth(false);
-      if (isCloudTransferViewVisible() || relayTrackedRunning.size > 0) pollRelayTransfers();
+      if (fileboxTrackedRunning.size > 0) pollFileBoxTransfers();
     }
   });
   window.addEventListener("focus", () => pollEngineHealth(false));
@@ -6749,8 +6958,7 @@ if (invoke) {
       pollEngineHealth(true).then(() => {
         evaluateSandbox({ input: $("#sandbox-input")?.value || "yongRustchongxie" });
         if (!engineConnected) return;
-        loadRelayLocalDevice();
-        pollRelayTransfers();
+        pollFileBoxTransfers();
         api("personalization-stats")
           .then(stats => {
             renderHabitStats(stats);

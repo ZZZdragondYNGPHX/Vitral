@@ -37,7 +37,7 @@ chacha20poly1305.workspace = true
 getrandom.workspace = true
 zstd.workspace = true
 tiny_http.workspace = true
-socket2.workspace = true
+dirs = "7"
 mdns-sd.workspace = true
 chrono = { workspace = true, features = ["clock", "std"] }
 

@@ -251,10 +251,8 @@ def test_f14_tauri_clipboard_n_slider_and_3tier_monitor(
         r"\bring\b|\bcapacity\b|\bslider\b|clipboard_ring_capacity|clipboard_capacity",
         combined_lower,
     ), "Expected N-ring clipboard capacity/slider indicators in Tauri sources"
-    assert re.search(
-        r"\btier\b|\blexicon\b|\brelay\b|3-tier|three-tier",
-        combined_lower,
-    ), "Expected 3-tier storage monitor indicators (tier/lexicon/relay) in Tauri sources"
+    for category in ("lexicon", "clipboard", "filebox"):
+        assert re.search(rf"\b{category}\s*:", ui_text), f"Missing storage category {category}"
 
 
 @pytest.mark.requires_linux

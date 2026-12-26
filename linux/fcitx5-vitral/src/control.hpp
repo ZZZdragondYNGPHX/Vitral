@@ -56,21 +56,18 @@ private:
       const bool fullSync = command == "poll-services" || command == "sync-now" ||
                             command == "clipboard-poll";
       const bool asyncNetworkOrHeavy =
-          command == "storage" || command == "cloud-check" || command == "relay-send" ||
-          command == "relay-poll-inbox" || command == "relay-cleanup-orphans" ||
-          command == "relay-sync-devices" || command == "relay-poll-auto" ||
-          command == "relay-poll-staged" || command == "relay-discard-staged" ||
-          command == "relay-discover" || command == "restore-from-koofr" ||
+          command == "storage" || command == "cloud-check" ||
+          command == "filebox-refresh" || command == "filebox-delete" ||
+          command == "restore-from-koofr" ||
           command == "models-download" || command == "models-refresh-catalog" ||
           command == "ai-inline" || command == "profile-distill" ||
           command == "voice-preview" || command == "voice-stop" ||
           command == "import-lexicon" || command == "clipboard-ocr-image";
       if (fullSync || asyncNetworkOrHeavy || waitEvent || fastClipboard ||
-          command == "sync-event-seq" || command == "relay-list-staged" ||
-          command == "relay-devices-mru" || command == "relay-send-start" ||
-          command == "relay-local-device" || command == "relay-remove-device" ||
-          command == "relay-poll-start" || command == "relay-transfer-status" ||
-          command == "relay-transfer-cancel" ||
+          command == "sync-event-seq" || command == "filebox-list" ||
+          command == "filebox-upload-start" || command == "filebox-download-start" ||
+          command == "filebox-transfer-status" || command == "filebox-transfer-cancel" ||
+          command == "filebox-record-local" ||
           command == "clipboard-entities" || command == "clipboard-poll-current" || command == "clipboard-push" ||
           command == "clipboard-push-image" || command == "clipboard-delete" ||
           command == "clipboard-edit" || command == "clipboard-set-group" ||

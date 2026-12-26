@@ -58,7 +58,7 @@ pub(super) fn choose_save_image_path(default_name: &str) -> Option<String> {
     String::from_utf16(&file[..file.iter().position(|&c| c == 0)?]).ok()
 }
 
-pub(super) fn choose_save_file_path(default_name: &str) -> Option<String> {
+pub(super) fn choose_save_file_path(default_name: &str) -> Result<Option<String>, String> {
     let filter: Vec<u16> = "所有文件\0*.*\0\0".encode_utf16().collect();
     let mut file = vec![0u16; 32768];
     let initial: Vec<u16> = default_name.encode_utf16().collect();
@@ -73,10 +73,84 @@ pub(super) fn choose_save_file_path(default_name: &str) -> Option<String> {
         ..Default::default()
     };
     if unsafe { GetSaveFileNameW(&mut dialog) } == 0 {
-        return None;
+        dialog_result()?;
+        return Ok(None);
     }
-    String::from_utf16(&file[..file.iter().position(|&c| c == 0)?]).ok()
+    String::from_utf16(file.split(|&c| c == 0).next().unwrap())
+        .map(Some)
+        .map_err(|e| e.to_string())
 }
+
+fn dialog_result() -> Result<(), String> {
+    let code = unsafe { CommDlgExtendedError() };
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("文件对话框错误 {code}"))
+    }
+}
+
+pub(super) fn pick_files() -> Result<Vec<String>, String> {
+    let mut buffer = vec![0u16; 65536];
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as _,
+        lpstrFile: buffer.as_mut_ptr(),
+        nMaxFile: buffer.len() as _,
+        Flags: OFN_FILEMUSTEXIST
+            | OFN_NOCHANGEDIR
+            | OFN_PATHMUSTEXIST
+            | OFN_ALLOWMULTISELECT
+            | OFN_EXPLORER,
+        ..Default::default()
+    };
+    if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+        dialog_result()?;
+        return Ok(Vec::new());
+    }
+    let mut paths = buffer
+        .split(|&c| c == 0)
+        .take_while(|part| !part.is_empty())
+        .map(|part| String::from_utf16(part).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    if paths.len() > 1 {
+        let parent = PathBuf::from(paths.remove(0));
+        for name in &mut paths {
+            *name = parent.join(&*name).display().to_string();
+        }
+    }
+    Ok(paths)
+}
+
+pub(super) fn open_path(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let status = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            windows_sys::w!("open"),
+            name.as_ptr(),
+            null_mut(),
+            null_mut(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if status <= 32 {
+        Err(format!("打开文件失败 {status}"))
+    } else {
+        Ok(())
+    }
+}
+
+pub(super) fn reveal_file(path: &Path) -> Result<(), String> {
+    std::process::Command::new("explorer.exe")
+        .arg("/select,")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 fn mci(command: &str) -> Result<(), String> {
     let cmd: Vec<u16> = command.encode_utf16().chain(Some(0)).collect();
     let rc = unsafe { mciSendStringW(cmd.as_ptr(), null_mut(), 0, null_mut()) };

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Centralized physical egress gate checked before any WAN/AI/WebDAV/relay network action.
+/// Centralized physical egress gate checked before any WAN/AI/WebDAV network action.
 #[derive(Debug, Clone)]
 pub struct OfflineGuard {
     state: Arc<EgressState>,

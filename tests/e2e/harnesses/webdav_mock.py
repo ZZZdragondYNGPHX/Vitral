@@ -28,7 +28,7 @@ DEFAULT_SEEDED_COLLECTIONS = (
     "/dav/Koofr/Vitral/lexicon/imports",
     "/dav/Koofr/Vitral/profile",
     "/dav/Koofr/Vitral/clipboard",
-    "/dav/Koofr/Vitral/relay",
+    "/dav/Koofr/Vitral/filebox",
 )
 
 DAV_ALLOWED_METHODS = (
@@ -330,7 +330,7 @@ class WebDAVMockServer:
                 for part in parts:
                     cur = f"{cur}/{part}"
                     paths_to_seed.append(cur)
-                for sub in ("lexicon", "lexicon/crdt", "lexicon/imports", "profile", "clipboard", "relay"):
+                for sub in ("lexicon", "lexicon/crdt", "lexicon/imports", "profile", "clipboard", "filebox"):
                     paths_to_seed.append(f"{self.root_path}/{sub}")
 
             for p in paths_to_seed:
@@ -465,6 +465,13 @@ class WebDAVMockServer:
         with self._lock:
             node = self._nodes.get(target)
             return node is not None and not node.is_dir
+
+    def wait_for_file(self, rel_path: str, *, present: bool = True, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout
+        while self.file_exists(rel_path) != present:
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"Timed out waiting for {rel_path} (present={present}), files={self.list_files()}")
+            time.sleep(0.025)
 
     def read_file_bytes(self, rel_path: str) -> bytes:
         target = self._resolve_control_path(rel_path)

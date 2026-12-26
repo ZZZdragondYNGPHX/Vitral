@@ -1,3 +1,4 @@
+mod filebox;
 #[cfg(target_os = "linux")]
 mod session;
 use std::env;
@@ -8,6 +9,7 @@ use vitral_tokens::{validate_generated_parity, TOKENS};
 const VITRAL_ABI_VERSION: u32 = 1;
 
 fn print_usage() {
+    eprintln!("{}", filebox::USAGE);
     eprintln!("Usage: vitral <health|tokens-verify|abi-version> or vitral compile-corpus ASSETS_DIR [OUTPUT] or vitral --state-dir DIR COMMAND");
 }
 
@@ -19,6 +21,7 @@ fn main() -> ExitCode {
     };
 
     match cmd {
+        "send" | "filebox" => filebox::run(&args),
         #[cfg(target_os = "linux")]
         "--state-dir" | "--session-worker" => match session::run(&args) {
             Ok(()) => ExitCode::SUCCESS,

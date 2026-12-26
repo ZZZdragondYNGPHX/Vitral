@@ -1,6 +1,8 @@
 package dev.vitral.ime
 
 import dev.vitral.ime.core.json
+import dev.vitral.ime.filebox.*
+import dev.vitral.ime.ui.*
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -80,13 +82,11 @@ class DualBarStateTest {
         val state = DualBarState()
         state.updateFromInputAction(action, sensitive = false, clipboardPaused = false)
 
-        // Top Utility Bar gets Quick Paste capsule from utility_items
         val capsule = requireNotNull(state.quickPaste)
         assertEquals("clip-42", capsule.id)
         assertEquals("验证码 884210", capsule.text)
         assertTrue(capsule.dismissible)
 
-        // Bottom Typing Candidate Bar strictly excludes quick_paste_id and function_action
         assertEquals(3, state.typingCandidates.size)
         assertEquals("食髓入味", state.typingCandidates[0].text)
         assertFalse(state.typingCandidates[0].isIdiomSuggestion)
@@ -118,7 +118,6 @@ class DualBarStateTest {
         state.updateFromInputAction(typingAction, sensitive = false, clipboardPaused = false)
         val before = state.typingCandidates.map { it.index to it.text }
 
-        // Remote LAN clipboard arrives while typing
         val pasteState =
             json(
                 "candidate_visible" to true,
@@ -127,21 +126,26 @@ class DualBarStateTest {
         assertTrue(state.updateQuickPasteState(pasteState, sensitive = false, clipboardPaused = false))
         assertNotNull(state.quickPaste)
 
-        // New staged file arrives via background auto-inbox
-        val stagedResponse =
-            json(
-                "files" to
-                    JSONArray()
-                        .put(json("transfer_id" to "tx-1", "file_name" to "report.pdf", "size_bytes" to 2048L, "source" to "lan"))
+        val newFile =
+            FileBoxItem(
+                id = "a1b2c3d4",
+                fileName = "report.pdf",
+                sizeBytes = 2048L,
+                sha256 = "0".repeat(64),
+                senderDeviceId = "pc-1",
+                senderDeviceName = "Workstation",
+                createdAtMs = 1_700_000_000_000L,
+                isOwn = false,
+                localPath = null,
+                localUri = null,
             )
-        assertTrue(state.updateStagedFiles(parseStagedInboxFiles(stagedResponse)))
-        assertTrue(state.hasVisibleStagedBanner())
+        assertTrue(state.updateFileBoxNotice(listOf(newFile)))
+        assertTrue(state.hasVisibleFileBoxNotice())
 
-        // Dismiss both utility capsules
         state.clearQuickPaste()
-        state.dismissStagedBanner()
+        state.dismissFileBoxNotice()
         assertNull(state.quickPaste)
-        assertFalse(state.hasVisibleStagedBanner())
+        assertFalse(state.hasVisibleFileBoxNotice())
 
         // Core invariant: bottom typing candidates and indices are completely untouched
         assertEquals(before, state.typingCandidates.map { it.index to it.text })
@@ -158,7 +162,6 @@ class DualBarStateTest {
         state.updateQuickPasteState(pasteState, sensitive = false, clipboardPaused = false)
         assertNotNull(state.quickPaste)
 
-        // Idle Backspace without undo anchor deletes editor text and does NOT dismiss quick paste
         assertEquals(
             IdleBackspaceAction.DELETE_EDITOR_TEXT,
             resolveIdleBackspaceAction(undoCommitEnabled = false, hasUndoCommitAnchor = false, isRepeatDelete = false),
@@ -171,7 +174,6 @@ class DualBarStateTest {
             IdleBackspaceAction.DELETE_EDITOR_TEXT,
             resolveIdleBackspaceAction(undoCommitEnabled = true, hasUndoCommitAnchor = true, isRepeatDelete = true),
         )
-        // Quick paste remains intact until explicitly dismissed via its dedicated `×` button
         assertEquals("qp-9", state.quickPaste?.id)
 
         state.clearQuickPaste()
@@ -179,92 +181,7 @@ class DualBarStateTest {
     }
 
     @Test
-    fun relayTransferStatusMappingAndErrorGuard() {
-        val lanReceived =
-            formatRelaySendFeedback(
-                Result.success(json("transfer_status" to "received", "transport" to "lan"))
-            )
-        assertTrue(lanReceived.success)
-        assertEquals("对方已接收（局域网直连）", lanReceived.message)
-
-        val cloudDelivered =
-            formatRelaySendFeedback(
-                Result.success(json("transfer_status" to "delivered", "transport" to "webdav"))
-            )
-        assertTrue(cloudDelivered.success)
-        assertEquals("已投递云端，对方上线将自动接收", cloudDelivered.message)
-
-        val failedWithReason =
-            formatRelaySendFeedback(
-                Result.success(json("transfer_status" to "failed", "error" to "校验失败"))
-            )
-        assertFalse(failedWithReason.success)
-        assertEquals("发送失败：校验失败", failedWithReason.message)
-        assertFalse(failedWithReason.message.contains("文件已发送"))
-
-        val missingStatus = formatRelaySendFeedback(Result.success(JSONObject()))
-        assertFalse(missingStatus.success)
-        assertFalse(missingStatus.message.contains("文件已发送"))
-
-        val thrownError = formatRelaySendFeedback(Result.failure(IllegalStateException("网络超时")))
-        assertFalse(thrownError.success)
-        assertEquals("发送失败：网络超时", thrownError.message)
-        assertFalse(thrownError.message.contains("文件已发送"))
-    }
-
-    @Test
-    fun relayDeviceChannelLabelsAndFastPollCadence() {
-        val lanDevice = json("device_id" to "d1", "tier" to "lan", "lan_online" to true, "wan_online" to true)
-        assertEquals("同网直连可用", formatRelayDeviceChannel(lanDevice).label)
-        assertTrue(formatRelayDeviceChannel(lanDevice).lanAvailable)
-
-        val wanDevice = json("device_id" to "d2", "tier" to "wan", "lan_online" to false, "wan_online" to true)
-        assertEquals("云端可投递", formatRelayDeviceChannel(wanDevice).label)
-        assertFalse(formatRelayDeviceChannel(wanDevice).lanAvailable)
-        assertTrue(formatRelayDeviceChannel(wanDevice).wanDeliverable)
-
-        val offlineDevice = json("device_id" to "d3", "tier" to "offline", "lan_online" to false, "wan_online" to false)
-        assertEquals("离线 · 云端可投递", formatRelayDeviceChannel(offlineDevice, cloudConfigured = true).label)
-        assertEquals("离线", formatRelayDeviceChannel(offlineDevice, cloudConfigured = false).label)
-        assertFalse(formatRelayDeviceChannel(offlineDevice, cloudConfigured = false).wanDeliverable)
-
-        // Stale tier=lan + localsend_url must NEVER show LAN available when lan_online == false
-        val staleLanDevice =
-            json(
-                "device_id" to "d4",
-                "tier" to "lan",
-                "lan_online" to false,
-                "wan_online" to false,
-                "localsend_url" to "https://192.168.1.9:53317",
-            )
-        val staleNoCloud = formatRelayDeviceChannel(staleLanDevice, cloudConfigured = false)
-        assertEquals("离线", staleNoCloud.label)
-        assertFalse(staleNoCloud.lanAvailable)
-        assertFalse(staleNoCloud.wanDeliverable)
-
-        val staleWithCloud = formatRelayDeviceChannel(staleLanDevice, cloudConfigured = true)
-        assertEquals("离线 · 云端可投递", staleWithCloud.label)
-        assertFalse(staleWithCloud.lanAvailable)
-
-        val staleLanWanOnline =
-            json(
-                "device_id" to "d5",
-                "tier" to "lan",
-                "lan_online" to false,
-                "wan_online" to true,
-                "localsend_url" to "https://192.168.1.9:53317",
-            )
-        val wanOnlyCloud = formatRelayDeviceChannel(staleLanWanOnline, cloudConfigured = true)
-        assertEquals("云端可投递", wanOnlyCloud.label)
-        assertFalse(wanOnlyCloud.lanAvailable)
-        assertTrue(wanOnlyCloud.wanDeliverable)
-
-        val wanOnlyNoCloud = formatRelayDeviceChannel(staleLanWanOnline, cloudConfigured = false)
-        assertEquals("离线", wanOnlyNoCloud.label)
-        assertFalse(wanOnlyNoCloud.lanAvailable)
-        assertFalse(wanOnlyNoCloud.wanDeliverable)
-
-        // Fast poll cadence: 400ms active, 3s inactive, 5s screen-off / power-save / paused, 15s pure_offline
+    fun fastPollCadenceAndSlowPollContract() {
         assertEquals(
             400L,
             computeFastPollIntervalMs(active = true, screenInteractive = true, powerSave = false, clipboardPaused = false),
@@ -295,16 +212,11 @@ class DualBarStateTest {
                 pureOffline = true,
             ),
         )
-    }
 
-    @Test
-    fun slowPollNeverAppliesStaleSnapshotDirectlyContract() {
-        // On slow-lane success (online & unpaused), refresh via serialized fast lane instead of direct apply
         assertEquals(
             SlowPollClipboardAction.REFRESH_VIA_FAST_LANE,
             resolveSlowPollClipboardAction(succeeded = true, pureOffline = false, clipboardPaused = false),
         )
-        // Failure, pure_offline, or paused must ignore clipboard refresh
         assertEquals(
             SlowPollClipboardAction.IGNORE,
             resolveSlowPollClipboardAction(succeeded = false, pureOffline = false, clipboardPaused = false),
@@ -320,244 +232,196 @@ class DualBarStateTest {
     }
 
     @Test
-    fun parseRelayTransferTasksAndFormatProgress() {
-        val twoGb = 2L * 1024L * 1024L * 1024L
-        val mb128 = 128L * 1024L * 1024L
-        val payload =
+    fun fileBoxArrivalsDedupAndTerminalOutcomeAndOrphanCacheAndDeleteNotice() {
+        val remoteA =
+            FileBoxItem(
+                id = "id_a",
+                fileName = "a.pdf",
+                sizeBytes = 100L,
+                sha256 = "a".repeat(64),
+                senderDeviceId = "pc",
+                senderDeviceName = "PC",
+                createdAtMs = 1000L,
+                isOwn = false,
+                localPath = null,
+                localUri = null,
+            )
+        val ownItem = remoteA.copy(id = "id_own", fileName = "mine.jpg", isOwn = true, senderDeviceId = "phone")
+        val remoteB = remoteA.copy(id = "id_b", fileName = "b.zip", isOwn = false)
+
+        // Core `arrivals_only` already applies first-sync baseline; Android only deduplicates notified IDs & skips own items
+        val (fresh1, ids1) = filterUnnotifiedArrivals(emptySet(), listOf(remoteA, ownItem))
+        assertEquals(listOf("id_a"), fresh1.map { it.id })
+        assertTrue("id_a" in ids1)
+        assertFalse("id_own" in ids1)
+
+        val (fresh2, ids2) = filterUnnotifiedArrivals(ids1, listOf(remoteA, remoteB))
+        assertEquals(listOf("id_b"), fresh2.map { it.id })
+        assertTrue(ids2.containsAll(setOf("id_a", "id_b")))
+
+        val (fresh3, _) = filterUnnotifiedArrivals(ids2, listOf(remoteA, remoteB))
+        assertTrue(fresh3.isEmpty())
+
+        // H2: missing/evicted task MUST NEVER be treated as "completed"
+        assertEquals("missing", resolveTerminalTransferOutcome(null))
+        val completedTask =
+            FileBoxTransferTask(
+                taskId = "t1",
+                id = "f1",
+                direction = "upload",
+                state = "completed",
+                fileName = "ok.bin",
+                bytesDone = 10L,
+                bytesTotal = 10L,
+                errorCode = null,
+                error = null,
+                localPath = null,
+                localUri = null,
+            )
+        assertEquals("completed", resolveTerminalTransferOutcome(completedTask))
+        assertEquals("failed", resolveTerminalTransferOutcome(completedTask.copy(state = "failed")))
+        assertEquals("cancelled", resolveTerminalTransferOutcome(completedTask.copy(state = "cancelled")))
+
+        // H3: cold-start orphan cache dir filter (only > 1h & not active)
+        val now = 10_000_000L
+        assertTrue(isOrphanUploadCacheDir("filebox-up-123", now - ORPHAN_UPLOAD_CACHE_MAX_AGE_MS, now, emptySet()))
+        assertFalse(isOrphanUploadCacheDir("filebox-up-123", now - ORPHAN_UPLOAD_CACHE_MAX_AGE_MS, now, setOf("filebox-up-123")))
+        assertFalse(isOrphanUploadCacheDir("filebox-up-123", now - 60_000L, now, emptySet()))
+        assertFalse(isOrphanUploadCacheDir("other-dir", 0L, now, emptySet()))
+
+        // Low-risk polish: WebDAV configured requires endpoint/webdav_url only (no username required)
+        assertTrue(isWebDavConfigured(json("koofr_endpoint" to "https://dav.example.com")))
+        assertTrue(isWebDavConfigured(json("webdav_url" to "http://127.0.0.1:8080/dav")))
+        assertFalse(isWebDavConfigured(json("koofr_endpoint" to "   ")))
+
+        // Low-risk polish: delete notice reflects `deleted` and `cleanup_pending` accurately
+        assertTrue(formatFileBoxDeleteNotice("a.bin", deleted = false, cleanupPending = false, hasLocalCopy = false).contains("未找到"))
+        assertTrue(formatFileBoxDeleteNotice("a.bin", deleted = true, cleanupPending = true, hasLocalCopy = false).contains("后台"))
+        assertTrue(formatFileBoxDeleteNotice("a.bin", deleted = true, cleanupPending = true, hasLocalCopy = true).contains("本机文件保留"))
+        assertTrue(formatFileBoxDeleteNotice("a.bin", deleted = true, cleanupPending = false, hasLocalCopy = true).contains("本机文件保留"))
+    }
+
+    @Test
+    fun parseFileBoxListRefreshAndTasksAndCleanupGuard() {
+        val listPayload =
+            json(
+                "files" to
+                    JSONArray()
+                        .put(
+                            json(
+                                "id" to "0123456789abcdef0123456789abcdef",
+                                "file_name" to "../../secret/demo.pdf",
+                                "size_bytes" to 1536L,
+                                "sha256" to "b".repeat(64),
+                                "sender_device_id" to "dev-linux",
+                                "sender_device_name" to "Arch Laptop",
+                                "created_at_ms" to 1_700_000_000_000L,
+                                "is_own" to false,
+                                "local_path" to JSONObject.NULL,
+                                "local_uri" to "content://media/external/downloads/42",
+                            )
+                        )
+                        .put(json("id" to "", "file_name" to "invalid")),
+                "added_ids" to JSONArray().put("0123456789abcdef0123456789abcdef"),
+                "removed_ids" to JSONArray(),
+                "failed_count" to 1,
+            )
+
+        val refresh = parseFileBoxRefresh(listPayload)
+        assertEquals(1, refresh.files.size)
+        assertEquals("demo.pdf", refresh.files[0].fileName)
+        assertEquals("content://media/external/downloads/42", refresh.files[0].localUri)
+        assertNull(refresh.files[0].localPath)
+        assertTrue(refresh.files[0].hasLocalCopy)
+        assertEquals(listOf("0123456789abcdef0123456789abcdef"), refresh.addedIds)
+        assertEquals(1, refresh.failedCount)
+        assertEquals("1.5 KB", formatBytes(refresh.files[0].sizeBytes))
+        assertEquals("8.0 GB", formatBytes(MAX_FILEBOX_FILE_BYTES))
+
+        val tasksPayload =
             json(
                 "tasks" to
                     JSONArray()
                         .put(
                             json(
-                                "task_id" to "tr_upload_1",
+                                "task_id" to "t_run",
+                                "id" to "f1",
                                 "direction" to "upload",
-                                "device_id" to "dev-pc",
-                                "file_name" to "archive.tar.zst",
-                                "transport" to "webdav",
                                 "state" to "running",
-                                "bytes_done" to mb128,
-                                "bytes_total" to twoGb,
-                                "chunks_done" to 16,
-                                "chunks_total" to 256,
-                                "transfer_status" to null,
-                                "received_count" to 0,
-                                "error" to null,
+                                "file_name" to "big.bin",
+                                "bytes_done" to 256L,
+                                "bytes_total" to 1024L,
+                                "error_code" to JSONObject.NULL,
+                                "error" to JSONObject.NULL,
+                                "local_path" to JSONObject.NULL,
+                                "local_uri" to JSONObject.NULL,
                             )
                         )
                         .put(
                             json(
-                                "task_id" to "tr_download_1",
+                                "task_id" to "t_fail",
+                                "id" to "f2",
                                 "direction" to "download",
-                                "device_id" to "dev-pc",
-                                "file_name" to "video.mp4",
-                                "transport" to "lan",
-                                "state" to "completed",
-                                "bytes_done" to 512L * 1024L,
-                                "bytes_total" to 512L * 1024L,
-                                "chunks_done" to 0,
-                                "chunks_total" to 0,
-                                "transfer_status" to "received",
-                                "received_count" to 2,
-                                "error" to null,
+                                "state" to "failed",
+                                "file_name" to "bad.bin",
+                                "bytes_done" to 0L,
+                                "bytes_total" to 512L,
+                                "error_code" to "integrity",
+                                "error" to "SHA-256 校验失败",
+                                "local_path" to JSONObject.NULL,
+                                "local_uri" to JSONObject.NULL,
                             )
                         )
                         .put(
                             json(
-                                "task_id" to "",
+                                "task_id" to "t_done",
+                                "id" to "f3",
                                 "direction" to "upload",
-                                "state" to "running",
+                                "state" to "completed",
+                                "file_name" to "ok.txt",
+                                "bytes_done" to 10L,
+                                "bytes_total" to 10L,
                             )
                         ),
             )
+        val tasks = parseFileBoxTransferTasks(tasksPayload)
+        assertEquals(3, tasks.size)
+        assertEquals(0.25f, requireNotNull(tasks[0].progressFraction), 0.0001f)
+        assertEquals("integrity", tasks[1].errorCode)
 
-        val tasks = parseRelayTransferTasks(payload)
-        assertEquals(2, tasks.size)
+        val visible = selectVisibleFileBoxTasks(tasks)
+        assertEquals(listOf("t_run", "t_fail"), visible.map { it.taskId })
 
-        val upload = tasks[0]
-        assertEquals("tr_upload_1", upload.taskId)
-        assertTrue(upload.isUpload)
-        assertTrue(upload.isRunning)
-        assertNull(upload.transferStatus)
-        assertNull(upload.error)
-        assertEquals("发送", formatRelayTransferDirection(upload))
-        assertEquals("archive.tar.zst", formatRelayTransferTitle(upload))
-        assertEquals("WebDAV 云端", formatRelayTransferTransport(upload.transport))
-        assertEquals("传输中", formatRelayTransferState(upload.state))
-        assertEquals("128.0 MB / 2.0 GB · 分片 16/256", formatRelayTransferProgress(upload))
-        assertEquals(128f / 2048f, requireNotNull(upload.progressFraction), 0.0001f)
-        assertNull(formatRelayTransferTerminalToast(upload))
-
-        val download = tasks[1]
-        assertEquals("tr_download_1", download.taskId)
-        assertTrue(download.isDownload)
-        assertFalse(download.isRunning)
-        assertEquals("接收", formatRelayTransferDirection(download))
-        assertEquals("video.mp4", formatRelayTransferTitle(download))
-        assertEquals("局域网直连", formatRelayTransferTransport(download.transport))
-        assertEquals("已完成", formatRelayTransferState(download.state))
-        assertEquals("512.0 KB / 512.0 KB", formatRelayTransferProgress(download))
-        assertEquals(1f, requireNotNull(download.progressFraction), 0.0001f)
-        assertEquals("新接收 2 个文件", formatRelayTransferTerminalToast(download))
-
-        // Empty/unknown transport & state labels
-        assertEquals("准备传输", formatRelayTransferTransport(""))
-        assertEquals("已取消", formatRelayTransferState("cancelled"))
-        assertEquals("失败", formatRelayTransferState("failed"))
-        assertEquals("0 B", formatBytes(0L))
-        assertEquals("512 B", formatBytes(512L))
-        assertEquals("1.5 KB", formatBytes(1536L))
-        assertEquals("8.0 GB", formatBytes(MAX_RELAY_FILE_BYTES))
+        val readyCleanup = findCleanupReadyFileBoxUploadIds(tasks, setOf("t_run", "t_done", "t_evicted"))
+        assertFalse("t_run" in readyCleanup)
+        assertEquals(setOf("t_done", "t_evicted"), readyCleanup)
     }
 
     @Test
-    fun relayTransferTerminalToastsAndVisibilityFiltering() {
-        val uploadLanDone =
-            RelayTransferTask(
-                taskId = "tr_u_lan",
-                direction = "upload",
-                deviceId = "d1",
-                fileName = "a.bin",
-                transport = "lan",
-                state = "completed",
-                bytesDone = 100L,
-                bytesTotal = 100L,
-                chunksDone = 1,
-                chunksTotal = 1,
-                transferStatus = "received",
-                receivedCount = 0,
-                error = null,
-            )
-        assertEquals("对方已接收（局域网直连）", formatRelayTransferTerminalToast(uploadLanDone))
-
-        val uploadCloudDone = uploadLanDone.copy(taskId = "tr_u_dav", transport = "webdav", transferStatus = "delivered")
+    fun semanticRouteStackMappingCoversAllEntryPoints() {
+        assertEquals(listOf(AppRoute.FileBox), resolveAppRouteStack(null))
+        assertEquals(listOf(AppRoute.FileBox), resolveAppRouteStack(""))
+        assertEquals(listOf(AppRoute.FileBox), resolveAppRouteStack(ROUTE_FILEBOX))
+        assertEquals(listOf(AppRoute.Clipboard), resolveAppRouteStack(ROUTE_CLIPBOARD))
+        assertEquals(listOf(AppRoute.SettingsMenu), resolveAppRouteStack(ROUTE_SETTINGS))
         assertEquals(
-            "已投递至云端收件箱，对方上线后自动接收",
-            formatRelayTransferTerminalToast(uploadCloudDone),
-        )
-
-        val failed = uploadLanDone.copy(taskId = "tr_fail", state = "failed", error = "连接重置")
-        assertEquals("传输失败：连接重置", formatRelayTransferTerminalToast(failed))
-
-        val cancelled = uploadLanDone.copy(taskId = "tr_cancel", state = "cancelled")
-        assertEquals("已取消传输", formatRelayTransferTerminalToast(cancelled))
-
-        val emptyDownload =
-            RelayTransferTask(
-                taskId = "tr_dl_empty",
-                direction = "download",
-                deviceId = "",
-                fileName = "",
-                transport = "",
-                state = "completed",
-                bytesDone = 0L,
-                bytesTotal = 0L,
-                chunksDone = 0,
-                chunksTotal = 0,
-                transferStatus = null,
-                receivedCount = 0,
-                error = null,
-            )
-        val namedEmptyDownload = emptyDownload.copy(taskId = "tr_dl_empty_named", fileName = "检查新收件")
-        assertEquals("暂无新收件", formatRelayTransferTerminalToast(emptyDownload, showEmptyDownloadNotice = true))
-        assertEquals("暂无新收件", formatRelayTransferTerminalToast(namedEmptyDownload, showEmptyDownloadNotice = true))
-        assertNull(formatRelayTransferTerminalToast(emptyDownload, showEmptyDownloadNotice = false))
-
-        val completedDownloadWithFile =
-            emptyDownload.copy(
-                taskId = "tr_dl_file",
-                fileName = "photo.jpg",
-                bytesDone = 4096L,
-                bytesTotal = 4096L,
-                receivedCount = 1,
-            )
-        val runningDownload = emptyDownload.copy(taskId = "tr_dl_run", state = "running")
-        val failedDownload = emptyDownload.copy(taskId = "tr_dl_fail", state = "failed", error = "超时")
-        val cancelledDownload = emptyDownload.copy(taskId = "tr_dl_cancel", state = "cancelled")
-        assertEquals("检查收件箱", formatRelayTransferTitle(runningDownload))
-        assertNull(runningDownload.progressFraction)
-
-        val visible =
-            selectVisibleRelayTransferTasks(
-                listOf(
-                    uploadLanDone,
-                    emptyDownload,
-                    namedEmptyDownload,
-                    completedDownloadWithFile,
-                    runningDownload,
-                    failedDownload,
-                    cancelledDownload,
-                )
-            )
-        // Running tasks come first; empty completed inbox checks (blank or named) are excluded;
-        // completed downloads with files, failed, cancelled, and upload tasks are preserved.
-        assertEquals(
-            listOf("tr_dl_run", "tr_u_lan", "tr_dl_file", "tr_dl_fail", "tr_dl_cancel"),
-            visible.map { it.taskId },
-        )
-    }
-
-    @Test
-    fun relayPlatformAndDeviceIdentityFormatting() {
-        assertEquals("Linux", formatRelayPlatformLabel("linux"))
-        assertEquals("Linux", formatRelayPlatformLabel("  LINUX "))
-        assertEquals("Android", formatRelayPlatformLabel("Android"))
-        assertEquals("Windows", formatRelayPlatformLabel("WINDOWS"))
-        assertEquals("macOS", formatRelayPlatformLabel("macOS"))
-        assertEquals("手机", formatRelayPlatformLabel("mobile"))
-        assertEquals("手机", formatRelayPlatformLabel("Phone"))
-        assertEquals("桌面", formatRelayPlatformLabel("desktop"))
-        assertEquals("设备", formatRelayPlatformLabel(""))
-        assertEquals("设备", formatRelayPlatformLabel("unknown-os"))
-
-        assertEquals("12345678", formatRelayShortDeviceId("  123456789abcdef  "))
-        assertEquals("abcd1234", formatRelayShortDeviceId("abcd1234"))
-        assertEquals("dev-1", formatRelayShortDeviceId(" dev-1 "))
-        assertEquals("", formatRelayShortDeviceId("   "))
-
-        assertEquals(
-            "本机：Pixel 9 · Android · ID 9f8e7d6c",
-            formatLocalRelayDeviceSummary("Pixel 9", "android", "9f8e7d6c5b4a3210"),
+            listOf(AppRoute.SettingsMenu, AppRoute.ModelCenter("multimodal", "handwriting")),
+            resolveAppRouteStack(ROUTE_SETTINGS_MODELS, "multimodal", "handwriting"),
         )
         assertEquals(
-            "本机：9f8e7d6c · Linux · ID 9f8e7d6c",
-            formatLocalRelayDeviceSummary("   ", "linux", "9f8e7d6c5b4a3210"),
+            listOf(AppRoute.SettingsMenu, AppRoute.Continuum),
+            resolveAppRouteStack(ROUTE_SETTINGS_CONTINUUM),
         )
         assertEquals(
-            "本机：Workstation · 设备 · ID dev-42",
-            formatLocalRelayDeviceSummary(" Workstation ", "", "dev-42"),
+            listOf(AppRoute.SettingsMenu, AppRoute.SyncNetwork),
+            resolveAppRouteStack(ROUTE_SETTINGS_SYNC),
         )
-    }
-
-    @Test
-    fun cleanupReadyUploadTaskIdsNeverDeletesRunningTask() {
-        val runningUpload =
-            RelayTransferTask(
-                taskId = "tr_run",
-                direction = "upload",
-                deviceId = "d1",
-                fileName = "big.iso",
-                transport = "webdav",
-                state = "running",
-                bytesDone = 1024L,
-                bytesTotal = 4096L,
-                chunksDone = 1,
-                chunksTotal = 4,
-                transferStatus = null,
-                receivedCount = 0,
-                error = null,
-            )
-        val completedUpload = runningUpload.copy(taskId = "tr_done", state = "completed")
-        val failedUpload = runningUpload.copy(taskId = "tr_err", state = "failed", error = "timeout")
-        val cancelledUpload = runningUpload.copy(taskId = "tr_stop", state = "cancelled")
-
-        val tracked = setOf("tr_run", "tr_done", "tr_err", "tr_stop", "tr_evicted")
-        val ready =
-            findCleanupReadyUploadTaskIds(
-                tasks = listOf(runningUpload, completedUpload, failedUpload, cancelledUpload),
-                trackedTaskIds = tracked,
-            )
-
-        assertFalse("Running task folder must NEVER be cleaned up early", "tr_run" in ready)
-        assertEquals(setOf("tr_done", "tr_err", "tr_stop", "tr_evicted"), ready)
+        assertEquals(
+            listOf(AppRoute.SettingsMenu, AppRoute.ClipboardPolicy),
+            resolveAppRouteStack(ROUTE_SETTINGS_CLIPBOARD_POLICY),
+        )
+        assertEquals(AppRoute.FileBox, topLevelRouteForTab(0))
+        assertEquals(AppRoute.Clipboard, topLevelRouteForTab(1))
+        assertEquals(AppRoute.SettingsMenu, topLevelRouteForTab(2))
     }
 }

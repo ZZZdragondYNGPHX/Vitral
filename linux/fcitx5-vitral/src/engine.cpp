@@ -20,6 +20,8 @@
 #include <fcitx-utils/eventdispatcher.h>
 #include <fcitx-utils/log.h>
 #include <fcitx-utils/utf8.h>
+#include <fcitx/action.h>
+#include <fcitx/statusarea.h>
 #include <fcitx/addonfactory.h>
 #include <fcitx/addonmanager.h>
 #include <fcitx/candidatelist.h>
@@ -184,6 +186,18 @@ class Engine final : public InputMethodEngineV2 {
 public:
   explicit Engine(Instance *instance) : instance_(instance) {
     dispatcher_.attach(&instance_->eventLoop());
+    fileboxAction_.setShortText("文件盒 / 随手传");
+    fileboxAction_.setIcon("vitral");
+    fileboxAction_.registerAction("vitral-filebox", &instance_->userInterfaceManager());
+    fileboxAction_.connect<SimpleAction::Activated>([](InputContext *) {
+      auto environment = QProcessEnvironment::systemEnvironment();
+      environment.remove("WAYLAND_SOCKET");
+      QProcess desktop;
+      desktop.setProgram("vitral-desktop");
+      desktop.setArguments({"--filebox"});
+      desktop.setProcessEnvironment(environment);
+      desktop.startDetached();
+    });
     auto configDir =
         QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
     QFile file(configDir + "/vitral/settings.json");
@@ -471,6 +485,7 @@ public:
 
   void activate(const InputMethodEntry &, InputContextEvent &event) override {
     auto *ic = event.inputContext();
+    ic->statusArea().addAction(StatusGroup::InputMethod, &fileboxAction_);
     syncFocusState(ic);
     ++activity_;
     startPanel();
@@ -1637,6 +1652,7 @@ private:
   }
 
   Instance *instance_;
+  SimpleAction fileboxAction_;
   EventDispatcher dispatcher_;
   std::unique_ptr<EventSourceTime> predictionTimer_;
   QString predictionText_, predictionContext_, predictionContextAfter_;

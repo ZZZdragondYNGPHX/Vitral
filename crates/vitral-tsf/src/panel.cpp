@@ -850,6 +850,7 @@ LRESULT CALLBACK procedure(HWND win, UINT msg, WPARAM wp, LPARAM lp) {
     AppendMenuW(menu, MF_STRING, 7, L"手机协同输入");
     AppendMenuW(menu, MF_STRING, 8, L"选区 AI");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 9, L"文件盒");
     AppendMenuW(menu, MF_STRING, 5, L"打开 Vitral 管理中心");
     POINT pt{x, y};
     ClientToScreen(win, &pt);

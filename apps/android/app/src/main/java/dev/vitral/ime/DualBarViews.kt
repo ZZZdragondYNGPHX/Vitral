@@ -121,18 +121,18 @@ internal fun buildQuickPasteCapsuleView(
 }
 
 /**
- * Builds the dismissible received-file notification capsule for the Top Utility Bar.
+ * Builds the dismissible FileBox new-file notification capsule for the Top Utility Bar.
  */
-internal fun buildStagedFileNoticeView(
+internal fun buildFileBoxNoticeView(
     context: Context,
-    files: List<StagedInboxSummary>,
+    files: List<dev.vitral.ime.filebox.FileBoxItem>,
     dark: Boolean,
     fontSp: Float,
     maxTextWidthPx: Int,
     mediumTypeface: Typeface,
     dp: (Int) -> Int,
     pillBg: (Long, Int, Long?) -> GradientDrawable,
-    onOpenInbox: () -> Unit,
+    onOpenFileBox: () -> Unit,
     onDismiss: () -> Unit,
 ): LinearLayout {
     val fill = if (dark) 0x2622C55EL else 0x1F16A34AL
@@ -143,9 +143,9 @@ internal fun buildStagedFileNoticeView(
 
     val labelText =
         if (files.size == 1) {
-            "收到文件：${files[0].fileName} · 去收件箱"
+            "文件盒有新文件：${files[0].fileName} · 去查看"
         } else {
-            "收到 ${files.size} 个文件 · 去收件箱查看"
+            "文件盒有 ${files.size} 个新文件 · 去查看"
         }
 
     val container =
@@ -166,7 +166,7 @@ internal fun buildStagedFileNoticeView(
             maxWidth = maxTextWidthPx
             setPadding(dp(10), dp(2), dp(8), dp(2))
             contentDescription = labelText
-            setOnClickListener { onOpenInbox() }
+            setOnClickListener { onOpenFileBox() }
         }
     container.addView(
         bodyView,
@@ -187,7 +187,7 @@ internal fun buildStagedFileNoticeView(
             setTextColor(closeColor)
             gravity = Gravity.CENTER
             setPadding(dp(8), dp(2), dp(9), dp(2))
-            contentDescription = "关闭新文件提示"
+            contentDescription = "关闭文件盒提醒"
             setOnClickListener { onDismiss() }
         }
     container.addView(

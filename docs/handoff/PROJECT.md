@@ -24,7 +24,7 @@
 | F08 | 单字手写、拼音和小鹤码反查 | `vitral-core/src/hw` |
 | F09 | 笔迹切分、Top-8 混淆集、重排和手动锁字 | `hw/lattice.rs`、`hw/rerank.rs` |
 | F10 | 个人词频、置顶、简码和按应用记忆 | `vitral-core/src/ret.rs`、`eng/` |
-| F11 | 快捷粘贴、持久化历史、设备同步与文件传输 | `clip.rs`、`sync.rs`、`dav.rs`、`lan.rs` |
+| F11 | 快捷粘贴、持久化历史、剪贴板同步与 WebDAV 文件盒（含 CLI API） | `clip.rs`、`filebox.rs`、`sync.rs`、`dav.rs`、`lan.rs`、`crates/vitral-cli` |
 | F12 | 本地模型中心、RAM 分档、语音识别（SenseVoice / Qwen3-ASR）、本地 Qwen3、预测输入、用户画像蒸馏与纯离线开关 | `vitral-core/src/models.rs`、`ai/`、`ai.rs`、`predict.rs`、`profile.rs`、`scripts/models-catalog.json` |
 | F13 | Fcitx5 输入上下文、候选窗和状态面板 | `linux/fcitx5-vitral` |
 | F14 | 桌面管理中心、词库和外观设置 | `apps/desktop-tauri` |
@@ -38,7 +38,7 @@
 | F22 | 活句回改、信息熵线索收束与中英分段解码 | `living.rs`、`eng/clues.rs`、`eng/segmenter.rs` |
 | F23 | 光标命令面板、离线算力、语义实体与参数化模板 | `entities.rs`、`palette.rs` |
 | F24 | 作用域个人记忆图谱、风格指纹、隐私策略与意图语音编辑 | `memory.rs`、`voice_edit.rs` |
-| F25 | 跨设备光标连续体（配对授权、票据、手写/语音协同、草稿接力）与 v2 加密暂存收件 | `continuum.rs`、`sync.rs`、`dav.rs`、`lan.rs` |
+| F25 | 跨设备光标连续体（配对授权、票据、手写/语音协同、草稿接力）与 V2 加密分块文件盒 | `continuum.rs`、`filebox.rs`、`sync.rs`、`dav.rs`、`lan.rs` |
 
 表中 Rust 核心模块位于 `crates/vitral-core/src/`。C ABI 的字段和缓冲区释放函数见 [vitral_core.h](../../crates/vitral-ffi/include/vitral_core.h)。拼音与手写返回预编辑内容、候选和最终提交文本。宿主只向持有焦点的编辑器提交结果。应用切换、输入法关闭以及选择快捷粘贴分别触发独立的核心操作。
 

@@ -16,17 +16,11 @@ struct Connection<'a> {
     guard: &'a OfflineGuard,
     idle_timeout: Duration,
     header_deadline: Option<Instant>,
-    cancelled: Option<std::sync::Arc<AtomicBool>>,
 }
 
 impl Connection<'_> {
     fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Acquire)
-            || self.guard.is_pure_offline()
-            || self
-                .cancelled
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Acquire))
+        self.stop.load(Ordering::Acquire) || self.guard.is_pure_offline()
     }
 
     fn send(&mut self, mut bytes: &[u8]) -> io::Result<()> {
@@ -118,7 +112,6 @@ impl<'a> Request<'a> {
             guard,
             idle_timeout,
             header_deadline: Some(header_deadline),
-            cancelled: None,
         });
         let start = line(&mut reader, MAX_HEADER_BYTES)?;
         let mut fields = start.split(' ');
@@ -168,10 +161,6 @@ impl<'a> Request<'a> {
             chunked,
             expect_continue,
         })
-    }
-
-    pub fn watch_session(&mut self, cancelled: std::sync::Arc<AtomicBool>) {
-        self.reader.get_mut().cancelled = Some(cancelled);
     }
 
     pub fn body(&mut self, limit: usize) -> Result<Vec<u8>, u16> {
@@ -258,9 +247,6 @@ impl<'a> Request<'a> {
     }
     pub fn text(&mut self, status: u16, body: &str) -> io::Result<()> {
         self.respond(status, "text/plain", body)
-    }
-    pub fn json(&mut self, status: u16, body: &str) -> io::Result<()> {
-        self.respond(status, "application/json", body)
     }
 }
 
@@ -362,7 +348,6 @@ mod tests {
                         guard: guard_ref,
                         idle_timeout: IDLE_TIMEOUT,
                         header_deadline: None,
-                        cancelled: None,
                     });
                     assert!(!reader.fill_buf().unwrap().is_empty());
                     let mut request = Request {

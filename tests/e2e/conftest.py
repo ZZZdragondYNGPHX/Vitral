@@ -7,7 +7,7 @@ from typing import Any, Iterator
 
 import pytest
 
-from harnesses import AIMockServer, LocalSendMockPeer, WebDAVMockServer
+from harnesses import AIMockServer, WebDAVMockServer
 from vitral_e2e.adapter import VitralTarget
 from vitral_e2e.discovery import DiscoveredTargets, discover_targets
 from vitral_e2e.tokens import assert_all_token_invariants, load_design_tokens
@@ -46,16 +46,6 @@ def vitral_target(tmp_path: Path, discovered_targets: DiscoveredTargets) -> Iter
 @pytest.fixture(scope="function")
 def webdav_server() -> Iterator[WebDAVMockServer]:
     srv = WebDAVMockServer(host="127.0.0.1", port=0)
-    srv.start()
-    try:
-        yield srv
-    finally:
-        srv.stop()
-
-
-@pytest.fixture(scope="function")
-def localsend_server() -> Iterator[LocalSendMockPeer]:
-    srv = LocalSendMockPeer(host="127.0.0.1", port=0)
     srv.start()
     try:
         yield srv

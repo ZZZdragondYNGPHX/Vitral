@@ -762,75 +762,72 @@ pub extern "system" fn Java_dev_vitral_ime_core_VitralNative_clipboardClearUnpin
     })
 }
 
-#[no_mangle]
-pub extern "system" fn Java_dev_vitral_ime_core_VitralNative_relayDevicesMru(
-    mut env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-) -> jstring {
-    guard_jstring(&mut env, |env| match core_from_handle(handle) {
-        Ok(core) => ok_envelope(env, &core.relay_devices_mru()),
-        Err(e) => err_envelope(env, status_code(&e), &e.to_string()),
-    })
+#[cfg(unix)]
+fn duplicate_file(fd: jint) -> Result<std::fs::File, VitralError> {
+    use std::os::fd::FromRawFd;
+    // The caller retains its descriptor. Only a successful dup transfers ownership.
+    let copy = unsafe { libc::dup(fd) };
+    if copy < 0 {
+        return Err(VitralError::Io(std::io::Error::last_os_error().to_string()));
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(copy) })
+}
+
+#[cfg(not(unix))]
+fn duplicate_file(_: jint) -> Result<std::fs::File, VitralError> {
+    Err(VitralError::InvalidArgument(
+        "当前平台不支持文件描述符".into(),
+    ))
 }
 
 #[no_mangle]
-pub extern "system" fn Java_dev_vitral_ime_core_VitralNative_relaySend(
+pub extern "system" fn Java_dev_vitral_ime_core_VitralNative_fileboxUploadFromFd(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
-    device_id: JString<'_>,
-    payload_or_path: JString<'_>,
-    is_file_path: jboolean,
+    fd: jint,
+    file_name: JString<'_>,
+    size_bytes: jlong,
 ) -> jstring {
     guard_jstring(&mut env, |env| {
-        let core = match core_from_handle(handle) {
-            Ok(c) => c,
-            Err(e) => return err_envelope(env, status_code(&e), &e.to_string()),
-        };
-        let dev = match read_jstring(env, &device_id) {
-            Ok(s) => s,
-            Err(e) => return err_envelope(env, status_code(&e), &e.to_string()),
-        };
-        let payload = match read_jstring(env, &payload_or_path) {
-            Ok(s) => s,
-            Err(e) => return err_envelope(env, status_code(&e), &e.to_string()),
-        };
-        match core.relay_send(&dev, &payload, is_file_path != JNI_FALSE) {
-            Ok(res) => ok_envelope(env, &res),
-            Err(e) => err_envelope(env, status_code(&e), &e.to_string()),
-        }
+        let result = (|| {
+            let file = duplicate_file(fd)?;
+            let name = read_jstring(env, &file_name)?;
+            let size = u64::try_from(size_bytes)
+                .map_err(|_| VitralError::InvalidArgument("文件大小不能为负数".into()))?;
+            core_from_handle(handle)?.filebox_upload_file(file, name, size)
+        })();
+        envelope(env, result)
     })
 }
 
 #[no_mangle]
-pub extern "system" fn Java_dev_vitral_ime_core_VitralNative_relayPollInbox(
+pub extern "system" fn Java_dev_vitral_ime_core_VitralNative_fileboxDownloadToFd(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
+    id: JString<'_>,
+    fd: jint,
 ) -> jstring {
-    guard_jstring(&mut env, |env| match core_from_handle(handle) {
-        Ok(core) => match core.relay_poll_inbox() {
-            Ok(res) => ok_envelope(env, &res),
-            Err(e) => err_envelope(env, status_code(&e), &e.to_string()),
-        },
-        Err(e) => err_envelope(env, status_code(&e), &e.to_string()),
+    guard_jstring(&mut env, |env| {
+        let result = (|| {
+            let file = duplicate_file(fd)?;
+            core_from_handle(handle)?.filebox_download_file(&read_jstring(env, &id)?, file)
+        })();
+        envelope(env, result)
     })
 }
 
-#[no_mangle]
-pub extern "system" fn Java_dev_vitral_ime_core_VitralNative_relayCleanupOrphans(
-    mut env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-) -> jstring {
-    guard_jstring(&mut env, |env| match core_from_handle(handle) {
-        Ok(core) => match core.relay_cleanup_orphans() {
-            Ok(res) => ok_envelope(env, &res),
-            Err(e) => err_envelope(env, status_code(&e), &e.to_string()),
-        },
-        Err(e) => err_envelope(env, status_code(&e), &e.to_string()),
-    })
+#[cfg(all(test, unix))]
+#[test]
+fn filebox_dup_owns_the_copy_and_reports_invalid_descriptors() {
+    use std::os::fd::AsRawFd;
+    let source = std::fs::File::open("/dev/null").unwrap();
+    let copy = duplicate_file(source.as_raw_fd()).unwrap();
+    assert_ne!(copy.as_raw_fd(), source.as_raw_fd());
+    drop(source);
+    copy.metadata().unwrap();
+    assert!(matches!(duplicate_file(-1), Err(VitralError::Io(_))));
 }
 
 #[no_mangle]

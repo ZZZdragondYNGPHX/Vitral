@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -302,7 +303,18 @@ class VitralTarget:
         )
 
     def select_candidate(self, idx: int) -> dict[str, Any]:
-        return self._invoke_cli("select-candidate", {"idx": int(idx)})
+        action = self._invoke_cli("select-candidate", {"idx": int(idx)})
+        # Simulate the editor accepting the selected text so the engine can learn it.
+        if action.get("commit_id") is not None:
+            receipt = self._invoke_cli("commit-receipt", {
+                "commit_id": action["commit_id"],
+                "composition_revision": action["composition_revision"],
+                "is_partial": action["is_partial"],
+                "text": action["commit_text"],
+                "status": "Applied",
+            })
+            assert receipt["accepted"] is True
+        return action
 
     def pin_candidate(self, idx: int) -> dict[str, Any]:
         return self._invoke_cli("pin-candidate", {"idx": int(idx)})
@@ -322,6 +334,18 @@ class VitralTarget:
             "hw-push-stroke",
             {"points": points, "pen_up": bool(pen_up)},
         )
+
+    def hw_disambiguate(self) -> dict[str, Any]:
+        response = self._invoke_cli("hw-disambiguate-async", {})
+        assert response["started"] is True
+        revision = response["revision"]
+        deadline = time.monotonic() + 5
+        while response["running"]:
+            assert time.monotonic() < deadline, "Handwriting refinement timed out"
+            time.sleep(0.025)
+            response = self._invoke_cli("hw-disambiguate-async", {"poll": True})
+            assert response["revision"] == revision
+        return response["result"]
 
     def hw_end(self) -> dict[str, Any]:
         return self._invoke_cli("hw-end", {})
@@ -384,28 +408,41 @@ class VitralTarget:
     def clipboard_clear_unpinned(self) -> dict[str, Any]:
         return self._invoke_cli("clipboard-clear-unpinned", {})
 
-    def relay_devices_mru(self) -> list[dict[str, Any]]:
-        res = self._invoke_cli("relay-devices-mru", {})
-        if isinstance(res, list):
-            return res
-        return list(res.get("devices", []))
+    def poll_services(self) -> dict[str, Any]:
+        return self._invoke_cli("poll-services", {})
 
-    def relay_send(self, device_id: str, path_or_text: str) -> dict[str, Any]:
-        return self._invoke_cli(
-            "relay-send",
-            {"device_id": device_id, "path_or_text": path_or_text},
-        )
+    def filebox_list(self, *, arrivals_only: bool = False) -> list[dict[str, Any]]:
+        return self._invoke_cli("filebox-list", {"arrivals_only": arrivals_only})["files"]
 
-    def relay_poll_inbox(self) -> list[Any]:
-        res = self._invoke_cli("relay-poll-inbox", {})
-        if isinstance(res, list):
-            return res
-        if isinstance(res, dict) and "received" in res:
-            return list(res["received"] or [])
-        return list(res.get("items") or [])
+    def filebox_refresh(self) -> dict[str, Any]:
+        return self._invoke_cli("filebox-refresh", {})
 
-    def relay_cleanup_orphans(self) -> dict[str, Any]:
-        return self._invoke_cli("relay-cleanup-orphans", {})
+    def filebox_upload_start(self, path: Path) -> dict[str, Any]:
+        return self._invoke_cli("filebox-upload-start", {"path": str(path)})
+
+    def filebox_download_start(self, file_id: str, target_dir: Path) -> dict[str, Any]:
+        return self._invoke_cli("filebox-download-start", {"id": file_id, "target_dir": str(target_dir)})
+
+    def filebox_delete(self, file_id: str) -> dict[str, Any]:
+        return self._invoke_cli("filebox-delete", {"id": file_id})
+
+    def filebox_transfer_status(self, task_id: str | None = None) -> list[dict[str, Any]]:
+        args = {} if task_id is None else {"task_id": task_id}
+        return self._invoke_cli("filebox-transfer-status", args)["tasks"]
+
+    def filebox_transfer_cancel(self, task_id: str) -> bool:
+        return self._invoke_cli("filebox-transfer-cancel", {"task_id": task_id})["cancelled"]
+
+    def filebox_wait(self, start: dict[str, Any], expected: str = "completed") -> dict[str, Any]:
+        deadline = time.monotonic() + 10
+        while True:
+            task, = self.filebox_transfer_status(start["task_id"])
+            assert task["task_id"] == start["task_id"] and task["id"] == start["id"]
+            if task["state"] != "running":
+                assert task["state"] == expected, task
+                return task
+            assert time.monotonic() < deadline, task
+            time.sleep(0.025)
 
     def voice_start(self) -> dict[str, Any]:
         return self._invoke_cli("voice-start", {})

@@ -2114,6 +2114,7 @@ unsafe extern "C" fn panel_event(
             action
         }
         1 => Action::new("toggle-language", json!({"keycode":"","modifiers":["lang_toggle"]})),
+        3 if index == 9 => { let _ = std::process::Command::new(&ed.host).arg("--filebox").spawn(); return; }
         3 if index == 5 => { let _ = std::process::Command::new(&ed.host).spawn(); return; }
         3 if index == 1 || index == 2 => Action::new("hw-begin",
               json!({"mode":if index == 1 {"PhoneticLookup"} else {"ContinuousLattice"}})),

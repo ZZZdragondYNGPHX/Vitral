@@ -1,45 +1,32 @@
 mod http;
-mod upload;
-
-use crate::relay::{Source, Transfer};
-use crate::sync::MAX_RELAY_FILE_BYTES;
-
 use crate::clip::{ClipboardEntry, ClipboardKind};
 use crate::clip_media::{is_valid_sha256, MAX_CLIPBOARD_IMAGE_BYTES};
 #[cfg(feature = "experimental-extensions")]
 use crate::continuum::{ContinuumManager, ContinuumPayload, DraftHandoff, PairedDeviceGrant, FRAME_LIMIT};
 use crate::dav::{
-    network_runtime, read_http_metadata, run_on_blocking_network_thread, upload_relay,
-    DavConfig,
+    network_runtime, run_on_blocking_network_thread,
 };
 use crate::error::VitralError;
 use crate::offline_guard::OfflineGuard;
+#[cfg(feature = "experimental-extensions")]
 use crate::ret::RetentionEngine;
 use crate::sync::{
-    decrypt_envelope, encrypt_envelope, sha256_hex, sort_devices_mru, DeviceTier, RelayDevice,
-    RelaySendResult, StagedRelayFile,
+    decrypt_envelope, encrypt_envelope, sha256_hex, LanPeer,
 };
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
-use socket2::{Domain, Protocol, Socket, Type};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::future::Future;
 use std::net::TcpListener;
 use std::sync::mpsc;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::path::Path;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-pub const LOCALSEND_MULTICAST_ADDR: &str = "224.0.0.167";
 pub const LOCALSEND_DEFAULT_PORT: u16 = 53317;
 pub const LOCALSEND_MDNS_TYPE: &str = "_localsend._tcp.local.";
-pub const MAX_LOCALSEND_CONTROL_BODY_BYTES: usize = 1024 * 1024;
-pub const MAX_LOCALSEND_UPLOAD_BODY_BYTES: usize = 64 * 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
-const SESSION_TTL: Duration = Duration::from_secs(300);
 pub(crate) const MAX_CLIPBOARD_BODY_BYTES: usize = 256 * 1024;
 const MAX_PENDING_CLIPBOARD_ENTRIES: usize = 32;
 pub const MAX_CLIPBOARD_ITEM_BODY_BYTES: usize = 24 * 1024 * 1024;
@@ -118,43 +105,14 @@ const CONTINUUM_PATH: &str = "/api/vitral/v1/continuum";
 const DRAFT_PATH: &str = "/api/vitral/v1/continuum/draft";
 static CLIPBOARD_RX_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn random_id(prefix: &str) -> Result<String, VitralError> {
-    let mut id = [0u8; 16];
-    getrandom::getrandom(&mut id)
-        .map_err(|e| VitralError::Internal(format!("relay CSPRNG: {e}")))?;
-    Ok(format!("{prefix}-{:032x}", u128::from_be_bytes(id)))
-}
-
-fn is_safe_query_token(val: &str) -> bool {
-    !val.is_empty()
-        && val
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct LocalSendDeviceInfo {
     pub alias: String,
     pub version: String,
-    pub device_model: String,
     pub device_type: String,
     pub fingerprint: String,
-    #[serde(default = "default_localsend_port")]
     pub port: u16,
-    #[serde(default = "default_localsend_protocol")]
     pub protocol: String,
-    #[serde(default)]
-    pub download: bool,
-    #[serde(default)]
-    pub announce: bool,
-}
-
-fn default_localsend_port() -> u16 {
-    LOCALSEND_DEFAULT_PORT
-}
-fn default_localsend_protocol() -> String {
-    "http".to_string()
 }
 
 const LOCAL_DEVICE_TYPE: &str = if cfg!(target_os = "android") { "mobile" } else { "desktop" };
@@ -172,70 +130,12 @@ impl LocalSendDeviceInfo {
         Self {
             alias: device_name.to_string(),
             version: "2.1".to_string(),
-            device_model: "Vitral".to_string(),
             device_type: LOCAL_DEVICE_TYPE.to_string(),
             fingerprint: device_id.to_string(),
             port,
             protocol: "http".to_string(),
-            download: false,
-            announce: true,
         }
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct ReceivedLocalSendTransfer {
-    pub session_id: String,
-    pub file_id: String,
-    pub file_name: String,
-    pub size: usize,
-    pub sha256_actual: String,
-    pub data: Vec<u8>,
-}
-
-#[derive(Debug, Deserialize)]
-struct PrepareUploadRequest {
-    info: serde_json::Value,
-    files: HashMap<String, PrepareFileMeta>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PrepareFileMeta {
-    #[serde(default)]
-    file_name: String,
-    size: u64,
-    #[serde(default)]
-    sha256: Option<String>,
-    #[serde(default)]
-    transfer_id: Option<String>,
-    #[serde(default)]
-    is_file: Option<bool>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PrepareUploadResponse {
-    session_id: String,
-    files: HashMap<String, String>,
-}
-
-struct ServerSession {
-    sender: String,
-    files: HashMap<String, PrepareFileMeta>,
-    tokens: HashMap<String, String>,
-    uploaded: HashSet<String>,
-    uploading: HashSet<String>,
-    cancelled: Arc<AtomicBool>,
-    last_active: Instant,
-}
-
-#[derive(Default)]
-struct StagedInbox {
-    events: Option<Arc<crate::sync::SyncEvents>>,
-    required: bool,
-    inbox: Option<Arc<Mutex<crate::relay::RelayInbox>>>,
-    dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Default)]
@@ -349,11 +249,9 @@ impl ClipboardInbox {
 pub struct LocalSendReceiverHandle {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
-    received: Arc<Mutex<Vec<ReceivedLocalSendTransfer>>>,
     clipboard: Arc<Mutex<ClipboardInbox>>,
     #[cfg(feature = "experimental-extensions")]
     continuum: Arc<Mutex<ContinuumManager>>,
-    staged: Arc<Mutex<StagedInbox>>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -365,30 +263,12 @@ impl LocalSendReceiverHandle {
         self.continuum.try_lock()
     }
 
-    /// Opt in to durable delivery before the LocalSend upload is acknowledged.
-    pub fn stage_incoming_files(&self, dir: &Path) {
-        let mut staged = self.staged.lock();
-        if staged.dir.as_deref() != Some(dir) {
-            staged.dir = Some(dir.to_owned());
-            staged.inbox = None;
-        }
-    }
-
-    pub fn take_staged_files(&self) -> Vec<StagedRelayFile> {
-        let inbox = self.staged.lock().inbox.clone();
-        inbox.map(|inbox| std::mem::take(&mut inbox.lock().pending_lan)).unwrap_or_default()
-    }
-
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr)
     }
 
     pub fn port(&self) -> u16 {
         self.addr.port()
-    }
-
-    pub fn received(&self) -> Vec<ReceivedLocalSendTransfer> {
-        self.received.lock().clone()
     }
 
     pub fn stop(&mut self) {
@@ -417,6 +297,7 @@ impl DiscoverySession {
         format!("http://127.0.0.1:{}", self.receiver.port())
     }
 
+    #[cfg(feature = "experimental-extensions")]
     pub(crate) fn lan_url(&self) -> Result<String, VitralError> {
         // Select the interface used for local multicast without transmitting a packet.
         let socket = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| VitralError::Io(e.to_string()))?;
@@ -431,14 +312,6 @@ impl DiscoverySession {
     #[cfg(feature = "experimental-extensions")]
     pub fn try_continuum(&self) -> Option<parking_lot::MutexGuard<'_, ContinuumManager>> {
         self.receiver.try_continuum()
-    }
-
-    pub fn stage_incoming_files(&self, dir: &Path) {
-        self.receiver.stage_incoming_files(dir);
-    }
-
-    pub fn take_staged_files(&self) -> Vec<StagedRelayFile> {
-        self.receiver.take_staged_files()
     }
 
     pub fn start(
@@ -464,7 +337,6 @@ impl DiscoverySession {
             &bind,
             info.clone(),
             http::IDLE_TIMEOUT,
-            SESSION_TTL,
             true,
         )?;
         receiver.clipboard.lock().sync_key = sync_key;
@@ -476,10 +348,6 @@ impl DiscoverySession {
         })
     }
 
-    pub fn take_received(&self) -> Vec<ReceivedLocalSendTransfer> {
-        std::mem::take(&mut *self.receiver.received.lock())
-    }
-
     pub fn take_received_clipboard(&self) -> Vec<IncomingClipboardItem> {
         std::mem::take(&mut self.receiver.clipboard.lock().entries)
     }
@@ -488,15 +356,8 @@ impl DiscoverySession {
         !self.receiver.clipboard.lock().entries.is_empty()
     }
 
-    pub(crate) fn attach_relay_inbox(&self, dir: &Path, inbox: Arc<Mutex<crate::relay::RelayInbox>>) {
-        let mut staged = self.receiver.staged.lock();
-        staged.dir = Some(dir.to_owned());
-        staged.inbox = Some(inbox);
-    }
-
     pub(crate) fn attach_events(&self, events: &Arc<crate::sync::SyncEvents>) {
         self.receiver.clipboard.lock().events = Some(events.clone());
-        self.receiver.staged.lock().events = Some(events.clone());
     }
 
     pub(crate) fn clipboard_revision(&self) -> u64 {
@@ -553,25 +414,20 @@ impl Drop for MdnsDaemon {
 
 struct ReceiverState<'a> {
     guard: &'a OfflineGuard,
-    info: LocalSendDeviceInfo,
-    received: Arc<Mutex<Vec<ReceivedLocalSendTransfer>>>,
     clipboard: Arc<Mutex<ClipboardInbox>>,
     #[cfg(feature = "experimental-extensions")]
     continuum: Arc<Mutex<ContinuumManager>>,
-    staged: Arc<Mutex<StagedInbox>>,
-    sessions: Mutex<HashMap<String, ServerSession>>,
-    session_ttl: Duration,
 }
 
 impl ReceiverState<'_> {
     fn handle(&self, mut req: http::Request<'_>) {
         let url = std::mem::take(&mut req.url);
         let method = req.method.to_ascii_uppercase();
-        let (path, query_str) = url.split_once('?').unwrap_or((&url, ""));
-        // Exact paths only. LocalSend tokens and clipboard keys never authorize these routes.
+        let (path, _query) = url.split_once('?').unwrap_or((&url, ""));
+        // Continuum authorizes its own frames independently of clipboard keys.
         #[cfg(feature = "experimental-extensions")]
         if matches!(path, CONTINUUM_PATH | DRAFT_PATH) {
-            if method != "POST" || !query_str.is_empty() {
+            if method != "POST" || !_query.is_empty() {
                 let _ = req.empty(405);
                 return;
             }
@@ -596,140 +452,48 @@ impl ReceiverState<'_> {
             let _ = req.empty(code);
             return;
         }
-        let query = parse_query_params(query_str);
 
-        let prefix = "/api/localsend/v2/";
-        let endpoint = if path == "/api/vitral/v1/clipboard" {
-            "vitral-clipboard"
-        } else if path == "/api/vitral/v1/clipboard-item" {
-            "vitral-clipboard-item"
-        } else if let Some(endpoint) = path.strip_prefix(prefix) {
-            endpoint.trim_matches('/')
-        } else {
-            let _ = req.text(404, "Not Found");
-            return;
-        };
-
-        match (method.as_str(), endpoint) {
-            ("GET", "info") => {
-                let json = serde_json::to_string(&self.info).unwrap_or_else(|_| "{}".to_string());
-                let _ = req.json(200, &json);
-            }
-            ("POST", "register") => {
-                if let Err(code) = req.body(MAX_LOCALSEND_CONTROL_BODY_BYTES) {
-                    let msg = if code == 413 { "Payload Too Large" } else { "Bad Request" };
-                    let _ = req.text(code, msg);
-                    return;
-                }
-                let json = serde_json::to_string(&self.info).unwrap_or_else(|_| "{}".to_string());
-                let _ = req.json(200, &json);
-            }
-            ("POST", "vitral-clipboard" | "vitral-clipboard-item") => {
-                if self.guard.is_pure_offline() || !self.clipboard.lock().has_key() {
-                    let _ = req.empty(403);
-                    return;
-                }
-                let limit = if endpoint == "vitral-clipboard-item" { MAX_CLIPBOARD_ITEM_BODY_BYTES } else { MAX_CLIPBOARD_BODY_BYTES };
-                let body = match req.body(limit) {
-                    Ok(body) => body,
-                    Err(code) => {
-                        let _ = req.empty(code);
-                        return;
-                    }
-                };
-                let status = if self.guard.is_pure_offline() {
-                    403
-                } else {
-                    let mut inbox = self.clipboard.lock();
-                    if endpoint == "vitral-clipboard" {
-                        let legacy = decrypt_envelope(&body, inbox.sync_key.as_deref());
-                        match legacy {
-                            Ok(data) => match serde_json::from_slice::<ClipboardEntry>(&data) {
-                                Ok(entry) if entry.is_legacy_text() => inbox.receive(&body),
-                                _ => 400,
-                            },
-                            Err(_) => 403,
-                        }
-                    } else { inbox.receive(&body) }
-                };
-                let _ = req.empty(status);
-            }
-            ("POST", "prepare-upload") => {
-                let body = match req.body(MAX_LOCALSEND_CONTROL_BODY_BYTES) {
-                    Ok(b) => b,
-                    Err(code) => {
-                        let msg = if code == 413 { "Payload Too Large" } else { "Bad Request" };
-                        let _ = req.text(code, msg);
-                        return;
-                    }
-                };
-                let Ok(parsed) = serde_json::from_slice::<PrepareUploadRequest>(&body) else {
-                    let _ = req.json(400, r#"{"message":"Invalid JSON"}"#);
-                    return;
-                };
-                let sender = parsed.info.get("fingerprint").and_then(|s| s.as_str()).unwrap_or_default().to_owned();
-                if parsed.files.values().any(|file| file.transfer_id.as_deref()
-                    .is_some_and(|id| id.len() > 128 || !is_safe_query_token(id))) {
-                    let _ = req.empty(400);
-                    return;
-                }
-                if parsed.files.is_empty() {
-                    let _ = req.empty(204);
-                    return;
-                }
-                let mut sessions = self.sessions.lock();
-                sessions.retain(|_, s| {
-                    !s.uploading.is_empty() || (!s.cancelled.load(Ordering::Acquire)
-                        && s.uploaded.len() != s.files.len() && s.last_active.elapsed() < self.session_ttl)
-                });
-                if sessions.len() >= 256 {
-                    let _ = req.empty(503);
-                    return;
-                }
-                // Legacy senders have no transferId. Their session IDs must
-                // not collide with receipts from an earlier listener process.
-                let Ok(sid) = random_id("ls-sess") else {
-                    let _ = req.empty(500);
-                    return;
-                };
-                let mut tokens = HashMap::new();
-                for fid in parsed.files.keys() {
-                    tokens.insert(fid.clone(), format!("tok-{sid}-{fid}"));
-                }
-                let resp_obj = PrepareUploadResponse {
-                    session_id: sid.clone(),
-                    files: tokens.clone(),
-                };
-                sessions.insert(
-                    sid,
-                    ServerSession {
-                        sender,
-                        files: parsed.files,
-                        tokens,
-                        uploaded: HashSet::new(),
-                        uploading: HashSet::new(),
-                        cancelled: Arc::default(),
-                        last_active: Instant::now(),
-                    },
-                );
-                let json = serde_json::to_string(&resp_obj).unwrap_or_default();
-                let _ = req.json(200, &json);
-            }
-            ("POST", "upload") => {
-                let code = self.receive_upload(&mut req, &query).err().unwrap_or(200);
-                let _ = req.empty(code);
-            }
-            ("POST", "cancel") => {
-                let sid = query.get("sessionId").map(String::as_str).unwrap_or("");
-                if let Some(sess) = self.sessions.lock().get_mut(sid) {
-                    sess.cancelled.store(true, Ordering::Release);
-                }
-                let _ = req.empty(200);
-            }
+        let item = match path {
+            "/api/localsend/v2/vitral-clipboard" | "/api/vitral/v1/clipboard" => false,
+            "/api/localsend/v2/vitral-clipboard-item" | "/api/vitral/v1/clipboard-item" => true,
             _ => {
-                let _ = req.text(405, "Method Not Allowed");
+                let _ = req.text(404, "Not Found");
+                return;
             }
+        };
+        if method != "POST" {
+            let _ = req.text(405, "Method Not Allowed");
+            return;
         }
+        if self.guard.is_pure_offline() || !self.clipboard.lock().has_key() {
+            let _ = req.empty(403);
+            return;
+        }
+        let limit = if item { MAX_CLIPBOARD_ITEM_BODY_BYTES } else { MAX_CLIPBOARD_BODY_BYTES };
+        let body = match req.body(limit) {
+            Ok(body) => body,
+            Err(code) => {
+                let _ = req.empty(code);
+                return;
+            }
+        };
+        let status = if self.guard.is_pure_offline() {
+            403
+        } else {
+            let mut inbox = self.clipboard.lock();
+            if item {
+                inbox.receive(&body)
+            } else {
+                match decrypt_envelope(&body, inbox.sync_key.as_deref()) {
+                    Ok(data) => match serde_json::from_slice::<ClipboardEntry>(&data) {
+                        Ok(entry) if entry.is_legacy_text() => inbox.receive(&body),
+                        _ => 400,
+                    },
+                    Err(_) => 403,
+                }
+            }
+        };
+        let _ = req.empty(status);
     }
 }
 
@@ -750,37 +514,23 @@ impl LocalSendTransport {
         info: LocalSendDeviceInfo,
         idle_timeout: Duration,
     ) -> Result<LocalSendReceiverHandle, VitralError> {
-        Self::start_receiver_with_timeouts(guard, bind_addr, info, idle_timeout, SESSION_TTL)
-    }
-
-    fn start_receiver_with_timeouts(
-        guard: &OfflineGuard,
-        bind_addr: &str,
-        info: LocalSendDeviceInfo,
-        idle_timeout: Duration,
-        session_ttl: Duration,
-    ) -> Result<LocalSendReceiverHandle, VitralError> {
-        Self::start_receiver_bound(guard, bind_addr, info, idle_timeout, session_ttl, false)
+        Self::start_receiver_bound(guard, bind_addr, info, idle_timeout, false)
     }
 
     fn start_receiver_bound(
-        guard: &OfflineGuard, bind_addr: &str, mut info: LocalSendDeviceInfo,
-        idle_timeout: Duration, session_ttl: Duration, fallback_ephemeral: bool,
+        guard: &OfflineGuard, bind_addr: &str, _info: LocalSendDeviceInfo,
+        idle_timeout: Duration, fallback_ephemeral: bool,
     ) -> Result<LocalSendReceiverHandle, VitralError> {
         let bind_addr = bind_addr.to_owned();
         let (ready, started) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
-        let received = Arc::new(Mutex::new(Vec::<ReceivedLocalSendTransfer>::new()));
-        let rec_bg = Arc::clone(&received);
         let clipboard = Arc::new(Mutex::new(ClipboardInbox::default()));
         let clipboard_bg = Arc::clone(&clipboard);
         #[cfg(feature = "experimental-extensions")]
-        let continuum = Arc::new(Mutex::new(ContinuumManager::for_receiver(&info.fingerprint, guard)));
+        let continuum = Arc::new(Mutex::new(ContinuumManager::for_receiver(&_info.fingerprint, guard)));
         #[cfg(feature = "experimental-extensions")]
         let continuum_bg = Arc::clone(&continuum);
-        let staged = Arc::new(Mutex::new(StagedInbox { required: fallback_ephemeral, ..Default::default() }));
-        let staged_bg = Arc::clone(&staged);
         let guard = guard.clone();
         let join = std::thread::spawn(move || {
             let run = || -> Result<(), VitralError> {
@@ -797,17 +547,11 @@ impl LocalSendTransport {
                 server
                     .set_nonblocking(true)
                     .map_err(|e| VitralError::Io(e.to_string()))?;
-                info.port = addr.port();
                 let state = ReceiverState {
                     guard: &guard,
-                    info,
                     clipboard: clipboard_bg,
                     #[cfg(feature = "experimental-extensions")]
                     continuum: continuum_bg,
-                    staged: staged_bg,
-                    received: rec_bg,
-                    sessions: Mutex::default(),
-                    session_ttl,
                 };
                 let _ = ready.send(Ok(addr));
                 std::thread::scope(|scope| {
@@ -853,11 +597,9 @@ impl LocalSendTransport {
         Ok(LocalSendReceiverHandle {
             addr,
             stop,
-            received,
             clipboard,
             #[cfg(feature = "experimental-extensions")]
             continuum,
-            staged,
             join: Some(join),
         })
     }
@@ -1000,35 +742,6 @@ impl LocalSendTransport {
         .map_err(|e| VitralError::Internal(e.to_string()))?
     }
 
-    pub fn announce_udp(
-        guard: &OfflineGuard,
-        target_host: &str,
-        target_port: u16,
-        info: &LocalSendDeviceInfo,
-    ) -> Result<(), VitralError> {
-        let _online = guard.enter_online("localsend_udp_announce")?;
-        let ip: Ipv4Addr = target_host
-            .parse()
-            .map_err(|e| VitralError::InvalidArgument(format!("invalid IPv4 host {target_host}: {e}")))?;
-        let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
-            .map_err(|e| VitralError::Io(format!("UDP socket create failed: {e}")))?;
-        sock.set_nonblocking(true).map_err(|e| VitralError::Io(e.to_string()))?;
-        let _ = sock.set_reuse_address(true);
-        if ip.is_multicast() {
-            let _ = sock.set_multicast_ttl_v4(2);
-            let _ = sock.set_multicast_loop_v4(true);
-        }
-        let bind_sa = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
-        sock.bind(&bind_sa.into())
-            .map_err(|e| VitralError::Io(format!("UDP socket bind failed: {e}")))?;
-        let target_sa = SocketAddr::V4(SocketAddrV4::new(ip, target_port));
-        let payload = serde_json::to_vec(info)
-            .map_err(|e| VitralError::Internal(format!("announcement serialize failed: {e}")))?;
-        sock.send_to(&payload, &target_sa.into())
-            .map_err(|e| VitralError::Io(format!("UDP send_to failed: {e}")))?;
-        Ok(())
-    }
-
     pub fn register_mdns(
         guard: &OfflineGuard,
         info: &LocalSendDeviceInfo,
@@ -1075,7 +788,7 @@ impl LocalSendTransport {
     pub fn discover_mdns_peers(
         guard: &OfflineGuard,
         timeout: Duration,
-    ) -> Result<Vec<RelayDevice>, VitralError> {
+    ) -> Result<Vec<LanPeer>, VitralError> {
         let _online = guard.enter_online("localsend_mdns_discover")?;
         let mdns = MdnsDaemon::new()?;
         let rx = mdns.0
@@ -1106,15 +819,11 @@ impl LocalSendTransport {
                         continue;
                     };
                     let port = resolved.get_port();
-                    peers.push(RelayDevice {
+                    peers.push(LanPeer {
                         device_id: fp,
                         device_name: alias,
                         platform: localsend_platform(resolved.get_property_val_str("deviceType")).into(),
-                        tier: DeviceTier::Lan,
-                        usage_count: 0,
-                        last_used_ms: 0,
                         lan_online: Some(true),
-                        wan_online: Some(false),
                         localsend_url: Some(format!("http://{ip}:{port}")),
                     });
                 }
@@ -1129,229 +838,6 @@ impl LocalSendTransport {
         Ok(peers)
     }
 
-    pub fn send_v2(
-        guard: &OfflineGuard,
-        base_url: &str,
-        sender_id: &str,
-        sender_name: &str,
-        file_name: &str,
-        payload_bytes: &[u8],
-    ) -> Result<(String, String), VitralError> {
-        Self::send_v2_delivery(&Transfer::new(guard), base_url, sender_id, sender_name, file_name, Source::Bytes(payload_bytes), None)
-    }
-
-    fn send_v2_delivery(
-        task: &Transfer,
-        base_url: &str,
-        sender_id: &str,
-        sender_name: &str,
-        file_name: &str,
-        source: Source<'_>,
-        delivery: Option<(&str, bool)>,
-    ) -> Result<(String, String), VitralError> {
-        let guard = &task.guard;
-        guard.require_online("localsend_v2_send")?;
-        let clean_base = base_url.trim().trim_end_matches('/');
-        if clean_base.is_empty() {
-            return Err(VitralError::InvalidArgument(
-                "localsend_url cannot be empty".into(),
-            ));
-        }
-        if !clean_base.starts_with("http://") && !clean_base.starts_with("https://") {
-            return Err(VitralError::InvalidArgument(format!(
-                "unsupported LocalSend URL scheme: {clean_base}"
-            )));
-        }
-        if clean_base
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || c == '?' || c == '#')
-        {
-            return Err(VitralError::InvalidArgument(format!(
-                "invalid LocalSend base URL: {clean_base}"
-            )));
-        }
-        let size = source.size()?;
-        task.begin("lan", size, 0);
-        let (actual, sha256_hex_val) = crate::relay::hash_reader(source.open()?, || task.check())?;
-        if actual != size {
-            return Err(VitralError::Integrity("relay file changed during hashing".into()));
-        }
-        let file_id = "f1";
-        let mut prep_body = serde_json::json!({
-            "info": {
-                "alias": sender_name,
-                "version": "2.1",
-                "deviceModel": "Vitral",
-                "deviceType": LOCAL_DEVICE_TYPE,
-                "fingerprint": sender_id,
-                "protocol": "http"
-            },
-            "files": {
-                file_id: {
-                    "id": file_id,
-                    "fileName": file_name,
-                    "size": size,
-                    "fileType": "application/octet-stream",
-                    "sha256": sha256_hex_val
-                }
-            }
-        });
-        if let Some((id, is_file)) = delivery {
-            prep_body["files"][file_id]["transferId"] = id.into();
-            prep_body["files"][file_id]["isFile"] = is_file.into();
-        }
-        let prep_bytes = serde_json::to_vec(&prep_body)
-            .map_err(|e| VitralError::Internal(format!("prepare-upload encode failed: {e}")))?;
-
-        let client = localsend_http_client()?;
-        let prep_url = format!("{clean_base}/api/localsend/v2/prepare-upload");
-        let prep_text = run_localsend_http(guard, "localsend_v2_prepare_upload", async {
-            let request = client
-                .post(prep_url)
-                .timeout(Duration::from_secs(3))
-                .header("Content-Type", "application/json")
-                .body(prep_bytes);
-            read_http_metadata(send_localsend_request(request).await?).await
-        })?;
-        let prep_parsed: PrepareUploadResponse = serde_json::from_slice(&prep_text)
-            .map_err(|e| VitralError::Parse(format!("invalid prepare-upload JSON: {e}")))?;
-        if !is_safe_query_token(&prep_parsed.session_id) || !is_safe_query_token(file_id) {
-            return Err(VitralError::Parse(
-                "unsafe sessionId or fileId in prepare-upload response".into(),
-            ));
-        }
-        let token = prep_parsed
-            .files
-            .get(file_id)
-            .ok_or_else(|| VitralError::Parse("missing file token in prepare-upload".into()))?;
-        if !is_safe_query_token(token) {
-            return Err(VitralError::Parse(
-                "unsafe file token in prepare-upload response".into(),
-            ));
-        }
-
-        let upload_url = format!(
-            "{clean_base}/api/localsend/v2/upload?sessionId={}&fileId={file_id}&token={token}",
-            prep_parsed.session_id
-        );
-        let uploaded = upload::send_body(task, upload_url, source, size);
-        // Before upload a failed prepare can fall back immediately. After upload
-        // a lost acknowledgement is ambiguous, even if cancellation succeeds.
-        if let Err(err) = uploaded {
-            if !matches!(err, VitralError::PureOfflineViolation(_)) {
-                let cancel_url = format!(
-                    "{clean_base}/api/localsend/v2/cancel?sessionId={}",
-                    prep_parsed.session_id
-                );
-                let _ = run_localsend_http(&task.cleanup_guard, "localsend_v2_cancel", async {
-                    send_localsend_request(client.post(cancel_url).timeout(Duration::from_secs(2))).await?;
-                    Ok(())
-                });
-            }
-            return Err(err);
-        }
-
-        Ok((prep_parsed.session_id, sha256_hex_val))
-    }
-}
-
-pub fn send_via_relay(
-    guard: &OfflineGuard,
-    devices: &mut [RelayDevice],
-    device_id: &str,
-    payload_or_path: &str,
-    is_file_path: bool,
-) -> Result<RelaySendResult, VitralError> {
-    send_via_relay_with_config(
-        guard,
-        devices,
-        device_id,
-        payload_or_path,
-        is_file_path,
-        None,
-        "vitral-local-device",
-        "Vitral-Host",
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn send_via_relay_with_config(
-    guard: &OfflineGuard,
-    devices: &mut [RelayDevice],
-    device_id: &str,
-    payload_or_path: &str,
-    is_file_path: bool,
-    dav_cfg: Option<&DavConfig>,
-    local_device_id: &str,
-    local_device_name: &str,
-) -> Result<RelaySendResult, VitralError> {
-    send_tracked(&Transfer::new(guard), devices, device_id, payload_or_path,
-        is_file_path, dav_cfg, local_device_id, local_device_name)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn send_tracked(
-    task: &Transfer, devices: &mut [RelayDevice], device_id: &str, payload_or_path: &str,
-    is_file_path: bool, dav_cfg: Option<&DavConfig>, local_device_id: &str, local_device_name: &str,
-) -> Result<RelaySendResult, VitralError> {
-    task.check()?;
-    let (source, file_name) = Source::parse(device_id, payload_or_path, is_file_path)?;
-    source.size()?;
-    use crate::TransferStatus;
-    let transfer_id = random_id("tx")?;
-    let target = devices.iter_mut().find(|d| d.device_id == device_id);
-    let mut result = None;
-    if let Some(peer) = target.filter(|d| d.effective_tier() == DeviceTier::Lan) {
-        if let Some(url) = &peer.localsend_url {
-            match LocalSendTransport::send_v2_delivery(
-                task, url, local_device_id, local_device_name, file_name, source,
-                Some((&transfer_id, is_file_path)),
-            ) {
-                Ok((_, sha256)) => {
-                    result = Some(RelaySendResult {
-                        transfer_id: transfer_id.clone(),
-                        device_id: device_id.into(),
-                        transport: if is_file_path { "localsend_v2_file" } else { "localsend_v2_text" }.into(),
-                        sha256,
-                        status: "received".into(),
-                        transfer_status: TransferStatus::Received,
-                        error: None,
-                    });
-                }
-                Err(error @ VitralError::PureOfflineViolation(_)) => return Err(error),
-                Err(error) => {
-                    task.check()?;
-                    peer.lan_online = Some(false);
-                    peer.wan_online = Some(dav_cfg.is_some());
-                    peer.tier = peer.effective_tier();
-                    if dav_cfg.is_none() {
-                        return Err(error);
-                    }
-                }
-            }
-        }
-    }
-    let result = if let Some(result) = result {
-        result
-    } else if let Some(cfg) = dav_cfg {
-        task.check()?;
-        upload_relay(
-            task, cfg, local_device_id, device_id, &transfer_id, file_name, is_file_path, source,
-        )?
-    } else {
-        return Err(VitralError::NotFound(format!(
-            "no LAN LocalSend URL or Koofr WebDAV endpoint available for target '{device_id}'"
-        )));
-    };
-
-    let now_ms = RetentionEngine::now_epoch_ms();
-    if let Some(dev) = devices.iter_mut().find(|d| d.device_id == device_id) {
-        dev.usage_count = dev.usage_count.saturating_add(1);
-        dev.last_used_ms = now_ms.max(dev.last_used_ms.saturating_add(1));
-    }
-    sort_devices_mru(devices);
-
-    Ok(result)
 }
 
 fn localsend_http_client() -> Result<&'static reqwest::Client, VitralError> {
@@ -1392,9 +878,6 @@ async fn send_localsend_request(
     })?;
     let status = response.status();
     match status.as_u16() {
-        422 => Err(VitralError::Integrity(
-            "LocalSend SHA-256 verification failed (HTTP 422)".into(),
-        )),
         code if !status.is_success() => {
             Err(VitralError::Io(format!("LocalSend HTTP error status {code}")))
         }
@@ -1403,31 +886,21 @@ async fn send_localsend_request(
 }
 
 #[cfg(test)]
-fn json_response(status: u16, body: &str) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
-    let hdr = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
-        .expect("valid header");
-    tiny_http::Response::from_string(body)
-        .with_status_code(status)
-        .with_header(hdr)
-}
-
-fn parse_query_params(q: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for pair in q.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        map.insert(k.to_string(), v.to_string());
-    }
-    map
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::clip::ClipboardPayload;
     use crate::VitralCore;
+
+    fn receiver_url(receiver: &VitralCore) -> String {
+        let start = Instant::now();
+        loop {
+            if let Some(session) = receiver.lan_session.lock().as_ref() {
+                return session.loopback_url();
+            }
+            assert!(start.elapsed() < Duration::from_secs(3), "LAN receiver did not start");
+            std::thread::sleep(POLL_INTERVAL);
+        }
+    }
 
     fn clipboard_entry() -> ClipboardEntry {
         ClipboardEntry {
@@ -1443,7 +916,7 @@ mod tests {
     }
 
     #[test]
-    fn localsend_device_types_map_to_relay_platforms() {
+    fn localsend_device_types_map_to_platforms() {
         assert_eq!(localsend_platform(Some("mobile")), "android");
         assert_eq!(localsend_platform(Some("desktop")), "desktop");
         assert_eq!(localsend_platform(None), "");
@@ -1515,11 +988,11 @@ mod tests {
         let start = Instant::now();
         let mut peer = TcpStream::connect(receiver.addr).unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-        peer.write_all(b"GET /api/localsend/v2/info HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        peer.write_all(b"POST /api/vitral/v1/clipboard HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
             .unwrap();
         let mut reply = String::new();
         peer.read_to_string(&mut reply).unwrap();
-        assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+        assert!(reply.starts_with("HTTP/1.1 403 "), "{reply}");
         assert!(start.elapsed() < Duration::from_secs(1));
         for stream in &mut silent {
             stream
@@ -1527,119 +1000,6 @@ mod tests {
                 .unwrap();
             assert_eq!(stream.read(&mut [0]).unwrap(), 0);
         }
-    }
-
-    #[test]
-    fn abandoned_upload_sessions_expire_before_capacity_check() {
-        let guard = OfflineGuard::new(false);
-        let ttl = Duration::from_millis(80);
-        let receiver = LocalSendTransport::start_receiver_with_timeouts(
-            &guard, "127.0.0.1:0", LocalSendDeviceInfo::new("receiver", "Receiver", 0),
-            http::IDLE_TIMEOUT, ttl,
-        ).unwrap();
-        let url = format!("{}/api/localsend/v2/prepare-upload", receiver.base_url());
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(2))).build().into();
-        let prepare = || agent.post(&url).send(br#"{"info":{},"files":{"f":{"size":4}}}"#);
-        for _ in 0..256 {
-            assert_eq!(prepare().unwrap().status(), 200);
-        }
-        std::thread::sleep(ttl + POLL_INTERVAL);
-        assert_eq!(prepare().unwrap().status(), 200);
-    }
-
-    #[test]
-    fn upload_rejects_expired_sessions_and_refreshes_successful_uploads() {
-        let guard = OfflineGuard::new(false);
-        let ttl = Duration::from_millis(300);
-        let receiver = LocalSendTransport::start_receiver_with_timeouts(
-            &guard, "127.0.0.1:0", LocalSendDeviceInfo::new("receiver", "Receiver", 0),
-            http::IDLE_TIMEOUT, ttl,
-        ).unwrap();
-        let base = format!("{}/api/localsend/v2", receiver.base_url());
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(2))).build().into();
-        let prepare = || {
-            let response = agent.post(format!("{base}/prepare-upload"))
-                .send(br#"{"info":{},"files":{"a":{"size":4},"b":{"size":4},"c":{"size":4}}}"#)
-                .unwrap().body_mut().read_to_string().unwrap();
-            serde_json::from_str::<PrepareUploadResponse>(&response).unwrap()
-        };
-        let prepared = prepare();
-        let upload = |fid: &str| agent.post(format!("{base}/upload?sessionId={}&fileId={fid}&token={}",
-            prepared.session_id, prepared.files[fid])).send(b"file");
-        std::thread::sleep(Duration::from_millis(180));
-        assert_eq!(upload("a").unwrap().status(), 200);
-        std::thread::sleep(Duration::from_millis(180));
-        assert_eq!(upload("b").unwrap().status(), 200);
-        std::thread::sleep(ttl + POLL_INTERVAL);
-        for _ in 0..2 {
-            assert!(matches!(upload("c"), Err(ureq::Error::StatusCode(403))));
-        }
-        assert_eq!(receiver.received().len(), 2);
-    }
-
-    #[test]
-    fn upload_checks_integrity_and_recognizes_completed_session_retries() {
-        let guard = OfflineGuard::new(false);
-        let receiver = LocalSendTransport::start_receiver(
-            &guard, "127.0.0.1:0", LocalSendDeviceInfo::new("receiver", "Receiver", 0),
-        ).unwrap();
-        let base = format!("{}/api/localsend/v2", receiver.base_url());
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(2))).build().into();
-        let prep = serde_json::json!({
-            "info": {}, "files": {"f": {"size": 4, "sha256": sha256_hex(b"file")}}
-        }).to_string();
-        let mut input = prep.as_bytes();
-        let response = agent.post(format!("{base}/prepare-upload"))
-            .send(ureq::SendBody::from_reader(&mut input)).unwrap()
-            .body_mut().read_to_string().unwrap();
-        let prepared: PrepareUploadResponse = serde_json::from_str(&response).unwrap();
-        let url = format!("{base}/upload?sessionId={}&fileId=f&token={}",
-            prepared.session_id, prepared.files["f"]);
-        assert!(matches!(agent.post(format!("{url}x")).send(b"file"),
-            Err(ureq::Error::StatusCode(403))));
-        assert!(matches!(agent.post(&url).send(b"oops"), Err(ureq::Error::StatusCode(422))));
-        assert!(agent.post(&url).send(b"file").is_ok());
-        assert!(matches!(agent.post(&url).send(b"file"), Err(ureq::Error::StatusCode(409))));
-        assert_eq!(receiver.received().len(), 1);
-    }
-
-    #[test]
-    fn offline_during_prepare_upload_blocks_upload_and_cancel() {
-        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", server.server_addr());
-        let guard = OfflineGuard::new(false);
-        let sender_guard = guard.clone();
-        let sender = std::thread::spawn(move || {
-            LocalSendTransport::send_v2(&sender_guard, &url, "sender", "Sender", "file", b"file")
-        });
-        let prepare = server.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
-        assert_eq!(prepare.url(), "/api/localsend/v2/prepare-upload");
-        let start = Instant::now();
-        guard.set_pure_offline(true);
-        assert!(start.elapsed() < Duration::from_millis(500));
-        let _ = prepare.respond(json_response(
-            200,
-            r#"{"sessionId":"session","files":{"f1":"token"}}"#,
-        ));
-
-        let (mut uploads, mut cancels) = (0, 0);
-        while let Some(request) = server.recv_timeout(Duration::from_millis(200)).unwrap() {
-            let path = request.url().split('?').next().unwrap();
-            match path {
-                "/api/localsend/v2/upload" => uploads += 1,
-                "/api/localsend/v2/cancel" => cancels += 1,
-                other => panic!("unexpected LocalSend request {other}"),
-            }
-            let _ = request.respond(tiny_http::Response::empty(500));
-        }
-        assert_eq!((uploads, cancels), (0, 0));
-        assert!(matches!(
-            sender.join().unwrap(),
-            Err(VitralError::PureOfflineViolation(_))
-        ));
     }
 
     #[test]
@@ -1794,20 +1154,10 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let session = DiscoverySession::start_on_port(
-            &receiver.offline_guard,
-            "image-receiver",
-            "Receiver",
-            Some(key.into()),
-            Some(0),
-        )
-        .unwrap();
-        let url = format!("http://127.0.0.1:{}", session.receiver.port());
-        *receiver.lan_session.lock() = Some(session);
+        let url = receiver_url(&receiver);
         let sender = VitralCore::init(&serde_json::json!({
             "device_id":"image-sender", "data_dir":root.join("sender"), "sync_key":key,
             "clipboard_lan_friends":[url.trim_start_matches("http://")],
-            "known_devices":[{"device_id":"image-receiver", "device_name":"Receiver", "tier":"lan", "lan_online":true, "localsend_url":url}],
         }).to_string()).unwrap();
         let mut seed = 42u32;
         let image = image::RgbaImage::from_fn(400, 400, |_, _| {
@@ -1938,36 +1288,6 @@ mod tests {
     }
 
     #[test]
-    fn lan_receipt_wakes_core_and_failed_transfer_does_not_advance_mru() {
-        let root = std::env::temp_dir().join(format!("vitral-auto-lan-{}", std::process::id()));
-        let receiver = VitralCore::init(&serde_json::json!({
-            "device_id":"receiver", "data_dir":root, "assets_dir":"/missing-assets"
-        }).to_string()).unwrap();
-        receiver.ensure_receiver(&mut receiver.sync.lock(), Some(0)).unwrap();
-        let port = receiver.lan_session.lock().as_ref().unwrap().receiver.port();
-        let sender = VitralCore::init(&serde_json::json!({
-            "device_id":"sender", "assets_dir":"/missing-assets",
-            "known_devices":[{"device_id":"receiver","device_name":"peer","tier":"lan",
-                "lan_online":true,"localsend_url":format!("http://127.0.0.1:{port}")}]
-        }).to_string()).unwrap();
-        let since = receiver.sync_event_seq();
-        let sent = sender.relay_send("receiver", "note", false).unwrap();
-        assert_eq!(sent.transfer_status, crate::TransferStatus::Received);
-        assert!(receiver.wait_sync_event(since, 50) > since);
-        let inbox = crate::commands::execute(&receiver, "relay-poll-auto", &serde_json::json!({})).unwrap();
-        assert_eq!(inbox["files"][0]["sha256"], sha256_hex(b"note"));
-        assert_eq!(inbox["files"][0]["protocol_id"], sent.transfer_id);
-        assert_eq!(inbox["files"][0]["is_file"], false);
-        assert_eq!(receiver.relay_list_staged().len(), 1);
-        receiver.stop_discovery();
-        assert!(sender.relay_send("receiver", "note", false).is_err());
-        assert!(sender.relay_send("unknown", "no route", false).is_err());
-        assert_eq!(sender.relay_devices_mru()[0].usage_count, 1);
-        drop(receiver);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
     fn clipboard_push_reaches_known_lan_peer_without_webdav() {
         let key = "shared-clipboard-key";
         let receiver = VitralCore::init(
@@ -1977,12 +1297,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let session = DiscoverySession::start(
-            &receiver.offline_guard, "receiver", "Receiver", Some(key.into()),
-        ).unwrap();
-        let url = format!("http://127.0.0.1:{}", session.receiver.port());
-        session.attach_events(&receiver.events);
-        *receiver.lan_session.lock() = Some(session);
+        let url = receiver_url(&receiver);
         let since = receiver.sync_event_seq();
         let sender = VitralCore::init(
             &serde_json::json!({
@@ -2063,7 +1378,6 @@ mod continuum_tests {
             text:"草稿".into(),locked_spans:vec![],language:"zh".into(),updated_at_ms:now,expires_at_ms:now+60_000,conflict_copy:None};
         LocalSendTransport::send_draft_handoff(&guard,&url,&grant,&draft_session,1,&draft).unwrap();
         assert!(receiver.clipboard.lock().entries.is_empty());
-        assert!(receiver.received().is_empty());
         let mut m = receiver.try_continuum().unwrap();
         assert_eq!(m.session(&id).unwrap().state, ContinuumSessionState::OfferReady);
         assert_eq!(m.accept_offer(&id,"one","doc",4).unwrap(),"hello");
@@ -2074,28 +1388,4 @@ mod continuum_tests {
         assert!(receiver.try_continuum().is_none());
     }
 
-    #[test]
-    fn lan_staged_upload_does_not_acknowledge_a_failed_write() {
-        let guard = OfflineGuard::new(false);
-        let receiver = LocalSendTransport::start_receiver(
-            &guard,"127.0.0.1:0", LocalSendDeviceInfo::new("pc","Computer",0)
-        ).unwrap();
-        let path = std::env::temp_dir().join(format!("vitral-lan-stage-{}-{}",std::process::id(),receiver.port()));
-        receiver.stage_incoming_files(&path);
-        let send = || LocalSendTransport::send_v2(&guard,&receiver.base_url(),"phone","Phone","note.txt",b"hello");
-        std::fs::write(&path,b"blocked").unwrap();
-        assert!(send().unwrap_err().to_string().contains("507"));
-        assert!(receiver.take_staged_files().is_empty());
-        std::fs::remove_file(&path).unwrap();
-        send().unwrap();
-        let files = receiver.take_staged_files();
-        assert_eq!(files.len(),1);
-        assert!(receiver.received().is_empty());
-        let file=&files[0];
-        assert_eq!(file.sender_device,"phone");
-        assert_eq!(std::fs::read(&file.local_path).unwrap(),b"hello");
-        assert!(path.join("relay-receipts.json").is_file());
-        assert!(path.join("relay-staged.json").is_file());
-        std::fs::remove_dir_all(&path).unwrap();
-    }
 }

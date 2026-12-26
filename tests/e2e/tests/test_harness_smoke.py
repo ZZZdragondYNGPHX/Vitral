@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import email.utils
-import hashlib
 import json
 import socket
 import time
@@ -14,7 +13,7 @@ import httpx
 import pytest
 import requests
 
-from harnesses import AIMockServer, LocalSendMockPeer, WebDAVMockServer
+from harnesses import AIMockServer, WebDAVMockServer
 from vitral_e2e.adapter import VitralTarget
 from vitral_e2e.discovery import discover_targets
 from vitral_e2e.tokens import (
@@ -57,7 +56,7 @@ def test_webdav_preseeded_koofr_layout(webdav_server: WebDAVMockServer) -> None:
         hrefs = [el.text for el in root.findall(".//D:response/D:href", ns)]
         assert hrefs[0] == "/dav/Koofr/Vitral/"
         assert len(hrefs) == len(set(hrefs))
-        for sub in ("lexicon", "profile", "clipboard", "relay"):
+        for sub in ("lexicon", "profile", "clipboard", "filebox"):
             assert f"/dav/Koofr/Vitral/{sub}/" in hrefs
 
         # Verify RFC 1123 GMT getlastmodified on every directory entry
@@ -84,13 +83,13 @@ def test_webdav_crud_mkcol_put_get_head_move_copy_delete(webdav_server: WebDAVMo
         assert missing_mkcol.status_code == 409
 
         # MKCOL under existing parent -> 201, repeat -> 405
-        mk = client.request("MKCOL", f"{webdav_server.vitral_root_url}/relay/batch1")
+        mk = client.request("MKCOL", f"{webdav_server.vitral_root_url}/filebox/batch1")
         assert mk.status_code == 201
-        mk_dup = client.request("MKCOL", f"{webdav_server.vitral_root_url}/relay/batch1")
+        mk_dup = client.request("MKCOL", f"{webdav_server.vitral_root_url}/filebox/batch1")
         assert mk_dup.status_code == 405
 
-        payload = b"vitral-relay-payload-\x00\x01\x02"
-        put_url = f"{webdav_server.vitral_root_url}/relay/batch1/item.enc"
+        payload = b"vitral-filebox-payload-\x00\x01\x02"
+        put_url = f"{webdav_server.vitral_root_url}/filebox/batch1/item.enc"
         put_res = client.put(put_url, content=payload)
         assert put_res.status_code == 201
         assert "ETag" in put_res.headers
@@ -101,10 +100,10 @@ def test_webdav_crud_mkcol_put_get_head_move_copy_delete(webdav_server: WebDAVMo
             yield b"chunk1-"
             yield b"chunk2"
 
-        chunked_url = f"{webdav_server.vitral_root_url}/relay/batch1/chunked.bin"
+        chunked_url = f"{webdav_server.vitral_root_url}/filebox/batch1/chunked.bin"
         chunked_res = client.put(chunked_url, content=_gen())
         assert chunked_res.status_code == 201
-        assert webdav_server.read_file_bytes("relay/batch1/chunked.bin") == b"chunk1-chunk2"
+        assert webdav_server.read_file_bytes("filebox/batch1/chunked.bin") == b"chunk1-chunk2"
 
         head_res = client.head(put_url)
         assert head_res.status_code == 200
@@ -119,7 +118,7 @@ def test_webdav_crud_mkcol_put_get_head_move_copy_delete(webdav_server: WebDAVMo
         assert range_res.content == payload[:6]
 
         # COPY and MOVE with Overwrite: F -> 412, Overwrite: T -> 204
-        copy_dst = f"{webdav_server.vitral_root_url}/relay/batch1/copy.enc"
+        copy_dst = f"{webdav_server.vitral_root_url}/filebox/batch1/copy.enc"
         cp_res = client.request("COPY", put_url, headers={"Destination": copy_dst})
         assert cp_res.status_code == 201
 
@@ -128,23 +127,23 @@ def test_webdav_crud_mkcol_put_get_head_move_copy_delete(webdav_server: WebDAVMo
         )
         assert cp_fail.status_code == 412
 
-        move_dst = f"{webdav_server.vitral_root_url}/relay/batch1/moved.enc"
+        move_dst = f"{webdav_server.vitral_root_url}/filebox/batch1/moved.enc"
         mv_res = client.request("MOVE", copy_dst, headers={"Destination": move_dst})
         assert mv_res.status_code == 201
-        assert not webdav_server.file_exists("relay/batch1/copy.enc")
-        assert webdav_server.file_exists("relay/batch1/moved.enc")
+        assert not webdav_server.file_exists("filebox/batch1/copy.enc")
+        assert webdav_server.file_exists("filebox/batch1/moved.enc")
 
-        listed = webdav_server.list_files("relay/batch1/")
+        listed = webdav_server.list_files("filebox/batch1/")
         assert listed == [
-            "relay/batch1/chunked.bin",
-            "relay/batch1/item.enc",
-            "relay/batch1/moved.enc",
+            "filebox/batch1/chunked.bin",
+            "filebox/batch1/item.enc",
+            "filebox/batch1/moved.enc",
         ]
 
         # Recursive DELETE of collection
-        del_res = client.delete(f"{webdav_server.vitral_root_url}/relay/batch1/")
+        del_res = client.delete(f"{webdav_server.vitral_root_url}/filebox/batch1/")
         assert del_res.status_code == 204
-        assert webdav_server.list_files("relay/batch1/") == []
+        assert webdav_server.list_files("filebox/batch1/") == []
         assert client.get(put_url).status_code == 404
         assert any(entry["method"] == "PUT" for entry in webdav_server.request_log)
 
@@ -153,19 +152,19 @@ def test_webdav_crud_mkcol_put_get_head_move_copy_delete(webdav_server: WebDAVMo
 def test_webdav_mtime_injection_and_error_injection(webdav_server: WebDAVMockServer) -> None:
     old_epoch = int(time.time()) - 90_000  # > 24h ago
     with httpx.Client(timeout=5.0) as client:
-        url = f"{webdav_server.vitral_root_url}/relay/orphan.enc"
+        url = f"{webdav_server.vitral_root_url}/filebox/orphan.enc"
         put_res = client.put(
             url,
             content=b"orphan-bytes",
             headers={"X-Mock-Mtime": str(old_epoch)},
         )
         assert put_res.status_code == 201
-        assert int(webdav_server.get_mtime("relay/orphan.enc")) == old_epoch
+        assert int(webdav_server.get_mtime("filebox/orphan.enc")) == old_epoch
 
         # Mutate via set_mtime using relative & /Koofr/Vitral/ paths
         newer_epoch = old_epoch + 1000
-        webdav_server.set_mtime("/Koofr/Vitral/relay/orphan.enc", newer_epoch)
-        assert int(webdav_server.get_mtime("relay/orphan.enc")) == newer_epoch
+        webdav_server.set_mtime("/Koofr/Vitral/filebox/orphan.enc", newer_epoch)
+        assert int(webdav_server.get_mtime("filebox/orphan.enc")) == newer_epoch
 
         head_res = client.head(url)
         lm = email.utils.parsedate_to_datetime(head_res.headers["Last-Modified"]).timestamp()
@@ -177,157 +176,6 @@ def test_webdav_mtime_injection_and_error_injection(webdav_server: WebDAVMockSer
         assert err_res.status_code == 503
         ok_res = client.put(url, content=b"retry")
         assert ok_res.status_code == 204
-
-
-@pytest.mark.harness
-def test_localsend_info_and_register(localsend_server: LocalSendMockPeer) -> None:
-    with httpx.Client(timeout=5.0) as client:
-        info_res = client.get(f"{localsend_server.base_url}/api/localsend/v2/info")
-        assert info_res.status_code == 200
-        info = info_res.json()
-        assert info["fingerprint"] == localsend_server.fingerprint
-        assert info["version"] in ("2.0", "2.1")
-
-        peer_payload = {
-            "alias": "Peer-Linux",
-            "version": "2.1",
-            "deviceModel": "CachyOS",
-            "deviceType": "desktop",
-            "fingerprint": "peer-fp-001",
-            "port": 53317,
-            "protocol": "http",
-        }
-        reg_res = client.post(
-            f"{localsend_server.base_url}/api/localsend/v2/register",
-            json=peer_payload,
-        )
-        assert reg_res.status_code == 200
-        assert reg_res.json()["fingerprint"] == localsend_server.fingerprint
-        assert "peer-fp-001" in localsend_server.registered_peers
-
-
-@pytest.mark.harness
-def test_localsend_prepare_upload_and_sha256_verification(localsend_server: LocalSendMockPeer) -> None:
-    sender_info = {
-        "alias": "Sender-Android",
-        "version": "2.1",
-        "deviceType": "mobile",
-        "fingerprint": "sender-fp-001",
-    }
-    payload = b"hello vitral localsend payload!"
-    digest = hashlib.sha256(payload).hexdigest()
-
-    with httpx.Client(timeout=5.0) as client:
-        # Empty files map -> 204 No Content
-        empty_res = client.post(
-            f"{localsend_server.base_url}/api/localsend/v2/prepare-upload",
-            json={"info": sender_info, "files": {}},
-        )
-        assert empty_res.status_code == 204
-
-        # Valid prepare-upload -> upload
-        prep = client.post(
-            f"{localsend_server.base_url}/api/localsend/v2/prepare-upload",
-            json={
-                "info": sender_info,
-                "files": {
-                    "f1": {
-                        "id": "f1",
-                        "fileName": "note.txt",
-                        "size": len(payload),
-                        "fileType": "text/plain",
-                        "sha256": digest,
-                    }
-                },
-            },
-        )
-        assert prep.status_code == 200
-        prep_data = prep.json()
-        session_id = prep_data["sessionId"]
-        token = prep_data["files"]["f1"]
-
-        # Wrong token -> 403
-        bad_tok = client.post(
-            f"{localsend_server.base_url}/api/localsend/v2/upload",
-            params={"sessionId": session_id, "fileId": "f1", "token": "wrong"},
-            content=payload,
-        )
-        assert bad_tok.status_code == 403
-
-        # Wrong SHA-256 (same size, mutated bytes) -> 422
-        tampered = b"X" + payload[1:]
-        bad_sha = client.post(
-            f"{localsend_server.base_url}/api/localsend/v2/upload",
-            params={"sessionId": session_id, "fileId": "f1", "token": token},
-            content=tampered,
-        )
-        assert bad_sha.status_code == 422
-        assert len(localsend_server.received_transfers) == 0
-
-        # Valid upload
-        ok_up = client.post(
-            f"{localsend_server.base_url}/api/localsend/v2/upload",
-            params={"sessionId": session_id, "fileId": "f1", "token": token},
-            content=payload,
-        )
-        assert ok_up.status_code == 200
-        assert len(localsend_server.received_transfers) == 1
-        rec = localsend_server.received_transfers[0]
-        assert rec["data"] == payload
-        assert rec["sha256_actual"] == digest
-
-
-@pytest.mark.harness
-def test_localsend_reject_next_and_cancel(localsend_server: LocalSendMockPeer) -> None:
-    sender_info = {"alias": "Sender", "version": "2.1", "fingerprint": "fp-send"}
-    req_body = {
-        "info": sender_info,
-        "files": {"f1": {"id": "f1", "fileName": "a.bin", "size": 3, "fileType": "application/octet-stream"}},
-    }
-    with httpx.Client(timeout=5.0) as client:
-        localsend_server.reject_next(403)
-        r403 = client.post(f"{localsend_server.base_url}/api/localsend/v2/prepare-upload", json=req_body)
-        assert r403.status_code == 403
-
-        localsend_server.reject_next(409)
-        r409 = client.post(f"{localsend_server.base_url}/api/localsend/v2/prepare-upload", json=req_body)
-        assert r409.status_code == 409
-
-        prep = client.post(f"{localsend_server.base_url}/api/localsend/v2/prepare-upload", json=req_body)
-        assert prep.status_code == 200
-        sid = prep.json()["sessionId"]
-        tok = prep.json()["files"]["f1"]
-
-        cancel_res = client.post(
-            f"{localsend_server.base_url}/api/localsend/v2/cancel",
-            params={"sessionId": sid},
-        )
-        assert cancel_res.status_code == 200
-
-        blocked = client.post(
-            f"{localsend_server.base_url}/api/localsend/v2/upload",
-            params={"sessionId": sid, "fileId": "f1", "token": tok},
-            content=b"123",
-        )
-        assert blocked.status_code == 403
-
-
-@pytest.mark.harness
-def test_localsend_udp_loopback_discovery() -> None:
-    with LocalSendMockPeer(alias="Peer-A") as peer_a, LocalSendMockPeer(alias="Peer-B") as peer_b:
-        assert peer_a.udp_port is not None and peer_b.udp_port is not None
-        # Self announcement is filtered out
-        peer_a.emit_udp_announcement("127.0.0.1", peer_a.udp_port)
-        # Cross announcement is recorded
-        peer_b.emit_udp_announcement("127.0.0.1", peer_a.udp_port)
-
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and not peer_a.discovered_peers:
-            time.sleep(0.02)
-
-        assert len(peer_a.discovered_peers) == 1
-        assert peer_a.discovered_peers[0]["fingerprint"] == peer_b.fingerprint
-        assert peer_a.discovered_peers[0]["alias"] == "Peer-B"
 
 
 @pytest.mark.harness
@@ -559,43 +407,31 @@ def test_discover_targets_cli_binary_names_and_root_isolation(
 
 
 @pytest.mark.harness
-def test_vitral_target_relay_poll_inbox_schemas(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_filebox_adapter_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     adapter = VitralTarget(root=tmp_path, state_dir=tmp_path / "state")
-    responses: list[object] = [
-        {"received": ["ephemeral-relay-secret"], "deleted_count": 1},
-        {"received": [], "deleted_count": 0},
-        {"received": None, "deleted_count": 0},
-        {"received": [], "items": ["stale-fallback"]},
-        {"items": [{"content": "legacy-relay-secret"}]},
-        {"items": None},
-        ["direct-list-item"],
-        {},
+    calls = []
+
+    def record(command, args):
+        calls.append((command, args))
+        return {"files": [], "tasks": [], "cancelled": False}
+
+    monkeypatch.setattr(adapter, "_invoke_cli", record)
+    adapter.filebox_list(arrivals_only=True)
+    adapter.filebox_refresh()
+    adapter.filebox_upload_start(tmp_path / "report")
+    adapter.filebox_download_start("item", tmp_path)
+    adapter.filebox_transfer_status()
+    adapter.filebox_transfer_cancel("task")
+    adapter.filebox_delete("item")
+    assert calls == [
+        ("filebox-list", {"arrivals_only": True}),
+        ("filebox-refresh", {}),
+        ("filebox-upload-start", {"path": str(tmp_path / "report")}),
+        ("filebox-download-start", {"id": "item", "target_dir": str(tmp_path)}),
+        ("filebox-transfer-status", {}),
+        ("filebox-transfer-cancel", {"task_id": "task"}),
+        ("filebox-delete", {"id": "item"}),
     ]
-    recorded_calls: list[tuple[str, object]] = []
-
-    def _fake_invoke_cli(
-        subcommand: str,
-        payload: dict[str, object] | None = None,
-        *,
-        timeout: float = 15.0,
-    ) -> object:
-        recorded_calls.append((subcommand, payload))
-        return responses.pop(0)
-
-    monkeypatch.setattr(adapter, "_invoke_cli", _fake_invoke_cli)
-
-    assert adapter.relay_poll_inbox() == ["ephemeral-relay-secret"]
-    assert adapter.relay_poll_inbox() == []
-    assert adapter.relay_poll_inbox() == []
-    assert adapter.relay_poll_inbox() == []
-    assert adapter.relay_poll_inbox() == [{"content": "legacy-relay-secret"}]
-    assert adapter.relay_poll_inbox() == []
-    assert adapter.relay_poll_inbox() == ["direct-list-item"]
-    assert adapter.relay_poll_inbox() == []
-    assert recorded_calls == [("relay-poll-inbox", {})] * 8
 
 
 def _send_raw_http(host: str, port: int, raw: bytes) -> tuple[int, str]:
@@ -631,19 +467,19 @@ def test_webdav_mtime_overflow_proppatch_range_move_and_no_live_slot(
     with httpx.Client(timeout=5.0) as client:
         # Out-of-range mtime -> 400 without poisoning subsequent PROPFIND
         bad_put = client.put(
-            f"{webdav_server.vitral_root_url}/relay/mtime_huge.bin",
+            f"{webdav_server.vitral_root_url}/filebox/mtime_huge.bin",
             content=b"x",
             headers={"X-Mock-Mtime": "1e20"},
         )
         assert bad_put.status_code == 400
-        assert not webdav_server.file_exists("relay/mtime_huge.bin")
+        assert not webdav_server.file_exists("filebox/mtime_huge.bin")
 
         with pytest.raises(ValueError):
-            webdav_server.write_file_bytes("relay/bad.bin", b"x", mtime=1e20)
+            webdav_server.write_file_bytes("filebox/bad.bin", b"x", mtime=1e20)
 
         pf = client.request(
             "PROPFIND",
-            f"{webdav_server.vitral_root_url}/relay/",
+            f"{webdav_server.vitral_root_url}/filebox/",
             headers={"Depth": "1", "Content-Type": "application/xml"},
             content='<?xml version="1.0" encoding="utf-8" ?><D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>',
         )
@@ -701,21 +537,13 @@ def test_webdav_mtime_overflow_proppatch_range_move_and_no_live_slot(
 @pytest.mark.harness
 def test_mock_servers_malformed_body_framing_return_400(
     webdav_server: WebDAVMockServer,
-    localsend_server: LocalSendMockPeer,
     ai_server: AIMockServer,
 ) -> None:
     for raw_req in (
-        b"PUT /dav/Koofr/Vitral/relay/bad.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: abc\r\nConnection: close\r\n\r\n",
-        b"PUT /dav/Koofr/Vitral/relay/bad2.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nZZZZ\r\n0\r\n\r\n",
+        b"PUT /dav/Koofr/Vitral/filebox/bad.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: abc\r\nConnection: close\r\n\r\n",
+        b"PUT /dav/Koofr/Vitral/filebox/bad2.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nZZZZ\r\n0\r\n\r\n",
     ):
         status, _ = _send_raw_http("127.0.0.1", webdav_server.port, raw_req)
-        assert status == 400
-
-    for raw_req in (
-        b"POST /api/localsend/v2/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: -1\r\nConnection: close\r\n\r\n",
-        b"POST /api/localsend/v2/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nNOTHEX\r\n0\r\n\r\n",
-    ):
-        status, _ = _send_raw_http("127.0.0.1", localsend_server.port, raw_req)
         assert status == 400
 
     for raw_req in (
@@ -725,76 +553,6 @@ def test_mock_servers_malformed_body_framing_return_400(
         status, body = _send_raw_http("127.0.0.1", ai_server.port, raw_req)
         assert status == 400
         assert '"malformed_body"' in body
-
-
-@pytest.mark.harness
-def test_localsend_size_validation_duplicate_fileid_and_empty_pin(
-    localsend_server: LocalSendMockPeer,
-) -> None:
-    sender_info = {"alias": "Sender", "version": "2.1", "fingerprint": "fp-reg"}
-    with httpx.Client(timeout=5.0) as client:
-        for bad_size in ("not-an-int", True, -1, None):
-            file_entry: dict[str, object] = {"id": "f1", "fileName": "a.bin", "fileType": "application/octet-stream"}
-            if bad_size is not None:
-                file_entry["size"] = bad_size
-            res = client.post(
-                f"{localsend_server.base_url}/api/localsend/v2/prepare-upload",
-                json={"info": sender_info, "files": {"f1": file_entry}},
-            )
-            assert res.status_code == 400
-
-        # Duplicate fileId in multi-file session -> 409 Conflict
-        prep = client.post(
-            f"{localsend_server.base_url}/api/localsend/v2/prepare-upload",
-            json={
-                "info": sender_info,
-                "files": {
-                    "f1": {"id": "f1", "fileName": "1.bin", "size": 2, "fileType": "application/octet-stream"},
-                    "f2": {"id": "f2", "fileName": "2.bin", "size": 2, "fileType": "application/octet-stream"},
-                },
-            },
-        )
-        assert prep.status_code == 200
-        sid = prep.json()["sessionId"]
-        tok1 = prep.json()["files"]["f1"]
-        tok2 = prep.json()["files"]["f2"]
-
-        up1 = client.post(
-            f"{localsend_server.base_url}/api/localsend/v2/upload",
-            params={"sessionId": sid, "fileId": "f1", "token": tok1},
-            content=b"ab",
-        )
-        assert up1.status_code == 200
-        dup1 = client.post(
-            f"{localsend_server.base_url}/api/localsend/v2/upload",
-            params={"sessionId": sid, "fileId": "f1", "token": tok1},
-            content=b"ab",
-        )
-        assert dup1.status_code == 409
-        up2 = client.post(
-            f"{localsend_server.base_url}/api/localsend/v2/upload",
-            params={"sessionId": sid, "fileId": "f2", "token": tok2},
-            content=b"cd",
-        )
-        assert up2.status_code == 200
-        assert len(localsend_server.received_transfers) == 2
-
-        # set_pin("") requires ?pin= parameter to be present
-        localsend_server.set_pin("")
-        try:
-            no_pin = client.post(
-                f"{localsend_server.base_url}/api/localsend/v2/prepare-upload",
-                json={"info": sender_info, "files": {}},
-            )
-            assert no_pin.status_code == 401
-            with_empty_pin = client.post(
-                f"{localsend_server.base_url}/api/localsend/v2/prepare-upload",
-                params={"pin": ""},
-                json={"info": sender_info, "files": {}},
-            )
-            assert with_empty_pin.status_code == 204
-        finally:
-            localsend_server.set_pin(None)
 
 
 @pytest.mark.harness
